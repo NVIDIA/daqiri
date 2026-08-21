@@ -161,6 +161,32 @@ daqiri::free_all_segment_packets(burst, seg);
 daqiri::free_rx_burst(burst);
 ```
 
+### RAII burst management (optional)
+
+To avoid tracking the matching free function for each burst, wrap a burst in
+`daqiri::ManagedBurstParams`. It owns the burst and returns it -- packet buffers
+and burst metadata -- to the engine pools when it goes out of scope, so bursts
+cannot be leaked on early returns. It is movable but not copyable.
+
+RX example:
+
+```cpp
+{
+  daqiri::ManagedBurstParams burst;
+  if (burst.receive(port_id, queue_id) != daqiri::Status::SUCCESS) {
+    // No burst ready; burst stays empty, nothing to free
+  }
+  // burst.get() is the BurstParams*, used exactly like a raw burst
+  for (int i = 0; i < daqiri::get_num_packets(burst.get()); i++) {
+    // process packet i...
+  }
+}  // packets and burst metadata are returned to the pool here
+```
+
+Use `burst.receive(port_id)` / `burst.receive()` / `burst.receive_for_connection(conn_id, server)`
+for the other `get_rx_burst()` overloads, `burst.release()` to transfer ownership elsewhere,
+and `burst.reset()` to free immediately.
+
 ## Dynamic RX Flows
 
 Raw Ethernet RX flows can be added and deleted after `daqiri_init()` on the
@@ -426,6 +452,29 @@ cases the application must **not** free or otherwise access the burst afterwards
 `NO_SPACE_AVAILABLE` is the only failure a correctly-configured sender encounters
 at submission time. A second direct acquisition before the pending packet is sent or freed
 returns `NOT_READY`; zero- or multi-packet direct requests return `INVALID_PARAMETER`.
+
+`daqiri::ManagedBurstParams` also supports the TX path. `allocate_tx()` allocates and
+sets the header, `acquire_tx_packets()` attaches the packet buffers, and `send()` releases
+the burst to `send_tx_burst()`. Since `send_tx_burst()` consumes the burst on success and on
+capacity exhaustion, `send()` drops ownership in both cases so the destructor cannot
+double-free it.
+
+```cpp
+{
+  daqiri::ManagedBurstParams burst;
+  if (!burst.allocate_tx(port_id, queue_id, batch_size, num_segments)) {
+    // No TX metadata available
+  }
+  if (!burst.tx_available() ||
+      burst.acquire_tx_packets() != daqiri::Status::SUCCESS) {
+    // Retry later; the destructor frees only the metadata
+  }
+  // fill packets using burst.get()...
+  if (burst.send() != daqiri::Status::SUCCESS) {
+    // NO_SPACE_AVAILABLE: the engine already freed the burst
+  }
+}  // nothing to free: send() transferred ownership
+```
 
 ### Timed Transmission
 

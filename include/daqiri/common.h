@@ -925,6 +925,168 @@ Status rdma_set_header(BurstParams *burst, RDMAOpCode op_code,
                        uint64_t wr_id, const std::string &local_mr_name);
 RDMAOpCode rdma_get_opcode(BurstParams *burst);
 
+/**
+ * @brief RAII wrapper around a BurstParams burst.
+ *
+ * Owns a burst obtained from get_rx_burst() (RX) or create_tx_burst_params()
+ * (TX) and returns it -- packet buffers and burst metadata -- to the engine
+ * pools on destruction, so callers do not need to remember the matching free
+ * function. Movable but not copyable. Use release() to hand ownership
+ * elsewhere; send_tx_burst() takes ownership of the burst on success, and
+ * send() releases it for you.
+ */
+class ManagedBurstParams {
+ public:
+  ManagedBurstParams() = default;
+  ~ManagedBurstParams() {
+    reset();
+  }
+
+  ManagedBurstParams(const ManagedBurstParams&) = delete;
+  ManagedBurstParams& operator=(const ManagedBurstParams&) = delete;
+  ManagedBurstParams(ManagedBurstParams&& other) noexcept {
+    move_from(other);
+  }
+  ManagedBurstParams& operator=(ManagedBurstParams&& other) noexcept {
+    if (this != &other) {
+      reset();
+      move_from(other);
+    }
+    return *this;
+  }
+
+  // ---- RX ---------------------------------------------------------------
+
+  Status receive(int port, int q) {
+    reset();
+    const Status status = get_rx_burst(&burst_, port, q);
+    if (status != Status::SUCCESS || burst_ == nullptr) {
+      burst_ = nullptr;
+    }
+    tx_ = false;
+    return status;
+  }
+
+  Status receive(int port) {
+    reset();
+    const Status status = get_rx_burst(&burst_, port);
+    if (status != Status::SUCCESS || burst_ == nullptr) {
+      burst_ = nullptr;
+    }
+    tx_ = false;
+    return status;
+  }
+
+  Status receive() {
+    reset();
+    const Status status = get_rx_burst(&burst_);
+    if (status != Status::SUCCESS || burst_ == nullptr) {
+      burst_ = nullptr;
+    }
+    tx_ = false;
+    return status;
+  }
+
+  Status receive_for_connection(uintptr_t conn_id, bool server) {
+    reset();
+    const Status status = get_rx_burst(&burst_, conn_id, server);
+    if (status != Status::SUCCESS || burst_ == nullptr) {
+      burst_ = nullptr;
+    }
+    tx_ = false;
+    return status;
+  }
+
+  // ---- TX ---------------------------------------------------------------
+
+  bool allocate_tx(uint16_t port, uint16_t q, int64_t num, int segs) {
+    reset();
+    burst_ = create_tx_burst_params();
+    if (burst_ == nullptr) {
+      return false;
+    }
+    tx_ = true;
+    has_packets_ = false;
+    set_header(burst_, port, q, num, segs);
+    return true;
+  }
+
+  bool tx_available() const {
+    return burst_ != nullptr && is_tx_burst_available(burst_);
+  }
+
+  Status acquire_tx_packets() {
+    if (burst_ == nullptr || !tx_) {
+      return Status::INVALID_PARAMETER;
+    }
+    const Status status = get_tx_packet_burst(burst_);
+    has_packets_ = (status == Status::SUCCESS);
+    return status;
+  }
+
+  Status send() {
+    if (burst_ == nullptr || !tx_) {
+      return Status::INVALID_PARAMETER;
+    }
+    const Status status = send_tx_burst(burst_);
+    // send_tx_burst() consumes the burst on success and when transmit
+    // capacity is exhausted (the engine frees it and returns
+    // NO_SPACE_AVAILABLE), so ownership is dropped on every status. Releasing
+    // on INVALID_PARAMETER leaks a small metadata buffer on that programming
+    // error rather than risk a double free on the common NO_SPACE_AVAILABLE
+    // path.
+    release();
+    return status;
+  }
+
+  BurstParams* get() const {
+    return burst_;
+  }
+  BurstParams* operator->() const {
+    return burst_;
+  }
+  explicit operator bool() const {
+    return burst_ != nullptr;
+  }
+
+  void reset() {
+    if (burst_ == nullptr) {
+      return;
+    }
+    if (tx_) {
+      if (has_packets_) {
+        free_all_packets_and_burst_tx(burst_);
+      } else {
+        free_tx_metadata(burst_);
+      }
+    } else {
+      free_all_packets_and_burst_rx(burst_);
+    }
+    burst_ = nullptr;
+    has_packets_ = false;
+  }
+
+  BurstParams* release() {
+    BurstParams* burst = burst_;
+    burst_ = nullptr;
+    has_packets_ = false;
+    return burst;
+  }
+
+ private:
+  void move_from(ManagedBurstParams& other) noexcept {
+    burst_ = other.burst_;
+    tx_ = other.tx_;
+    has_packets_ = other.has_packets_;
+    other.burst_ = nullptr;
+    other.has_packets_ = false;
+  }
+
+  BurstParams* burst_ = nullptr;
+  bool tx_ = false;
+  bool has_packets_ = false;
+};
+
 }; // namespace daqiri
 
 template <> struct YAML::convert<daqiri::NetworkConfig> {
