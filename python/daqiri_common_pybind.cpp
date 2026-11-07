@@ -524,7 +524,8 @@ void bind_enums(py::module_ &m) {
       .value("DPDK", EngineType::DPDK)
       .value("SOCKET", EngineType::SOCKET)
       .value("RDMA", EngineType::RDMA)
-      .value("IBVERBS", EngineType::IBVERBS);
+      .value("IBVERBS", EngineType::IBVERBS)
+      .value("MGBE", EngineType::MGBE);
 
   py::enum_<Direction>(m, "Direction")
       .value("RX", Direction::RX)
