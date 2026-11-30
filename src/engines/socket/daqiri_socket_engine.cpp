@@ -1704,8 +1704,12 @@ Status SocketEngine::socket_connect_to_server(const std::string& dst_addr, uint1
 
   EndpointState* endpoint = nullptr;
   for (auto& candidate : endpoints_) {
-    if (!candidate || candidate->socket_cfg.mode_ != SocketMode::CLIENT) { continue; }
-    if (!endpoint) { endpoint = candidate.get(); }
+    if (!candidate || candidate->socket_cfg.mode_ != SocketMode::CLIENT) {
+      continue;
+    }
+    if (!endpoint) {
+      endpoint = candidate.get();
+    }
     const auto& config = candidate->socket_cfg;
     if (config.remote_ip_ == dst_addr && config.remote_port_ == dst_port &&
         (src_addr.empty() || src_addr == config.local_ip_)) {
@@ -1720,18 +1724,24 @@ Status SocketEngine::socket_connect_to_server(const std::string& dst_addr, uint1
       break;
     }
   }
-  if (!endpoint) { return Status::INVALID_PARAMETER; }
+  if (!endpoint) {
+    return Status::INVALID_PARAMETER;
+  }
 
   if (cfg_.common_.protocol == SocketProtocol::TCP) {
     auto conn = create_tcp_client_connection(*endpoint, dst_addr, dst_port, src_addr, 0, true);
-    if (!conn) { return Status::CONNECT_FAILURE; }
+    if (!conn) {
+      return Status::CONNECT_FAILURE;
+    }
     *conn_id = conn->conn_id;
     return Status::SUCCESS;
   }
 
   if (cfg_.common_.protocol == SocketProtocol::UDP) {
     sockaddr_in dst{};
-    if (!parse_ipv4_addr(dst_addr, dst_port, &dst)) { return Status::INVALID_PARAMETER; }
+    if (!parse_ipv4_addr(dst_addr, dst_port, &dst)) {
+      return Status::INVALID_PARAMETER;
+    }
     if (::connect(endpoint->udp_fd, reinterpret_cast<sockaddr*>(&dst), sizeof(dst)) != 0) {
       DAQIRI_LOG_ERROR("UDP connect failed for {}:{}: {}", dst_addr, dst_port, strerror(errno));
       return Status::CONNECT_FAILURE;
