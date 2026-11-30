@@ -22,6 +22,7 @@ MAC = re.compile(r"(?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}")
 BDF = re.compile(r"(?:[0-9a-fA-F]{4}:)?[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-7]")
 MEMORY_KINDS = ("host", "host_pinned", "device", "huge")
 MIN_ETHERNET_FRAME_SIZE = 60  # L2 bytes excluding FCS.
+IBVERBS_DEFAULT_RX_BUFFER_MIN = 1024
 ROCE_MAX_WR = 1024
 # A single receive occupies one of the engine's shared TX burst slots.
 # Keep this capacity in sync with RdmaEngine::setup_pools_and_rings().
@@ -390,7 +391,11 @@ def resolve(args) -> list[str]:
             frame = frame_size(args, minimum_size)
             minimum_size = (frame - UDP_IPV4_HEADER_SIZE if direction == "tx" and args.named_sender
                             else max(MIN_ETHERNET_FRAME_SIZE, frame))
-        regions = getattr(args, attr) or [Region(default_kind, minimum_size, default_count)]
+        default_size = minimum_size
+        if args.engine == "ibverbs" and direction == "rx":
+            # Some mlx5 firmware rejects very small strides when creating the RX queue.
+            default_size = max(default_size, IBVERBS_DEFAULT_RX_BUFFER_MIN)
+        regions = getattr(args, attr) or [Region(default_kind, default_size, default_count)]
         if len(regions) > (4 if args.raw else 1):
             raise ConfigError(f"too many {direction.upper()} segments for {args.transport}")
         if not args.raw and not args.roce and regions[0].kind != "host":

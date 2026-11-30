@@ -260,6 +260,27 @@ def test_raw_ibverbs_message_sizes_use_payload_only_tx(frontend, monkeypatch):
     assert (packet["size"], packet["message_size"]) == (1400, 0)
 
 
+@pytest.mark.parametrize("test, flags, frame_bytes, tx_bytes, rx_bytes", [
+    ("lat", ["--packet-size", "64"], 64, 64, 1024),
+    ("bw", ["--packet-size", "128"], 128, 128, 1024),
+    ("lat", ["--message-size", "22"], 64, 22, 1024),
+    ("bw", ["--packet-sizes", "64,1400"], 64, 1400, 1400),
+    ("lat", ["--packet-size", "64", "--rx-mr", "host_pinned:64:4096"], 64, 64, 64),
+])
+def test_raw_ibverbs_rx_buffer_default(frontend, monkeypatch, test, flags,
+                                       frame_bytes, tx_bytes, rx_bytes):
+    topology = importlib.import_module("daqiri_config.perftest")
+    monkeypatch.setattr(topology, "resolve_interface",
+                        lambda *_, **kw: topology.Interface("p0", "0000:03:00.0", "02:00:00:00:00:01"))
+    args = frontend.parse_args([test, *RAW_IBVERBS, *flags])
+    frontend.resolve(args)
+    document = frontend.build_config(args, 0, hardware=False, rtt=False)
+    server, client = document["perftest"]["lanes"]
+    assert document["perftest"]["size"] == frame_bytes
+    assert client["tx"][0]["buf_size"] == tx_bytes
+    assert server["rx"][0]["buf_size"] == rx_bytes
+
+
 def test_raw_gpu_packet_uses_named_header_and_opaque_buffers(frontend, monkeypatch):
     topology = importlib.import_module("daqiri_config.perftest")
     monkeypatch.setattr(topology, "resolve_interface",
