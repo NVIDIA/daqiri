@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "daqiri_mgbe_engine.h"
 #include "mgbe_pmd.hpp"
+#include "mgbe_flow.h"
 #include "src/daqiri_ring.h"
 #include <pthread.h>
 #include <future>
@@ -41,6 +42,12 @@ class DevicePort final : public MgbePort {
       std::this_thread::sleep_for(std::chrono::milliseconds(10));
     device_.start();
   }
+  void configure_flows(const std::vector<mgbe::FlowRule>& rules, uint32_t fallback) override {
+    const auto caps = device_.flow_capabilities();
+    if (!caps.supported) throw std::runtime_error("MGBE hardware parser is unavailable");
+    device_.configure_flows(mgbe::compile_flows(rules, fallback, device_.queue_count(),
+                                                caps.max_entries, caps.max_bytes));
+  }
 
  private:
   mgbe::Device device_;
@@ -73,13 +80,27 @@ bool validate_mgbe_config(const NetworkConfig& config) {
         !interfaces.insert(port.address_).second)
       return reject("requires unique MGBE netdevs, mgbe0_0 through mgbe3_0");
     const size_t n = port.rx_.queues_.size();
-    if (!n || n > MGBE_PMD_MAX_QUEUES || port.tx_.queues_.size() != n || !port.rx_.flows_.empty() ||
-        !port.tx_.flows_.empty() || !port.rx_.flex_items_.empty() ||
-        !port.rx_.reorder_configs_.empty() || port.rx_.flow_isolation_ ||
-        port.rx_.hardware_timestamps_ || port.tx_.accurate_send_)
+    if (port.rx_.flow_isolation_ && n + 1 > MGBE_PMD_MAX_QUEUES)
       return reject(
-          "requires 1..4 RX/TX pairs per port; flow rules, offloads and timestamps are "
+          "flow isolation needs one private TAP queue pair; at most three application queue pairs "
+          "are available");
+    if (!n || n > MGBE_PMD_MAX_QUEUES || port.tx_.queues_.size() != n || !port.tx_.flows_.empty() ||
+        !port.rx_.reorder_configs_.empty() || port.rx_.hardware_timestamps_ ||
+        port.tx_.accurate_send_)
+      return reject(
+          "requires 1..4 RX/TX pairs per port; TX flows, offloads and timestamps are "
           "unsupported");
+    if (port.rx_.flow_isolation_ &&
+        (config.common_.master_core_ < 0 || config.common_.master_core_ >= CPU_SETSIZE))
+      return reject("automatic TAP requires a valid housekeeping master_core");
+    try {
+      const auto rules = build_mgbe_flows(port);
+      if (!rules.empty() || port.rx_.flow_isolation_)
+        (void)mgbe::compile_flows(rules, port.rx_.flow_isolation_ ? n : 0,
+                                  n + (port.rx_.flow_isolation_ ? 1 : 0));
+    } catch (const std::exception& error) {
+      return reject(error.what());
+    }
     size_t ring = 0, capacity = 0;
     auto check = [&](const CommonQueueConfig& q, QueuePollMode mode, std::set<int>& ids) {
       if (q.id_ < 0 || size_t(q.id_) >= n || !ids.insert(q.id_).second || q.mrs_.size() != 1 ||
@@ -145,6 +166,7 @@ struct MgbeEngine::Impl {
     std::array<mgbe::Packet, rx_batch> packets{};
     std::array<void*, rx_batch> slots{};
     std::array<bool, rx_batch> held{};
+    std::array<FlowId, rx_batch> flow_ids{};
     size_t count = 0;
     std::atomic<State> state{State::FREE};
     bool tx = false;
@@ -164,7 +186,7 @@ struct MgbeEngine::Impl {
     Impl& engine;
     std::atomic<bool>& fault;
     MgbePort* port = nullptr;
-    uint32_t port_id = 0, queue_id = 0;
+    uint32_t port_id = 0, queue_id = 0, dma_channel = 0;
     Channel(Impl& owner) : engine(owner), fault(owner.fault) {}
     struct TxGuard {
       Channel& channel;
@@ -196,6 +218,7 @@ struct MgbeEngine::Impl {
     std::chrono::nanoseconds rx_timeout{0};
     uint32_t capacity = 0, rx_batch_size = rx_batch, tx_batch_size = 1;
     bool rx_indirect = false, tx_indirect = false;
+    const std::vector<mgbe::FlowRule>* flows = nullptr;
     alignas(64) std::atomic<uint64_t> submitted{0};
     alignas(64) std::atomic<uint64_t> completed{0};
     alignas(64) std::atomic<uint64_t> received{0}, rx_errors{0};
@@ -220,7 +243,7 @@ struct MgbeEngine::Impl {
         return;
       TxGuard guard(*this);
       if (guard) {
-        auto& q = port->queue(queue_id);
+        auto& q = port->queue(dma_channel);
         q.reclaim();
         const auto count = q.counters().tx_packets;
         if (count != completed.load(std::memory_order_relaxed))
@@ -266,12 +289,20 @@ struct MgbeEngine::Impl {
         m.held[i] = true;
         m.pointers[i] = m.packets[i].data;
         m.lengths[i] = m.packets[i].length;
+        if (flows) {
+          m.flow_ids[i] = 0;
+          for (const auto& rule : *flows)
+            if (mgbe::flow_matches(rule, m.pointers[i], m.lengths[i])) {
+              m.flow_ids[i] = rule.id;
+              break;
+            }
+        }
         m.burst.hdr.hdr.nbytes += m.lengths[i];
         if (rx_indirect) rx_slots[m.packets[i].slot].packet = m.packets[i];
       }
     }
     void poll_rx() {
-      auto& q = port->queue(queue_id);
+      auto& q = port->queue(dma_channel);
       // Return objects are independent of burst metadata, which the application
       // can recycle before this worker rearms the hardware slots.
       std::array<mgbe::Packet, rx_batch> released;
@@ -308,7 +339,7 @@ struct MgbeEngine::Impl {
       }
     }
     void poll_tx() {
-      auto& q = port->queue(queue_id);
+      auto& q = port->queue(dma_channel);
       const size_t done = q.reclaim();
       std::array<void*, rx_batch> returned;
       for (size_t i = 0; i < done;) {
@@ -348,6 +379,14 @@ struct MgbeEngine::Impl {
   RingPtr tx_free{nullptr, &Ring::free};
   std::vector<Lease*> tx_direct_free;
   std::vector<std::thread> workers;
+  struct Fallback {
+    std::unique_ptr<mgbe::KernelTap> tap;
+    mgbe::Queue* queue = nullptr;
+    uint32_t port = 0, channel = 0;
+    std::atomic<uint64_t> rx{0}, submitted{0}, completed{0};
+  };
+  std::vector<std::unique_ptr<Fallback>> fallbacks;
+  std::array<std::vector<mgbe::FlowRule>, 4> port_flows;
   Channel* single_direct = nullptr;
   uint32_t max_tx_batch = 1, max_capacity = 0;
   void reset(Lease& m, uint32_t batch, uint32_t capacity) {
@@ -428,7 +467,7 @@ struct MgbeEngine::Impl {
         if (s.tx_indirect) {
           if (!s.tx_free_slots->enqueue(m->slots[i])) throw std::logic_error("TX release overflow");
         } else if (s.reserved == m) {
-          s.port->queue(s.queue_id).cancel_tx();
+          s.port->queue(s.dma_channel).cancel_tx();
           s.reserved = nullptr;
         }
         s.reservations.fetch_sub(1, std::memory_order_relaxed);
@@ -436,7 +475,7 @@ struct MgbeEngine::Impl {
         if (!s.rx_returned->enqueue(&s.rx_slots[m->packets[i].slot]))
           throw std::logic_error("RX release overflow");
       } else {
-        s.port->queue(s.queue_id).release(m->packets[i]);
+        s.port->queue(s.dma_channel).release(m->packets[i]);
       }
     } catch (...) {
       s.fault.store(true, std::memory_order_release);  // Reclaim the session at shutdown.
@@ -448,6 +487,63 @@ struct MgbeEngine::Impl {
     Channel* channel;
     bool rx, tx;
   };
+  void start_fallback(int cpu, Fallback& f) {
+    std::promise<void> ready;
+    auto future = ready.get_future();
+    workers.emplace_back([this, cpu, &f, ready = std::move(ready)]() mutable {
+      try {
+        cpu_set_t set;
+        CPU_ZERO(&set);
+        CPU_SET(cpu, &set);
+        int error = pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
+        if (error)
+          throw std::system_error(error, std::generic_category(), "pin MGBE TAP forwarder");
+        sched_param normal{};
+        error = pthread_setschedparam(pthread_self(), SCHED_OTHER, &normal);
+        if (error)
+          throw std::system_error(error, std::generic_category(), "set MGBE TAP forwarder policy");
+        ready.set_value();
+      } catch (...) {
+        ready.set_exception(std::current_exception());
+        return;
+      }
+      try {
+        std::array<mgbe::Packet, rx_batch> packets;
+        while (!stop.load(std::memory_order_acquire) && !fault.load(std::memory_order_acquire)) {
+          auto& q = *f.queue;
+          const auto count = q.receive(packets.data(), packets.size());
+          for (size_t i = 0; i < count; ++i)
+            f.tap->send_to_kernel(packets[i].data, packets[i].length);
+          if (count) {
+            q.release(packets.data(), count);
+            f.rx.fetch_add(count, std::memory_order_relaxed);
+          }
+          q.reclaim();
+          f.completed.store(q.counters().tx_packets, std::memory_order_release);
+          size_t sent = 0;
+          while (sent < rx_batch && f.tap->has_tx()) {
+            auto* buffer = q.tx_buffer();
+            if (!buffer) break;
+            size_t length = 0;
+            if (!f.tap->receive_from_kernel(buffer, f.tap->max_frame_size(), length)) {
+              q.cancel_tx();
+              break;
+            }
+            if (!q.submit(length, false)) throw std::runtime_error("MGBE TAP TX submission failed");
+            f.submitted.fetch_add(1, std::memory_order_release);
+            ++sent;
+          }
+          q.flush_tx();
+          if (f.tap->stats().error) throw std::runtime_error("MGBE TAP device failed");
+          if (!count && !sent) std::this_thread::sleep_for(std::chrono::microseconds(50));
+        }
+      } catch (const std::exception& error) {
+        fault.store(true, std::memory_order_release);
+        DAQIRI_LOG_ERROR("MGBE TAP forwarder failed; restart session: {}", error.what());
+      }
+    });
+    future.get();
+  }
   void start_worker(int cpu, std::vector<Work> work) {
     std::promise<void> ready;
     auto future = ready.get_future();
@@ -485,6 +581,13 @@ std::unique_ptr<MgbePort> MgbeEngine::open_port(const std::string& interface, ui
                                                 uint32_t mtu, uint32_t queues) {
   return std::make_unique<DevicePort>(interface, ring, mtu, queues);
 }
+void MgbePort::configure_flows(const std::vector<mgbe::FlowRule>&, uint32_t) {
+  throw std::runtime_error("MGBE hardware flow programming unavailable");
+}
+std::unique_ptr<mgbe::KernelTap> MgbeEngine::open_kernel_tap(
+    const mgbe::KernelTap::Options& options) {
+  return std::make_unique<mgbe::KernelTap>(options);
+}
 bool MgbeEngine::validate_config() const {
   return cfg_.common_.engine_type == EngineType::MGBE && validate_network_config(cfg_);
 }
@@ -516,7 +619,31 @@ void MgbeEngine::initialize() {
     port.port_id_ = port_id;
     const auto& mr = cfg_.mrs_.at(port.rx_.queues_[0].common_.mrs_[0]);
     const size_t n = port.rx_.queues_.size();
-    s.ports.push_back(open_port(port.address_, mr.num_bufs_, mr.buf_size_ - 14, n));
+    const bool isolated = port.rx_.flow_isolation_;
+    s.ports.push_back(
+        open_port(port.address_, mr.num_bufs_, mr.buf_size_ - 14, n + (isolated ? 1 : 0)));
+    s.port_flows[port_id] = build_mgbe_flows(port);
+    // Hardware parser bypasses (for example a short flex frame) enter DMA
+    // channel zero. Keep that channel private so they cannot leak to an app.
+    if (isolated)
+      for (auto& rule : s.port_flows[port_id]) ++rule.channel;
+    if (!s.port_flows[port_id].empty() || isolated)
+      s.ports.back()->configure_flows(s.port_flows[port_id], 0);
+    if (isolated) {
+      auto fallback = std::make_unique<Impl::Fallback>();
+      fallback->port = port_id;
+      fallback->channel = 0;
+      fallback->queue = &s.ports.back()->queue(0);
+      mgbe::KernelTap::Options options;
+      options.name = port.address_ + "-tap";
+      options.mtu = mr.buf_size_ - 14;
+      options.worker_cpu = cfg_.common_.master_core_;
+      std::copy_n(s.ports.back()->queue(0).info().mac, 6, options.mac.begin());
+      fallback->tap = open_kernel_tap(options);
+      DAQIRI_LOG_INFO("MGBE automatic TAP {} port={} private channel={} housekeeping CPU={}",
+                      options.name, port_id, 0, options.worker_cpu);
+      s.fallbacks.push_back(std::move(fallback));
+    }
     for (size_t id = 0; id < n; ++id) {
       const auto& rx = *std::find_if(port.rx_.queues_.begin(), port.rx_.queues_.end(),
                                      [&](const auto& q) { return q.common_.id_ == int(id); });
@@ -527,6 +654,8 @@ void MgbeEngine::initialize() {
       q.port = s.ports.back().get();
       q.port_id = port_id;
       q.queue_id = id;
+      q.dma_channel = id + (isolated ? 1 : 0);
+      if (!s.port_flows[port_id].empty()) q.flows = &s.port_flows[port_id];
       q.capacity = mr.buf_size_;
       q.rx_indirect = rx.poll_mode_ == QueuePollMode::INDIRECT;
       q.tx_indirect = tx.poll_mode_ == QueuePollMode::INDIRECT;
@@ -548,7 +677,7 @@ void MgbeEngine::initialize() {
         q.tx_slots.resize(mr.num_bufs_);
         q.inflight.resize(mr.num_bufs_);
         for (uint32_t i = 0; i < mr.num_bufs_; ++i) {
-          q.tx_slots[i] = {i, q.port->queue(id).tx_buffer_at(i)};
+          q.tx_slots[i] = {i, q.port->queue(q.dma_channel).tx_buffer_at(i)};
           q.tx_free_slots->enqueue(&q.tx_slots[i]);
         }
       }
@@ -593,6 +722,7 @@ void MgbeEngine::run() {
     if (tx_cpu >= 0 && tx_cpu != rx_cpu) groups[tx_cpu].push_back({q.get(), false, true});
   }
   try {
+    for (auto& f : s.fallbacks) s.start_fallback(cfg_.common_.master_core_, *f);
     for (auto& [cpu, work] : groups) s.start_worker(cpu, std::move(work));
   } catch (...) {
     shutdown();
@@ -606,10 +736,12 @@ void MgbeEngine::shutdown() {
   for (auto& worker : s.workers)
     if (worker.joinable()) worker.join();
   s.workers.clear();
+  s.fallbacks.clear();
   // All pollers stop before any port stops DMA and unmaps its memory.
   s.ports.clear();
   s.channels.clear();
   s.table = {};
+  s.port_flows = {};
   s.metadata_count = 0;
   s.storage.reset();
   s.tx_free.reset();
@@ -626,6 +758,12 @@ void MgbeEngine::print_stats() {
     DAQIRI_LOG_INFO("MGBE port={} queue={} RX packets={} errors={}, completed TX packets={}",
                     q->port_id, q->queue_id, q->received.load(), q->rx_errors.load(),
                     q->completed.load());
+  for (const auto& f : impl_->fallbacks) {
+    const auto t = f->tap->stats();
+    DAQIRI_LOG_INFO("MGBE TAP {} RX={} TX={} delivered to kernel={} dropped={} invalid={} error={}",
+                    f->tap->name(), f->rx.load(), f->completed.load(), t.to_kernel_delivered,
+                    t.to_kernel_dropped, t.invalid_frames, t.error);
+  }
 }
 BurstParams* MgbeEngine::create_tx_burst_params() {
   if (!initialized_ || impl_->fault.load(std::memory_order_acquire)) return nullptr;
@@ -653,7 +791,7 @@ Status MgbeEngine::get_rx_burst(BurstParams** burst, int port, int queue) {
   auto* m = s.rx_direct_free.back();
   bool acquired = false;
   try {
-    const size_t count = s.port->queue(s.queue_id).receive(m->packets.data(), rx_batch);
+    const size_t count = s.port->queue(s.dma_channel).receive(m->packets.data(), rx_batch);
     if (!count) {
       s.reclaim_idle_tx();
       return Status::NOT_READY;
@@ -662,8 +800,8 @@ Status MgbeEngine::get_rx_burst(BurstParams** burst, int port, int queue) {
     acquired = true;
     m->count = count;
     s.fill_rx(*m, 0);
-    s.received.store(s.port->queue(s.queue_id).counters().rx_packets, std::memory_order_relaxed);
-    s.rx_errors.store(s.port->queue(s.queue_id).counters().rx_errors, std::memory_order_relaxed);
+    s.received.store(s.port->queue(s.dma_channel).counters().rx_packets, std::memory_order_relaxed);
+    s.rx_errors.store(s.port->queue(s.dma_channel).counters().rx_errors, std::memory_order_relaxed);
     *burst = &m->burst;
     return Status::SUCCESS;
   } catch (const std::exception& error) {
@@ -683,8 +821,8 @@ bool MgbeEngine::is_tx_burst_available(BurstParams* burst) {
   if (s.tx_indirect) return s.tx_free_slots->count() >= m->burst.hdr.hdr.num_pkts;
   if (s.reserved) return false;
   try {
-    const bool available = s.port->queue(s.queue_id).tx_buffer() != nullptr;
-    if (available) s.port->queue(s.queue_id).cancel_tx();
+    const bool available = s.port->queue(s.dma_channel).tx_buffer() != nullptr;
+    if (available) s.port->queue(s.dma_channel).cancel_tx();
     return available;
   } catch (...) {
     return false;
@@ -707,7 +845,7 @@ Status MgbeEngine::get_tx_packet_burst(BurstParams* burst) {
       if (!s.tx_free_slots->dequeue_bulk(m->slots.data(), n)) return Status::NO_FREE_PACKET_BUFFERS;
       for (size_t i = 0; i < n; ++i) m->pointers[i] = static_cast<Impl::TxSlot*>(m->slots[i])->data;
     } else {
-      m->pointers[0] = s.port->queue(s.queue_id).tx_buffer();
+      m->pointers[0] = s.port->queue(s.dma_channel).tx_buffer();
       if (!m->pointers[0]) return Status::NO_FREE_PACKET_BUFFERS;
       s.reserved = m;
     }
@@ -755,7 +893,7 @@ Status MgbeEngine::send_tx_burst(BurstParams* burst) {
       s.reservations.fetch_sub(n, std::memory_order_relaxed);
       s.submitted.fetch_add(n, std::memory_order_release);
     } else {
-      s.port->queue(s.queue_id).submit(m->lengths[0]);
+      s.port->queue(s.dma_channel).submit(m->lengths[0]);
       s.submitted.fetch_add(1, std::memory_order_release);
       s.reservations.fetch_sub(1, std::memory_order_relaxed);
       s.reserved = nullptr;
@@ -781,8 +919,12 @@ void* MgbeEngine::get_segment_packet_ptr(BurstParams* b, int s, int i) {
 uint32_t MgbeEngine::get_segment_packet_length(BurstParams* b, int s, int i) {
   return s == 0 ? get_packet_length(b, i) : 0;
 }
-FlowId MgbeEngine::get_packet_flow_id(BurstParams*, int) {
-  return 0;
+FlowId MgbeEngine::get_packet_flow_id(BurstParams* burst, int index) {
+  const auto* m = impl_->find(burst);
+  return m && !m->tx && m->channel->flows && index >= 0 && size_t(index) < m->count &&
+                 m->held[index]
+             ? m->flow_ids[index]
+             : 0;
 }
 void* MgbeEngine::get_packet_extra_info(BurstParams*, int) {
   return nullptr;
@@ -810,7 +952,7 @@ Status MgbeEngine::set_eth_header(BurstParams* b, int i, char* destination) {
   auto* p = reinterpret_cast<UDPIPV4Pkt*>(impl_->writable(m, i, sizeof(UDPIPV4Pkt)));
   if (!p) return Status::INVALID_PARAMETER;
   std::memcpy(p->eth.h_dest, destination, 6);
-  std::memcpy(p->eth.h_source, m->channel->port->queue(m->channel->queue_id).info().mac, 6);
+  std::memcpy(p->eth.h_source, m->channel->port->queue(m->channel->dma_channel).info().mac, 6);
   p->eth.h_proto = htons(ETH_P_IP);
   return Status::SUCCESS;
 }
@@ -914,14 +1056,19 @@ Status MgbeEngine::wait_for_tx_idle(uint32_t timeout_ms) {
             idle = false;
             continue;
           }
-          q->port->queue(q->queue_id).reclaim();
-          q->completed.store(q->port->queue(q->queue_id).counters().tx_packets,
+          q->port->queue(q->dma_channel).reclaim();
+          q->completed.store(q->port->queue(q->dma_channel).counters().tx_packets,
                              std::memory_order_release);
         }
         if (q->completed.load(std::memory_order_acquire) !=
             q->submitted.load(std::memory_order_acquire))
           idle = false;
       }
+      for (const auto& f : impl_->fallbacks)
+        if (f->completed.load(std::memory_order_acquire) !=
+                f->submitted.load(std::memory_order_acquire) ||
+            f->tap->has_tx())
+          idle = false;
       if (idle) return Status::SUCCESS;
       std::this_thread::yield();
     } while (std::chrono::steady_clock::now() < end);

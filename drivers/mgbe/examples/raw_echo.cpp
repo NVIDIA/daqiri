@@ -46,6 +46,10 @@ int main(int argc, char** argv) {
         daqiri::daqiri_init(config) != daqiri::Status::SUCCESS)
       return 1;
     initialized = true;
+    if (!tap_name.empty() &&
+        std::any_of(config.ifs_.begin(), config.ifs_.end(),
+                    [](const auto& interface) { return interface.rx_.flow_isolation_; }))
+      throw std::invalid_argument("manual --tap cannot be combined with automatic flow isolation");
     if (daqiri::get_engine_type() != daqiri::EngineType::MGBE) {
       daqiri::shutdown();
       return 1;

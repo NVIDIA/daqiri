@@ -958,7 +958,7 @@ encapsulation/push rules are configured in YAML under `tx.flows`.
 | `SocketMode` | `CLIENT`, `SERVER`, `INVALID` |
 | `FlowType` | `QUEUE`, `VLAN_PUSH`, `VLAN_POP`, `TUNNEL_ENCAP`, `TUNNEL_DECAP` |
 | `TunnelType` | `NONE`, `VXLAN`, `GRE`, `NVGRE` |
-| `FlowMatchType` | `IPV4_UDP`, `FLEX_ITEM`, `ECPRI`, `ETHERNET` |
+| `FlowMatchType` | `IPV4_UDP`, `FLEX_ITEM`, `ECPRI`, `ETHERNET`, `NETWORK` (MGBE) |
 | `FlowOpType` | `ADD_RX`, `ADD_RX_BATCH`, `DELETE` |
 | `ResourceOpType` | `ADD_MEMORY_REGION`, `DELETE_MEMORY_REGION`, `ADD_RX_QUEUE`, `DELETE_RX_QUEUE`, `ADD_TX_QUEUE`, `DELETE_TX_QUEUE` |
 | `ResourceState` | `CREATING`, `ACTIVE`, `DRAINING`, `REMOVED`, `FAILED` |
@@ -998,7 +998,8 @@ names that mostly omit the trailing underscore from the C++ member name (e.g.
 | `TunnelConfig` | VXLAN, GRE, or NVGRE tunnel template fields for hardware encap/decap actions. |
 | `FlowAction` | Flow action type, scalar queue target `id`, queue-list target `ids`, optional VLAN config, and optional tunnel config. |
 | `EthernetMatch` | Optional source and destination MAC-address match fields. |
-| `FlowMatch` | Flow match fields for Ethernet, UDP, IPv4, eCPRI, and flex-item matching. |
+| `NetworkMatch` | MGBE `version` (4/6), `protocol` (6 TCP/17 UDP), `src_port`/`dst_port` (zero wildcard), `match_src`/`src`, `match_dst`/`dst` (16-byte arrays, IPv4 first four bytes), and `match_vlan`/`vlan_id`. |
+| `FlowMatch` | Flow match fields for Ethernet, UDP, IPv4, eCPRI, flex-item matching, and MGBE `network_match`. |
 | `FlowConfig` | Static named flow rule combining legacy `action`, ordered `actions`, and match fields. |
 | `FlowRuleConfig` | Dynamic RX flow rule combining legacy `action`, ordered `actions`, and match fields. |
 | `FlowOpResult` | Dynamic flow operation completion. Batch adds return `flow_ids` in input order. |

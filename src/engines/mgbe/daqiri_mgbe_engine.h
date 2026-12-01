@@ -3,6 +3,8 @@
 #pragma once
 
 #include "src/engine.h"
+#include "drivers/mgbe/include/mgbe_flow.hpp"
+#include "drivers/mgbe/include/mgbe_tap.hpp"
 #include <memory>
 
 namespace mgbe {
@@ -18,6 +20,7 @@ class MgbePort {
   virtual ~MgbePort() = default;
   virtual mgbe::Queue& queue(uint32_t id = 0) = 0;
   virtual void start() = 0;
+  virtual void configure_flows(const std::vector<mgbe::FlowRule>& rules, uint32_t fallback);
 };
 
 bool validate_mgbe_config(const NetworkConfig& config);
@@ -68,6 +71,7 @@ class MgbeEngine : public Engine {
  protected:
   virtual std::unique_ptr<MgbePort> open_port(const std::string& interface, uint32_t ring_size,
                                               uint32_t mtu, uint32_t queue_count);
+  virtual std::unique_ptr<mgbe::KernelTap> open_kernel_tap(const mgbe::KernelTap::Options& options);
 
  private:
   struct Impl;

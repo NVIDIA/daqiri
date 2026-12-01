@@ -288,6 +288,15 @@ Device::~Device() {
 void Device::start() {
   if (ioctl(fd_, MGBE_PMD_IOC_START)) sysfail("start MGBE");
 }
+mgbe_pmd_flow_caps Device::flow_capabilities() {
+  mgbe_pmd_flow_caps caps{};
+  if (ioctl(fd_, MGBE_PMD_IOC_FLOW_CAPS, &caps)) sysfail("query MGBE flow capabilities");
+  if (caps.abi != MGBE_PMD_ABI) throw std::runtime_error("incompatible MGBE flow ABI");
+  return caps;
+}
+void Device::configure_flows(const mgbe_pmd_flow_program& program) {
+  if (ioctl(fd_, MGBE_PMD_IOC_SET_FLOWS, &program)) sysfail("configure MGBE hardware flows");
+}
 void Device::enable_mac_loopback() {
   if (ioctl(fd_, MGBE_PMD_IOC_MAC_LOOPBACK)) sysfail("enable MGBE internal MAC loopback");
 }

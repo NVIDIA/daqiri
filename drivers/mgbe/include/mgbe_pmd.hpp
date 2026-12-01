@@ -95,6 +95,8 @@ class Device {
   }
   mgbe_pmd_rss rss();
   void configure_rss(const mgbe_pmd_rss& rss);
+  mgbe_pmd_flow_caps flow_capabilities();
+  void configure_flows(const mgbe_pmd_flow_program& program);
   const mgbe_pmd_status& status() const {
     return *status_;
   }

@@ -1413,17 +1413,34 @@ differ by direction. Each interface supports 1..4 queue pairs with IDs `0..N-1`,
 and an engine can acquire up to four interfaces. Set port/queue IDs before
 reserving TX packets; bound bursts cannot be redirected by changing their header.
 RX metadata preserves the actual port/queue. Hardware RSS distributes IPv4
-UDP/TCP flows; unhashed traffic uses queue zero.
+UDP/TCP flows when no explicit rules are configured; unhashed traffic uses queue zero.
 Host buffers belong to the kernel DMA pools;
 free RX bursts explicitly and release canceled TX reservations. Successful
 `send_tx_burst` transfers burst ownership to the engine; an error retains it for
 cleanup. Indirect mode permits concurrent application owners of distinct bursts.
 `wait_for_tx_idle()` covers queued and posted sends, and TX data remains owned by
 the engine until hardware completion. Optional
-flow/resource operations, GPU memory, timestamps and scheduling are unsupported.
+runtime flow/resource operations, GPU memory, timestamps and scheduling are unsupported.
 See [driver build, installation and configuration](../tutorials/mgbe-driver.md).
 
-The optional `mgbe::KernelTap` helper (`mgbe_tap.hpp`) exposes a Linux TAP
+Static MGBE rules support existing Ethernet, IPv4/UDP, flex-item and eCPRI
+matches, plus `FlowMatchType::NETWORK` and `FlowMatch::network_match_`.
+`NetworkMatch` selects `version_` (4/6), `protocol_` (6 TCP/17 UDP), optional
+source/destination addresses (`match_src_`/`match_dst_` and `src_`/`dst_`, IPv4
+in the first four bytes), ports (zero wildcard), and a single VLAN ID
+(`match_vlan_`, `vlan_id_`). This public type addition requires DAQIRI ABI v4;
+rebuild consumers and use the matching control ABI v3 shim.
+
+With `rx.flow_isolation_ = true`, the library reserves a private hardware queue
+pair and automatically forwards misses and Linux replies through `<netdev>-tap`.
+No application TAP calls are required. This leaves at most three application
+queue pairs; excessive queue counts fail validation before NIC acquisition.
+Assign Linux addresses to the TAP, choose a housekeeping `master_core_` for its
+workers, and monitor fallback drops with `print_stats()`. Without isolation,
+rule misses go to application queue zero. `get_packet_flow_id()` derives the
+first matching rule ID from hardware-routed packets.
+
+With automatic isolation disabled, the optional `mgbe::KernelTap` helper (`mgbe_tap.hpp`) exposes a Linux TAP
 exception path while the PMD owns the physical port. Applications copy
 unhandled Ethernet frames with `send_to_kernel()` before freeing their RX
 bursts. Bounded queues hand those copies to a worker on a chosen CPU.

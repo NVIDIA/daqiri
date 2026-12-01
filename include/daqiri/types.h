@@ -263,8 +263,12 @@ static constexpr const char* DAQIRI_STREAM_TYPE_STR__RAW = "raw";
 static constexpr const char* DAQIRI_STREAM_TYPE_STR__SOCKET = "socket";
 
 inline StreamType stream_type_from_string(const std::string& str) {
-  if (str == DAQIRI_STREAM_TYPE_STR__RAW) { return StreamType::RAW; }
-  if (str == DAQIRI_STREAM_TYPE_STR__SOCKET) { return StreamType::SOCKET; }
+  if (str == DAQIRI_STREAM_TYPE_STR__RAW) {
+    return StreamType::RAW;
+  }
+  if (str == DAQIRI_STREAM_TYPE_STR__SOCKET) {
+    return StreamType::SOCKET;
+  }
   return StreamType::INVALID;
 }
 
@@ -291,9 +295,15 @@ static constexpr const char* DAQIRI_SOCKET_PROTOCOL_STR__UDP = "udp";
 static constexpr const char* DAQIRI_SOCKET_PROTOCOL_STR__ROCE = "roce";
 
 inline SocketProtocol socket_protocol_from_string(const std::string& str) {
-  if (str == DAQIRI_SOCKET_PROTOCOL_STR__TCP) { return SocketProtocol::TCP; }
-  if (str == DAQIRI_SOCKET_PROTOCOL_STR__UDP) { return SocketProtocol::UDP; }
-  if (str == DAQIRI_SOCKET_PROTOCOL_STR__ROCE) { return SocketProtocol::ROCE; }
+  if (str == DAQIRI_SOCKET_PROTOCOL_STR__TCP) {
+    return SocketProtocol::TCP;
+  }
+  if (str == DAQIRI_SOCKET_PROTOCOL_STR__UDP) {
+    return SocketProtocol::UDP;
+  }
+  if (str == DAQIRI_SOCKET_PROTOCOL_STR__ROCE) {
+    return SocketProtocol::ROCE;
+  }
   return SocketProtocol::INVALID;
 }
 
@@ -430,7 +440,6 @@ inline EngineType engine_type_from_string(const std::string& str) {
   if (str == DAQIRI_ENGINE_STR__SOCKET) is_known_but_unavailable = true;
 #endif
 
-
 #if DAQIRI_ENGINE_RDMA
   // Accept both the user-facing "ibverbs" and the internal "rdma" name.
   if (str == DAQIRI_ENGINE_STR__IBVERBS || str == DAQIRI_ENGINE_STR__RDMA) {
@@ -448,23 +457,23 @@ inline EngineType engine_type_from_string(const std::string& str) {
   }
 
   if (is_known_but_unavailable) {
-    throw std::invalid_argument(
-        "Engine type '" + str + "' is not available in this build. "
-        "Available engines: " + available_engines + ". "
-        "To enable '" + str + "', rebuild with CMake option: "
-        "-DDAQIRI_ENGINE=\"" + available_engines + " " + str + "\"");
+    throw std::invalid_argument("Engine type '" + str +
+                                "' is not available in this build. "
+                                "Available engines: " +
+                                available_engines +
+                                ". "
+                                "To enable '" +
+                                str +
+                                "', rebuild with CMake option: "
+                                "-DDAQIRI_ENGINE=\"" +
+                                available_engines + " " + str + "\"");
   }
 
-  throw std::invalid_argument(
-      "Unknown engine type '" + str + "'. Valid options: " +
-      available_engines + " " + DAQIRI_ENGINE_STR__DEFAULT);
+  throw std::invalid_argument("Unknown engine type '" + str + "'. Valid options: " +
+                              available_engines + " " + DAQIRI_ENGINE_STR__DEFAULT);
 }
 
-enum class RDMAMode {
-  CLIENT,
-  SERVER,
-  INVALID
-};
+enum class RDMAMode { CLIENT, SERVER, INVALID };
 
 inline RDMAMode GetRDMAModeFromString(const std::string& mode_str) {
   if (mode_str == "client") {
@@ -476,12 +485,7 @@ inline RDMAMode GetRDMAModeFromString(const std::string& mode_str) {
   return RDMAMode::INVALID;
 }
 
-enum class RDMATransportMode {
-  RC,
-  UC,
-  UD,
-  INVALID
-};
+enum class RDMATransportMode { RC, UC, UD, INVALID };
 
 inline RDMATransportMode GetRDMATransportModeFromString(const std::string& mode_str) {
   if (mode_str == "RC") {
@@ -555,8 +559,7 @@ inline EngineType config_engine_from_string(const std::string& str) {
 #endif
 
   if (str == DAQIRI_ENGINE_STR__RDMA) {
-    throw std::invalid_argument(
-        "Engine 'rdma' is not valid in config. Use 'ibverbs' for RoCE.");
+    throw std::invalid_argument("Engine 'rdma' is not valid in config. Use 'ibverbs' for RoCE.");
   }
 
   if (is_known_but_unavailable) {
@@ -586,7 +589,9 @@ inline EngineType config_engine_from_string(const std::string& str, StreamType s
 }
 
 inline std::string config_engine_to_string(EngineType type) {
-  if (type == EngineType::RDMA) { return DAQIRI_ENGINE_STR__IBVERBS; }
+  if (type == EngineType::RDMA) {
+    return DAQIRI_ENGINE_STR__IBVERBS;
+  }
   return engine_type_to_string(type);
 }
 
@@ -602,7 +607,9 @@ inline EngineType engine_type_from_stream_type(StreamType stream_type,
       return EngineType::UNKNOWN;
 #endif
     case StreamType::SOCKET:
-      if (protocol == SocketProtocol::ROCE) { return EngineType::RDMA; }
+      if (protocol == SocketProtocol::ROCE) {
+        return EngineType::RDMA;
+      }
       return EngineType::SOCKET;
     default:
       return EngineType::UNKNOWN;
@@ -647,18 +654,21 @@ class LogLevel {
 
   static std::string to_string(Level level) {
     auto it = level_to_string_map.find(level);
-    if (it != level_to_string_map.end()) { return it->second; }
+    if (it != level_to_string_map.end()) {
+      return it->second;
+    }
     return "warn";
   }
 
   static Level from_string(const std::string& str) {
     std::string lower_str = str;
-    std::transform(lower_str.begin(), lower_str.end(), lower_str.begin(), [](unsigned char c) {
-      return std::tolower(c);
-    });
+    std::transform(lower_str.begin(), lower_str.end(), lower_str.begin(),
+                   [](unsigned char c) { return std::tolower(c); });
 
     auto it = string_to_level_map.find(lower_str);
-    if (it != string_to_level_map.end()) { return it->second; }
+    if (it != string_to_level_map.end()) {
+      return it->second;
+    }
     throw std::logic_error(
         "Unrecognized log level, available options trace/debug/info/warn/error/critical/off");
   }
@@ -797,11 +807,21 @@ enum class FlowType {
 };
 
 inline FlowType flow_type_from_string(const std::string& str) {
-  if (str == "queue") { return FlowType::QUEUE; }
-  if (str == "vlan_push") { return FlowType::VLAN_PUSH; }
-  if (str == "vlan_pop") { return FlowType::VLAN_POP; }
-  if (str == "tunnel_encap") { return FlowType::TUNNEL_ENCAP; }
-  if (str == "tunnel_decap") { return FlowType::TUNNEL_DECAP; }
+  if (str == "queue") {
+    return FlowType::QUEUE;
+  }
+  if (str == "vlan_push") {
+    return FlowType::VLAN_PUSH;
+  }
+  if (str == "vlan_pop") {
+    return FlowType::VLAN_POP;
+  }
+  if (str == "tunnel_encap") {
+    return FlowType::TUNNEL_ENCAP;
+  }
+  if (str == "tunnel_decap") {
+    return FlowType::TUNNEL_DECAP;
+  }
   throw std::invalid_argument("Unknown flow action type '" + str + "'");
 }
 
@@ -829,9 +849,15 @@ enum class TunnelType {
 };
 
 inline TunnelType tunnel_type_from_string(const std::string& str) {
-  if (str == "vxlan") { return TunnelType::VXLAN; }
-  if (str == "gre") { return TunnelType::GRE; }
-  if (str == "nvgre") { return TunnelType::NVGRE; }
+  if (str == "vxlan") {
+    return TunnelType::VXLAN;
+  }
+  if (str == "gre") {
+    return TunnelType::GRE;
+  }
+  if (str == "nvgre") {
+    return TunnelType::NVGRE;
+  }
   throw std::invalid_argument("Unknown tunnel type '" + str + "'");
 }
 
@@ -914,6 +940,15 @@ enum class FlowMatchType {
   FLEX_ITEM,
   ECPRI,
   ETHERNET,
+  NETWORK,  // Explicit IPv4/IPv6 TCP/UDP and optional single 802.1Q tag (MGBE).
+};
+
+struct NetworkMatch {
+  uint8_t version_ = 4, protocol_ = 17;
+  uint16_t src_port_ = 0, dst_port_ = 0;  // Zero is a wildcard.
+  bool match_src_ = false, match_dst_ = false, match_vlan_ = false;
+  std::array<uint8_t, 16> src_{}, dst_{};  // IPv4 uses the first four bytes.
+  uint16_t vlan_id_ = 0;
 };
 
 struct FlowMatch {
@@ -926,6 +961,7 @@ struct FlowMatch {
   FlexItemMatch flex_item_match_;
   EcpriMatch ecpri_match_;
   EthernetMatch ethernet_match_;
+  NetworkMatch network_match_;
 };
 struct FlowConfig {
   std::string name_;
@@ -991,7 +1027,9 @@ inline bool flow_action_is_transform(const FlowAction& action) {
 }
 
 inline std::vector<FlowAction> flow_rule_actions(const FlowRuleConfig& flow) {
-  if (!flow.actions_.empty()) { return flow.actions_; }
+  if (!flow.actions_.empty()) {
+    return flow.actions_;
+  }
   return {flow.action_};
 }
 
@@ -1003,9 +1041,8 @@ inline std::vector<FlowAction> flow_config_actions(const FlowConfig& flow) {
 }
 
 inline FlowAction flow_queue_action(const std::vector<FlowAction>& actions) {
-  auto it = std::find_if(actions.begin(), actions.end(), [](const FlowAction& action) {
-    return action.type_ == FlowType::QUEUE;
-  });
+  auto it = std::find_if(actions.begin(), actions.end(),
+                         [](const FlowAction& action) { return action.type_ == FlowType::QUEUE; });
   return it == actions.end() ? FlowAction{} : *it;
 }
 
@@ -1058,8 +1095,12 @@ inline size_t flow_action_wire_overhead(const FlowAction& action) {
 }
 
 inline size_t flow_decap_wire_overhead(const FlowAction& action) {
-  if (action.type_ == FlowType::VLAN_POP) { return 4; }
-  if (action.type_ != FlowType::TUNNEL_DECAP) { return 0; }
+  if (action.type_ == FlowType::VLAN_POP) {
+    return 4;
+  }
+  if (action.type_ != FlowType::TUNNEL_DECAP) {
+    return 0;
+  }
   switch (action.tunnel_.type_) {
     case TunnelType::VXLAN:
       return sizeof(ethhdr) + sizeof(iphdr) + sizeof(udphdr) + 8;
@@ -1103,8 +1144,8 @@ struct CommonConfig {
   Direction dir;
   StreamType stream_type = StreamType::INVALID;
   SocketProtocol protocol = SocketProtocol::INVALID;
-  EngineType engine = EngineType::DEFAULT;        // optional `engine:` override
-  EngineType engine_type = EngineType::UNKNOWN;   // resolved active engine
+  EngineType engine = EngineType::DEFAULT;       // optional `engine:` override
+  EngineType engine_type = EngineType::UNKNOWN;  // resolved active engine
   LoopbackType loopback_;
 };
 
@@ -1115,8 +1156,12 @@ enum class SocketMode {
 };
 
 inline SocketMode GetSocketModeFromString(const std::string& mode_str) {
-  if (mode_str == "client") { return SocketMode::CLIENT; }
-  if (mode_str == "server") { return SocketMode::SERVER; }
+  if (mode_str == "client") {
+    return SocketMode::CLIENT;
+  }
+  if (mode_str == "server") {
+    return SocketMode::SERVER;
+  }
   return SocketMode::INVALID;
 }
 
@@ -1198,14 +1243,30 @@ enum class ReorderEndianness : uint8_t {
 };
 
 inline ReorderDataType reorder_data_type_from_string(const std::string& str) {
-  if (str == "int4") { return ReorderDataType::INT4; }
-  if (str == "int8") { return ReorderDataType::INT8; }
-  if (str == "int16") { return ReorderDataType::INT16; }
-  if (str == "int32") { return ReorderDataType::INT32; }
-  if (str == "fp16") { return ReorderDataType::FP16; }
-  if (str == "bf16") { return ReorderDataType::BF16; }
-  if (str == "fp32") { return ReorderDataType::FP32; }
-  if (str == "fp64") { return ReorderDataType::FP64; }
+  if (str == "int4") {
+    return ReorderDataType::INT4;
+  }
+  if (str == "int8") {
+    return ReorderDataType::INT8;
+  }
+  if (str == "int16") {
+    return ReorderDataType::INT16;
+  }
+  if (str == "int32") {
+    return ReorderDataType::INT32;
+  }
+  if (str == "fp16") {
+    return ReorderDataType::FP16;
+  }
+  if (str == "bf16") {
+    return ReorderDataType::BF16;
+  }
+  if (str == "fp32") {
+    return ReorderDataType::FP32;
+  }
+  if (str == "fp64") {
+    return ReorderDataType::FP64;
+  }
   return ReorderDataType::INVALID;
 }
 
@@ -1235,8 +1296,12 @@ inline std::string reorder_data_type_to_string(ReorderDataType type) {
 }
 
 inline ReorderEndianness reorder_endianness_from_string(const std::string& str) {
-  if (str == "host") { return ReorderEndianness::HOST; }
-  if (str == "network") { return ReorderEndianness::NETWORK; }
+  if (str == "host") {
+    return ReorderEndianness::HOST;
+  }
+  if (str == "network") {
+    return ReorderEndianness::NETWORK;
+  }
   return ReorderEndianness::INVALID;
 }
 
@@ -1252,16 +1317,16 @@ inline std::string reorder_endianness_to_string(ReorderEndianness endianness) {
 }
 
 inline bool is_reorder_input_data_type(ReorderDataType type) {
-  return type == ReorderDataType::INT4 || type == ReorderDataType::INT8
-         || type == ReorderDataType::INT16 || type == ReorderDataType::INT32;
+  return type == ReorderDataType::INT4 || type == ReorderDataType::INT8 ||
+         type == ReorderDataType::INT16 || type == ReorderDataType::INT32;
 }
 
 inline bool is_reorder_output_data_type(ReorderDataType type) {
   // INT8 is allowed so int8→int8 reorder can passthrough (no convert) into an
   // INT8 TensorRT binding; same-width as wire keeps slot stride = payload len.
-  return type == ReorderDataType::FP16 || type == ReorderDataType::BF16
-         || type == ReorderDataType::FP32 || type == ReorderDataType::FP64
-         || type == ReorderDataType::INT32 || type == ReorderDataType::INT8;
+  return type == ReorderDataType::FP16 || type == ReorderDataType::BF16 ||
+         type == ReorderDataType::FP32 || type == ReorderDataType::FP64 ||
+         type == ReorderDataType::INT32 || type == ReorderDataType::INT8;
 }
 
 inline uint32_t reorder_data_type_bit_width(ReorderDataType type) {
@@ -1378,17 +1443,21 @@ auto get_rdma_configs_enabled(const Config& config) {
       auto interfaces_node = cfg_node["interfaces"];
       for (const auto& intf : interfaces_node) {
         auto socket_config_node = intf["socket_config"];
-        if (!socket_config_node.IsDefined()) { continue; }
+        if (!socket_config_node.IsDefined()) {
+          continue;
+        }
         auto local_addr = socket_config_node["local_addr"].template as<std::string>("");
         auto remote_addr = socket_config_node["remote_addr"].template as<std::string>("");
-        uses_rdma = local_addr.rfind("rdma://", 0) == 0 ||
-                    remote_addr.rfind("rdma://", 0) == 0 ||
-                    local_addr.rfind("roce://", 0) == 0 ||
-                    remote_addr.rfind("roce://", 0) == 0;
-        if (uses_rdma) { break; }
+        uses_rdma = local_addr.rfind("rdma://", 0) == 0 || remote_addr.rfind("rdma://", 0) == 0 ||
+                    local_addr.rfind("roce://", 0) == 0 || remote_addr.rfind("roce://", 0) == 0;
+        if (uses_rdma) {
+          break;
+        }
       }
     }
-    if (stream_type != DAQIRI_STREAM_TYPE_STR__SOCKET || !uses_rdma) { continue; }
+    if (stream_type != DAQIRI_STREAM_TYPE_STR__SOCKET || !uses_rdma) {
+      continue;
+    }
     auto interfaces_node = cfg_node["interfaces"];
     for (const auto& intf : interfaces_node) {
       auto socket_config_node = intf["socket_config"];
@@ -1415,8 +1484,12 @@ auto get_rx_tx_configs_enabled(const Config& config) {
   for (const auto& yaml_node : yaml_nodes) {
     auto node = yaml_node["daqiri"]["cfg"]["interfaces"];
     for (const auto& intf : node) {
-      if (intf["rx"]) { rx = true; }
-      if (intf["tx"]) { tx = true; }
+      if (intf["rx"]) {
+        rx = true;
+      }
+      if (intf["tx"]) {
+        tx = true;
+      }
     }
   }
 

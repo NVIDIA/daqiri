@@ -5,11 +5,35 @@
 #include <linux/ioctl.h>
 #include <linux/types.h>
 
-#define MGBE_PMD_ABI 2U
+#define MGBE_PMD_ABI 3U
 #define MGBE_PMD_MAX_QUEUES 4U
 #define MGBE_PMD_RSS_KEY_SIZE 40U
 #define MGBE_PMD_RSS_TABLE_SIZE 128U
 #define MGBE_PMD_MAX_RING 4096U
+#define MGBE_PMD_MAX_FLOW_ENTRIES 256U
+/* One masked, aligned 32-bit comparison. A route entry accepts a matching
+ * frame on channel; a guard continues on match and jumps to next on mismatch.
+ * Jumps are forward only. The last entry is an unconditional route. */
+#define MGBE_PMD_FLOW_ROUTE 1U
+struct mgbe_pmd_flow_entry {
+  __u32 value;
+  __u32 mask;
+  __u16 offset;
+  __u16 channel;
+  __u16 next;
+  __u16 flags;
+};
+struct mgbe_pmd_flow_program {
+  __u32 abi;
+  __u32 count;
+  struct mgbe_pmd_flow_entry entries[MGBE_PMD_MAX_FLOW_ENTRIES];
+};
+struct mgbe_pmd_flow_caps {
+  __u32 abi;
+  __u32 supported;
+  __u32 max_entries;
+  __u32 max_bytes;
+};
 /* mmap offsets are region identifiers multiplied by the system page size. */
 enum mgbe_pmd_region {
   MGBE_PMD_STATUS = 0,
@@ -89,5 +113,7 @@ struct mgbe_pmd_stats {
 #define MGBE_PMD_IOC_GET_RSS _IOR('M', 0x77, struct mgbe_pmd_rss)
 #define MGBE_PMD_IOC_SET_RSS _IOW('M', 0x78, struct mgbe_pmd_rss)
 #define MGBE_PMD_IOC_MAC_LOOPBACK _IO('M', 0x75)
+#define MGBE_PMD_IOC_FLOW_CAPS _IOR('M', 0x79, struct mgbe_pmd_flow_caps)
+#define MGBE_PMD_IOC_SET_FLOWS _IOW('M', 0x7a, struct mgbe_pmd_flow_program)
 
 #endif

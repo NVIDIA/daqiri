@@ -63,7 +63,11 @@ These settings apply globally to both TX and RX:
     polling are supported on 1..4 RX/TX queue pairs per interface (matching IDs
     `0..N-1`), with up to four interfaces. Each queue direction requires its own
     memory region; port regions must have equal ring/frame dimensions. Hardware
-    RSS distributes IPv4 UDP/TCP flows. Indirect queues support batches of 1..64;
+    RSS distributes IPv4 UDP/TCP flows when no explicit rules are configured.
+    Static hardware matching selects a single queue per rule. With
+    `rx.flow_isolation: true`, one pair is reserved for automatic Linux TAP
+    fallback, leaving at most three application pairs; excessive queues fail
+    validation before hardware acquisition. Indirect queues support batches of 1..64;
     see the driver guide for ownership and worker configuration.
   - Builds with `DAQIRI_IBVERBS_DLOPEN=ON` require the selected raw ibverbs or
     RoCE engine's glue library and compatible system RDMA shared libraries at
@@ -453,6 +457,16 @@ RX flows can also perform hardware VLAN pop or tunnel decapsulation before queue
     - **GRE fields**: optional `gre_protocol` default `0x0800`.
     - **NVGRE fields**: `tni`, optional `flow_id`.
 - **`match`**: Criteria for matching packets.
+  - **`network`** (MGBE only): Explicit IP/transport match. `version` is `4`
+    (default) or `6`; `protocol` is `udp` (default) or `tcp`. Optional `src`
+    and `dst` are exact addresses of that family. `src_port` and `dst_port`
+    are 0..65535; zero means wildcard. Optional `vlan_id` is 0..4095 and
+    selects one 802.1Q tag, ignoring priority/DEI. Without `vlan_id`, the rule
+    matches untagged traffic. May be combined with `ethernet`, but not legacy
+    UDP/IP, flex-item or eCPRI fields. IPv4 ports support all legal header
+    lengths and exclude noninitial fragments. IPv6 checks the base next-header
+    field and does not walk extension chains. Example:
+    `match: {network: {version: 6, protocol: tcp, dst: '2001:db8::1', dst_port: 9000, vlan_id: 37}}`.
   - **`udp_src`**: UDP source port or port range (e.g., `1000-1010`).
     - type: `integer` or `string`
   - **`udp_dst`**: UDP destination port or port range.
@@ -499,7 +513,7 @@ firmware steering, so any interface with eCPRI flows is automatically switched t
 `dv_flow_en=1` (logged as a warning); a side effect is that the async/template dynamic-RX-flow
 API is unavailable on that interface. The `ibverbs` engine has no such restriction.
 
-A single RX interface must use exactly one protocol flow class: standard UDP/IP (including
+A single RX interface on DPDK/raw ibverbs must use exactly one protocol flow class: standard UDP/IP (including
 Ethernet-only rules), flex-item, or eCPRI. Ethernet address criteria may qualify a rule in
 any of these classes and do not select a separate class when protocol criteria are present.
 Each class installs its own DPDK group-0 jump rule, and these conflict when mixed, so only one
@@ -523,6 +537,14 @@ the NIC rejects an RSS action, static initialization or the dynamic flow
 completion fails rather than falling back to one queue.
 
 ### Flow Isolation
+
+For MGBE, isolation reserves one private RX/TX pair and creates `<netdev>-tap`;
+the library forwards unmatched frames and Linux replies automatically. At most
+three application pairs may be defined; four produce a validation error before
+opening hardware. Workers use `master_core` with `SCHED_OTHER`. Empty rules
+send all traffic to TAP; runtime flow additions remain unsupported. Without
+isolation, rule misses use application queue zero. The following per-flow-class
+fallback and dynamic-flow behavior applies to DPDK and raw ibverbs.
 
 `rx.flow_isolation:` When `true`, only packets matching an explicit flow rule are delivered
 to the application. Static startup flows install send-to-kernel fallback rules per flow class

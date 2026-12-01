@@ -2,6 +2,13 @@
 # SPDX-License-Identifier: Apache-2.0
 
 if(TARGET daqiri_mgbe)
+  add_executable(daqiri_mgbe_flow_test
+    ${PROJECT_SOURCE_DIR}/drivers/mgbe/tests/flow_test.cpp
+    ${PROJECT_SOURCE_DIR}/drivers/mgbe/src/mgbe_flow.cpp)
+  target_compile_features(daqiri_mgbe_flow_test PRIVATE cxx_std_17)
+  target_include_directories(daqiri_mgbe_flow_test PRIVATE ${PROJECT_SOURCE_DIR}/drivers/mgbe/include)
+  target_compile_options(daqiri_mgbe_flow_test PRIVATE -UNDEBUG)
+  add_test(NAME daqiri_mgbe_flow_test COMMAND daqiri_mgbe_flow_test)
   find_package(Threads REQUIRED)
   add_executable(daqiri_mgbe_engine_test mgbe_engine_test.cpp)
   target_compile_features(daqiri_mgbe_engine_test PRIVATE cxx_std_17)
@@ -35,6 +42,18 @@ if(TARGET daqiri_mgbe)
   add_test(NAME daqiri_mgbe_module_recovery_test COMMAND ${Python3_EXECUTABLE}
     ${PROJECT_SOURCE_DIR}/drivers/mgbe/tests/module_recovery_test.py)
   # Requires an explicitly loaded exclusive-port shim; never run via CTest.
+  add_executable(daqiri_mgbe_flow_hardware_test
+    ${PROJECT_SOURCE_DIR}/drivers/mgbe/tests/flow_hardware_test.cpp)
+  target_compile_features(daqiri_mgbe_flow_hardware_test PRIVATE cxx_std_17)
+  target_include_directories(daqiri_mgbe_flow_hardware_test PRIVATE ${PROJECT_SOURCE_DIR}
+    ${PROJECT_SOURCE_DIR}/drivers/mgbe/include)
+  if(BUILD_SHARED_LIBS AND UNIX AND NOT APPLE)
+    target_link_options(daqiri_mgbe_flow_hardware_test PRIVATE "LINKER:--no-as-needed")
+    target_link_libraries(daqiri_mgbe_flow_hardware_test PRIVATE daqiri_mgbe daqiri::daqiri)
+  else()
+    target_link_libraries(daqiri_mgbe_flow_hardware_test PRIVATE
+      "-Wl,--start-group" daqiri_mgbe daqiri::daqiri daqiri_socket "-Wl,--end-group")
+  endif()
   add_executable(daqiri_mgbe_dma_test ${PROJECT_SOURCE_DIR}/drivers/mgbe/tests/dma_test.cpp)
   target_compile_features(daqiri_mgbe_dma_test PRIVATE cxx_std_17)
   target_include_directories(daqiri_mgbe_dma_test PRIVATE ${PROJECT_SOURCE_DIR}

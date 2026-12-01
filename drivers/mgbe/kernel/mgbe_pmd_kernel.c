@@ -2,10 +2,17 @@
 /* Included at the end of ether_linux.c, allowing reuse of its hardware control
  * helpers without exporting driver internals as a second kernel ABI. */
 #include "mgbe_pmd_uapi.h"
+#include "mgbe_flow_validate.h"
 #pragma push_macro("MAX_REG_OFFSET")
+#pragma push_macro("udelay")
 #undef MAX_REG_OFFSET
+#undef udelay
 #include "nvethernetrm/osi/dma/mgbe_dma.h"
+#include "nvethernetrm/osi/core/core_local.h"
+#include "nvethernetrm/osi/core/mgbe_core.h"
+#include "nvethernetrm/osi/core/core_common.h"
 #pragma pop_macro("MAX_REG_OFFSET")
+#pragma pop_macro("udelay")
 #include <linux/capability.h>
 #include <linux/dma-map-ops.h>
 #include <linux/kref.h>
@@ -46,6 +53,8 @@ struct mgbe_pmd {
   struct mgbe_pmd_rss rss;
   u32 queue_count, max_queues;
   bool owner, hw_open, terminal, saved, sysfs_removed, mac_loopback;
+  bool flow_attempted, old_frp_enabled;
+  u32 old_packet_filter, old_vlan_tag, old_rxq_ctrl1;
   const struct net_device_ops* net_ops;
   const struct ethtool_ops* ethtool_ops;
   netdev_features_t features;
@@ -58,6 +67,99 @@ struct mgbe_pmd {
   u32 old_residual, old_ptp_queue;
   u32 old_riwt, old_tx_usecs, old_rx_frames, old_tx_frames;
 };
+
+static void pmd_stop_dma(struct mgbe_pmd* p);
+static struct core_ops* pmd_core_ops(struct mgbe_pmd* p) {
+  /* Pinned vendor layout: osi_core is the first member of core_local. */
+  return ((struct core_local*)p->pdata->osi_core)->ops_p;
+}
+static struct mgbe_pmd_flow_caps pmd_flow_caps(struct mgbe_pmd* p) {
+  struct osi_hw_features* f = &p->pdata->hw_feat;
+  struct core_ops* ops = pmd_core_ops(p);
+  struct mgbe_pmd_flow_caps caps = {.abi = MGBE_PMD_ABI};
+  caps.supported = f->frp_sel && p->pdata->osi_core->mac == OSI_MAC_HW_MGBE_T26X && ops &&
+                   ops->config_frp && ops->update_frp_entry && ops->update_frp_nve;
+  caps.max_entries = min_t(u32, f->max_frp_entries, MGBE_PMD_MAX_FLOW_ENTRIES);
+  caps.max_bytes = min_t(u32, f->max_frp_bytes, 256);
+  return caps;
+}
+static void pmd_restore_flows(struct mgbe_pmd* p) {
+  struct osi_core_priv_data* c = p->pdata->osi_core;
+  struct core_ops* ops = pmd_core_ops(p);
+  struct osi_core_frp_data bypass = {.accept_frame = 1, .reject_frame = 1};
+  unsigned int i;
+  if (!p->flow_attempted) return;
+  writel(p->old_packet_filter, c->base + MAC_PKT_FILTER_REG);
+  writel(p->old_vlan_tag, c->base + MGBE_MAC_VLAN_TR);
+  writel(p->old_rxq_ctrl1, c->base + MGBE_MAC_RQC1R);
+  if (ops->config_frp(c, OSI_DISABLE)) goto failed;
+  if (p->old_frp_enabled) {
+    for (i = 0; i < c->frp_cnt; ++i)
+      if (ops->update_frp_entry(c, i, &c->frp_table[i].data)) goto failed;
+    if (ops->update_frp_entry(c, c->frp_cnt, &bypass)) goto failed;
+    ops->update_frp_nve(c, c->frp_cnt);
+    if (ops->config_frp(c, OSI_ENABLE)) goto failed;
+  }
+  p->flow_attempted = false;
+  return;
+failed:
+  /* The subsequent vendor close resets the MAC even after restore failure. */
+  dev_warn(p->pdata->dev, "PMD: FRP restore failed; resetting MAC on close\n");
+  p->flow_attempted = false;
+}
+static int pmd_set_flows(struct mgbe_pmd* p, const struct mgbe_pmd_flow_program* program) {
+  struct osi_core_priv_data* c = p->pdata->osi_core;
+  struct core_ops* ops = pmd_core_ops(p);
+  struct mgbe_pmd_flow_caps caps = pmd_flow_caps(p);
+  struct osi_ioctl rss = {.cmd = OSI_CMD_CONFIG_RSS};
+  unsigned int i;
+  if (!p->hw_open || p->terminal || p->status->state != MGBE_PMD_CONFIGURED) return -EINVAL;
+  if (!caps.supported) return -EOPNOTSUPP;
+  if (!mgbe_pmd_valid_flow_program(program, p->queue_count, caps.max_entries, caps.max_bytes))
+    return -EINVAL;
+  if (!p->flow_attempted) {
+    p->old_frp_enabled = !!(readl(c->base + MGBE_MTL_OP_MODE) & MGBE_MTL_OP_MODE_FRPE);
+    p->old_packet_filter = readl(c->base + MAC_PKT_FILTER_REG);
+    p->old_vlan_tag = readl(c->base + MGBE_MAC_VLAN_TR);
+    p->old_rxq_ctrl1 = readl(c->base + MGBE_MAC_RQC1R);
+    if (p->old_frp_enabled && (!c->frp_cnt || c->frp_cnt >= caps.max_entries)) return -EOPNOTSUPP;
+    p->flow_attempted = true;
+  }
+  /* No packet DMA runs during programming. FRP owns routing; RSS must not
+   * independently send traffic to the private exception channel. */
+  rss.data.rss.enable = OSI_DISABLE;
+  if (osi_handle_ioctl(c, &rss) || ops->config_frp(c, OSI_DISABLE)) goto failed;
+  /* FRP performs the requested filtering/routing. Let it inspect destinations
+   * beyond the physical MAC, and preserve VLAN headers for offset matching. */
+  writel((p->old_packet_filter | MAC_PFR_PR) & ~(MAC_PFR_VTFE | MAC_PFR_IPFE),
+         c->base + MAC_PKT_FILTER_REG);
+  writel(p->old_vlan_tag & ~MGBE_MAC_VLANTR_EVLS_ALWAYS_STRIP, c->base + MGBE_MAC_VLAN_TR);
+  /* Parser bypasses use ordinary MAC routing. Keep multicast/broadcast on
+   * channel zero too, rather than the vendor's highest-enabled RX queue. */
+  writel(p->old_rxq_ctrl1 & ~MGBE_MAC_RQC1R_MCBCQ, c->base + MGBE_MAC_RQC1R);
+  for (i = 0; i < program->count; ++i) {
+    const struct mgbe_pmd_flow_entry* e = &program->entries[i];
+    struct osi_core_frp_data data = {
+        .match_data = e->value,
+        .match_en = e->mask,
+        .frame_offset = e->offset / 4,
+        .accept_frame = e->flags == MGBE_PMD_FLOW_ROUTE,
+        .next_ins_ctrl = e->flags != MGBE_PMD_FLOW_ROUTE,
+        .ok_index = e->next,
+        /* Thor DCHT=0 selects one channel by index, not a multicast bitmap. */
+        .dcht = OSI_DISABLE,
+        .dma_chsel = e->channel};
+    if (ops->update_frp_entry(c, i, &data)) goto failed;
+  }
+  ops->update_frp_nve(c, program->count - 1);
+  if (ops->config_frp(c, OSI_ENABLE)) goto failed;
+  return 0;
+failed:
+  WRITE_ONCE(p->status->fault, MGBE_PMD_FAULT_DMA);
+  smp_store_release(&p->status->state, MGBE_PMD_FAULT);
+  pmd_stop_dma(p);
+  return -EIO;
+}
 
 bool mgbe_pmd_owned(struct ether_priv_data* pdata) {
   return pdata->pmd && READ_ONCE(pdata->pmd->owner);
@@ -202,6 +304,7 @@ static void pmd_shutdown(struct mgbe_pmd* p) {
   if (p->hw_open) {
     smp_store_release(&p->status->state, MGBE_PMD_IDLE);
     pmd_stop_dma(p);
+    pmd_restore_flows(p);
     /* Vendor close stops PHY/work/IRQs/DMA, asserts MAC and PCS resets and
      * releases power. Keep DMA memory until AFTER this reset completes. */
     ether_close(p->pdata->ndev);
@@ -457,6 +560,21 @@ static long pmd_ioctl(struct file* file, unsigned int cmd, unsigned long arg) {
     goto out;
   }
   switch (cmd) {
+    case MGBE_PMD_IOC_FLOW_CAPS: {
+      struct mgbe_pmd_flow_caps caps = pmd_flow_caps(p);
+      ret = copy_to_user(user, &caps, sizeof(caps)) ? -EFAULT : 0;
+      break;
+    }
+    case MGBE_PMD_IOC_SET_FLOWS: {
+      struct mgbe_pmd_flow_program* program = memdup_user(user, sizeof(*program));
+      if (IS_ERR(program)) {
+        ret = PTR_ERR(program);
+        break;
+      }
+      ret = pmd_set_flows(p, program);
+      kfree(program);
+      break;
+    }
     case MGBE_PMD_IOC_INFO:
       ret = copy_to_user(user, &p->queues[0].info, sizeof(p->queues[0].info)) ? -EFAULT : 0;
       break;
@@ -474,6 +592,10 @@ static long pmd_ioctl(struct file* file, unsigned int cmd, unsigned long arg) {
       break;
     }
     case MGBE_PMD_IOC_GET_RSS:
+      if (p->flow_attempted) {
+        ret = -EOPNOTSUPP;
+        break;
+      }
       if (!p->hw_open) {
         ret = -ENETDOWN;
         break;
@@ -484,7 +606,7 @@ static long pmd_ioctl(struct file* file, unsigned int cmd, unsigned long arg) {
       struct mgbe_pmd_rss rss;
       struct osi_ioctl command = {.cmd = OSI_CMD_CONFIG_RSS};
       unsigned int i;
-      if (!p->hw_open || p->terminal || p->queue_count < 2 ||
+      if (!p->hw_open || p->terminal || p->flow_attempted || p->queue_count < 2 ||
           p->status->state != MGBE_PMD_CONFIGURED) {
         ret = -EINVAL;
         break;

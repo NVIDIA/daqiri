@@ -132,8 +132,9 @@ def prepare(source: pathlib.Path, module: pathlib.Path):
     for filename in ["mgbe_pmd_internal.h", "mgbe_pmd_kernel.c"]:
         originals[filename] = ""
         (module / filename).write_text((prototype / "kernel" / filename).read_text())
-    originals["mgbe_pmd_uapi.h"] = ""
-    (module / "mgbe_pmd_uapi.h").write_text((prototype / "include/mgbe_pmd_uapi.h").read_text())
+    for filename in ["mgbe_pmd_uapi.h", "mgbe_flow_validate.h"]:
+        originals[filename] = ""
+        (module / filename).write_text((prototype / "include" / filename).read_text())
     with (module / "ether_linux.c").open("a") as f:
         f.write('\n/* Experimental PMD control shim, opt-in per port. */\n#include "mgbe_pmd_kernel.c"\n')
     patch = []

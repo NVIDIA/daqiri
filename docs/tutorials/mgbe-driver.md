@@ -10,7 +10,8 @@ The initial implementation targets the pinned IGX Thor kernel/driver package
 and requires 4-KiB system pages. It supports CPU host buffers with direct or
 indirect polling, including mixed modes. Direct TX sends one packet per call;
 indirect TX sends bursts through pinned workers. It rejects GPU memory,
-offloads, timestamps, flow rules and reorder. The ordinary
+offloads, timestamps and reorder. Static hardware flow rules and an automatic
+Linux TAP fallback are supported. The ordinary
 `ibverbs`/`dpdk` raw defaults remain unchanged.
 
 Build with `-DDAQIRI_ENGINE="mgbe"`, or add `mgbe` to an existing engine list.
@@ -70,7 +71,7 @@ Both modes support **up to four hardware RX/TX queue pairs per interface**,
 with IDs `0..N-1` and matching RX/TX queue sets. One application may own up to
 four interfaces. Each queue direction uses a distinct host memory region;
 all regions on one port must have equal ring sizes and frame capacities.
-Hardware RSS distributes IPv4 UDP/TCP flows across the enabled RX queues;
+Without explicit flow rules, hardware RSS distributes IPv4 UDP/TCP flows across the enabled RX queues;
 unhashed traffic uses queue zero. A single flow stays on one queue.
 
 The complete indirect sample is `drivers/mgbe/config/daqiri_mgbe_indirect.yaml`;
@@ -80,7 +81,9 @@ a `cpu_core` are grouped across queues and ports. Poll RX by DAQIRI port ID
 reserving buffers. RX metadata retains the port/queue identity. RX metadata
 pools are sized per queue; TX metadata is shared across the engine.
 
-The module and userspace driver must both use **control ABI v2**. Rebuild and
+The module and userspace driver must both use **control ABI v3**. The public
+`NetworkMatch` addition requires **DAQIRI ABI v4**; rebuild applications and
+Python bindings. Rebuild and
 reload the matching shim after upgrading. The module manager's `--interface`
 accepts a comma-separated list of MGBE netdevs or `all` for multi-port sessions.
 
@@ -103,6 +106,30 @@ and cabled echo smoke test. The source-tree instructions live at
 `drivers/mgbe/config/daqiri_mgbe.yaml`.
 
 ## Hand unhandled frames to Linux
+
+For automatic fallback, set `rx.flow_isolation: true` and add `rx.flows` with
+single-queue actions. The library programs the MGBE hardware parser, reserves
+one private RX/TX queue pair and creates `<netdev>-tap`. Frames missing every
+rule go to Linux; Linux replies use the private TX queue without application
+TAP calls. Assign Linux IP addresses/routes to the TAP while DAQIRI runs.
+The physical port remains exclusively owned by DAQIRI.
+
+At most **three application queue pairs** may be configured with isolation;
+four fail validation before acquiring hardware. Application IDs stay unchanged.
+Workers forwarding TAP traffic use `master_core` with `SCHED_OTHER`; choose a
+housekeeping CPU. Queues are bounded, and `print_stats()` reports fallback
+traffic and drops. No rules plus isolation sends all traffic to TAP. Rules
+without isolation send misses to application queue zero.
+
+Hardware rules support Ethernet MAC addresses, IPv4/UDP fields, explicit
+IPv4/IPv6 TCP/UDP `match.network` fields, a single VLAN ID, UDP flex items and
+eCPRI. Rules are ordered, disable RSS, and consume a finite parser table;
+unsupported actions and table exhaustion fail initialization. See the
+configuration reference for `match.network` and the source-tree driver guide
+for parser limits. Start with `drivers/mgbe/config/daqiri_mgbe_isolated.yaml`.
+
+The following application-controlled helper remains available when automatic
+isolation is disabled.
 
 The optional TAP helper lets Linux handle ARP, ICMP and socket traffic while
 DAQIRI owns the physical port. Rebuild the library and echo example, then run:

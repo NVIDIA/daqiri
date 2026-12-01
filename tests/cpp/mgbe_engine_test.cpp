@@ -2,16 +2,30 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "src/engines/mgbe/daqiri_mgbe_engine.h"
 #include "mgbe_pmd.hpp"
+#include "src/engines/mgbe/mgbe_flow.h"
 #include <daqiri/daqiri.h>
 #include <endian.h>
 #include <array>
+#include <algorithm>
 #include <cassert>
 #include <cstring>
 #include <functional>
+#include <fstream>
+#include <iterator>
 #include <thread>
 #include <chrono>
 #include <atomic>
 #include <sched.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+namespace mgbe {
+struct KernelTapTestAccess {
+  static std::unique_ptr<KernelTap> adopt(const KernelTap::Options& options, int fd) {
+    return std::unique_ptr<KernelTap>(new KernelTap(options, fd));
+  }
+};
+}  // namespace mgbe
 
 using namespace daqiri;
 namespace {
@@ -110,7 +124,6 @@ void validation() {
       [](auto& c) { c.ifs_.push_back(c.ifs_[0]); },
       [](auto& c) { c.ifs_[0].address_ = "../../not-a-netdev"; },
       [](auto& c) { c.ifs_[0].rx_.hardware_timestamps_ = true; },
-      [](auto& c) { c.ifs_[0].rx_.flow_isolation_ = true; },
       [](auto& c) { c.ifs_[0].rx_.queues_[0].poll_mode_ = QueuePollMode::INDIRECT; },
       [](auto& c) { c.ifs_[0].tx_.queues_[0].common_.id_ = 1; },
       [](auto& c) { c.ifs_[0].tx_.queues_[0].common_.offloads_.push_back("tx_eth_src"); },
@@ -520,6 +533,13 @@ struct MultiFixture {
   std::array<std::array<std::unique_ptr<Fixture>, 4>, 4> ports;
   std::array<int, 4> opened{}, closed{};
   bool fail_second_start = false;
+  bool fail_flows = false, fail_tap = false;
+  std::array<mgbe_pmd_flow_program, 4> programs{};
+  std::array<int, 4> tap_peer{{-1, -1, -1, -1}};
+  ~MultiFixture() {
+    for (int fd : tap_peer)
+      if (fd >= 0) close(fd);
+  }
   MultiFixture() {
     for (size_t p = 0; p < 4; ++p)
       for (size_t q = 0; q < 4; ++q) {
@@ -552,6 +572,10 @@ class MultiPort final : public MgbePort {
     if (port_ == 1 && fixture_.fail_second_start)
       throw std::runtime_error("second port link failed");
   }
+  void configure_flows(const std::vector<mgbe::FlowRule>& rules, uint32_t fallback) override {
+    if (fixture_.fail_flows) throw std::runtime_error("simulated parser failure");
+    fixture_.programs[port_] = mgbe::compile_flows(rules, fallback, queues_.size());
+  }
 
  private:
   MultiFixture& fixture_;
@@ -565,8 +589,18 @@ class MultiEngine final : public MgbeEngine {
  protected:
   std::unique_ptr<MgbePort> open_port(const std::string& name, uint32_t ring, uint32_t mtu,
                                       uint32_t count) override {
-    assert(ring == 64 && mtu == 1500 && count == 4);
+    assert(ring == 64 && mtu == 1500 && count >= 1 && count <= 4);
     return std::make_unique<MultiPort>(fixture_, name[4] - '0', count);
+  }
+  std::unique_ptr<mgbe::KernelTap> open_kernel_tap(
+      const mgbe::KernelTap::Options& options) override {
+    if (fixture_.fail_tap) throw std::runtime_error("simulated TAP failure");
+    const size_t port = options.name[4] - '0';
+    assert(options.name == "mgbe" + std::to_string(port) + "_0-tap");
+    int pair[2];
+    assert(socketpair(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, pair) == 0);
+    fixture_.tap_peer[port] = pair[1];
+    return mgbe::KernelTapTestAccess::adopt(options, pair[0]);
   }
 
  private:
@@ -608,6 +642,215 @@ NetworkConfig multiple(bool indirect_mode, size_t ports = 2) {
   }
   assert(validate_network_config(cfg));
   return cfg;
+}
+FlowConfig udp_flow(unsigned queue = 1) {
+  FlowConfig f{};
+  f.id_ = 71;
+  f.action_.type_ = FlowType::QUEUE;
+  f.action_.id_ = queue;
+  f.match_.type_ = FlowMatchType::NETWORK;
+  f.match_.network_match_ = NetworkMatch{};
+  f.match_.network_match_.dst_port_ = 9000;
+  return f;
+}
+std::array<uint8_t, 128> udp_packet(unsigned ihl = 5, unsigned port = 9000) {
+  std::array<uint8_t, 128> p{};
+  p[0] = 2;
+  p[12] = 8;
+  p[14] = 0x40 | ihl;
+  p[23] = 17;
+  p[14 + ihl * 4 + 2] = port >> 8;
+  p[14 + ihl * 4 + 3] = port;
+  return p;
+}
+NetworkConfig isolated(bool indirect_mode) {
+  auto cfg = multiple(indirect_mode, 1);
+  auto& port = cfg.ifs_[0];
+  for (const auto& name : port.rx_.queues_.back().common_.mrs_) cfg.mrs_.erase(name);
+  for (const auto& name : port.tx_.queues_.back().common_.mrs_) cfg.mrs_.erase(name);
+  port.rx_.queues_.pop_back();
+  port.tx_.queues_.pop_back();
+  port.rx_.flow_isolation_ = true;
+  port.rx_.flows_ = {udp_flow()};
+  cfg.common_.master_core_ = cpus()[0];
+  if (indirect_mode)
+    for (auto& q : port.rx_.queues_) q.common_.batch_size_ = 1;
+  assert(validate_network_config(cfg));
+  return cfg;
+}
+void automatic_tap(bool indirect_mode) {
+  auto cfg = isolated(indirect_mode);
+  MultiFixture f;
+  MultiEngine engine(f);
+  assert(engine.set_config_and_initialize(cfg));
+  assert(f.programs[0].count && f.programs[0].entries[f.programs[0].count - 1].channel == 0);
+  // The private DMA channel is serviced without any application polling.
+  auto& private_queue = *f.ports[0][0];
+  const auto packet = udp_packet(5, 9001);
+  std::copy_n(packet.data(), 60, private_queue.rx_pool.data());
+  __atomic_store_n(&private_queue.rx[0].word[3], htole32(first_last | 60), __ATOMIC_RELEASE);
+  std::array<uint8_t, 1514> kernel_packet{};
+  ssize_t size = 0;
+  until([&] {
+    size = recv(f.tap_peer[0], kernel_packet.data(), kernel_packet.size(), 0);
+    return size >= 0;
+  });
+  assert(size == 60 && !memcmp(packet.data(), kernel_packet.data(), size));
+  until([&] { return flags(private_queue.rx[0]) & own; });
+  assert(send(f.tap_peer[0], kernel_packet.data(), size, 0) == size);
+  until([&] { return flags(private_queue.tx[0]) & own; });
+  assert(!memcmp(packet.data(), private_queue.tx_pool.data(), size));
+  complete(private_queue.tx[0]);
+  // Only the configured application channel is visible, including flow IDs.
+  auto& app = *f.ports[0][2];
+  const auto matched = udp_packet();
+  std::copy_n(matched.data(), 60, app.rx_pool.data());
+  __atomic_store_n(&app.rx[0].word[3], htole32(first_last | 60), __ATOMIC_RELEASE);
+  BurstParams* b = nullptr;
+  until([&] { return engine.get_rx_burst(&b, 0, 1) == Status::SUCCESS; });
+  assert(engine.get_packet_flow_id(b, 0) == 71);
+  engine.free_rx_burst(b);
+  assert(engine.get_rx_burst(&b, 0, 3) == Status::INVALID_PARAMETER);
+  assert(engine.wait_for_tx_idle(3000) == Status::SUCCESS);
+  __atomic_store_n(&private_queue.status.state, MGBE_PMD_FAULT, __ATOMIC_RELEASE);
+  until([&] { return engine.get_rx_burst(&b, 0, 0) == Status::INTERNAL_ERROR; });
+  engine.shutdown();
+  assert(f.opened == f.closed);
+  // Parser/TAP creation failures close the acquired device with no worker leaks.
+  for (bool tap_failure : {false, true}) {
+    MultiFixture bad;
+    bad.fail_tap = tap_failure;
+    bad.fail_flows = !tap_failure;
+    MultiEngine failing(bad);
+    assert(!failing.set_config_and_initialize(cfg));
+    assert(bad.opened == bad.closed);
+  }
+}
+void isolation_capacity() {
+  auto cfg = multiple(false, 1);
+  cfg.ifs_[0].rx_.flow_isolation_ = true;
+  cfg.ifs_[0].rx_.flows_ = {udp_flow()};
+  MultiFixture f;
+  MultiEngine engine(f);
+  assert(!engine.set_config_and_initialize(cfg));
+  assert(!f.opened[0]);  // Capacity rejection must precede device acquisition.
+  cfg.ifs_[0].rx_.flow_isolation_ = false;
+  assert(engine.set_config_and_initialize(cfg));  // Four application queues still work.
+  assert(f.tap_peer[0] == -1);
+  engine.shutdown();
+  cfg = isolated(false);
+  cfg.ifs_[0].rx_.flows_.clear();
+  assert(engine.set_config_and_initialize(cfg));  // Empty isolation routes everything to TAP.
+  assert(f.programs[0].count == 1 && f.programs[0].entries[0].channel == 0);
+  engine.shutdown();
+}
+void flow_fields() {
+  auto port = config().ifs_[0];
+  port.rx_.flows_ = {udp_flow(0)};
+  auto matches = [&](const auto& packet, size_t size) {
+    const auto rules = build_mgbe_flows(port);
+    return std::any_of(rules.begin(), rules.end(),
+                       [&](const auto& r) { return mgbe::flow_matches(r, packet.data(), size); });
+  };
+  for (unsigned ihl = 5; ihl <= 15; ++ihl) {
+    auto packet = udp_packet(ihl);
+    assert(matches(packet, 128));
+    packet[21] = 1;  // Noninitial IPv4 fragments have no transport ports.
+    assert(!matches(packet, 128));
+    packet[21] = 0;
+    assert(!matches(packet, 34));
+    assert(!matches(udp_packet(ihl, 9001), 128));
+  }
+  auto& n = port.rx_.flows_[0].match_.network_match_;
+  n.version_ = 6;
+  n.protocol_ = 6;
+  n.match_dst_ = true;
+  n.dst_[15] = 1;
+  std::array<uint8_t, 128> ipv6{};
+  ipv6[12] = 0x86;
+  ipv6[13] = 0xdd;
+  ipv6[14] = 0x60;
+  ipv6[20] = 6;
+  ipv6[53] = 1;
+  ipv6[56] = 9000 >> 8;
+  ipv6[57] = 9000 & 255;
+  assert(matches(ipv6, 128));
+  ipv6[53] = 2;
+  assert(!matches(ipv6, 128));
+  ipv6[53] = 1;
+  ipv6[20] = 17;
+  assert(!matches(ipv6, 128));
+  ipv6[20] = 6;
+  n.match_vlan_ = true;
+  n.vlan_id_ = 37;
+  auto tagged = ipv6;
+  std::copy_backward(tagged.begin() + 12, tagged.begin() + 124, tagged.end());
+  tagged[12] = 0x81;
+  tagged[13] = 0;
+  tagged[14] = 0xa0;
+  tagged[15] = 37;
+  assert(matches(tagged, 128));  // VLAN priority bits are intentionally ignored.
+  tagged[15] = 38;
+  assert(!matches(tagged, 128));
+  auto& m = port.rx_.flows_[0].match_;
+  m = {};
+  m.type_ = FlowMatchType::FLEX_ITEM;
+  port.rx_.flex_items_.push_back({"tag", 9, 9000, 3});
+  m.flex_item_match_.flex_item_id_ = 9;
+  m.flex_item_match_.val_ = 0x12345678;
+  m.flex_item_match_.mask_ = 0xffff00ff;
+  auto p = udp_packet();
+  p[45] = 0x12;
+  p[46] = 0x34;
+  p[47] = 0xff;
+  p[48] = 0x78;
+  assert(matches(p, 128));
+  p[46] ^= 1;
+  assert(!matches(p, 128));
+  m = {};
+  m.type_ = FlowMatchType::ECPRI;
+  m.ecpri_match_.match_msg_type_ = m.ecpri_match_.match_id_ = true;
+  m.ecpri_match_.msg_type_ = 0;
+  m.ecpri_match_.id_ = 0x1234;
+  p = {};
+  p[12] = 0xae;
+  p[13] = 0xfe;
+  p[18] = 0x12;
+  p[19] = 0x34;
+  assert(matches(p, 60));
+  p[19] ^= 1;
+  assert(!matches(p, 60));
+}
+void network_yaml() {
+  std::ifstream input(MGBE_TEST_CONFIG);
+  const std::string base((std::istreambuf_iterator<char>(input)), {});
+  auto parse = [&](const std::string& match, NetworkConfig& cfg) {
+    auto text = base;
+    const auto at = text.find("        rx:\n");
+    assert(at != std::string::npos);
+    text.insert(at + 12,
+                "          flow_isolation: true\n          flows:\n"
+                "            - name: selected\n              id: 71\n"
+                "              action: {type: queue, id: 0}\n              match: " +
+                    match + "\n");
+    return parse_network_config_from_yaml_string(text, cfg);
+  };
+  NetworkConfig cfg{};
+  assert(parse("{network: {version: 6, protocol: tcp, src: '2001:db8::2', dst: '2001:db8::1', "
+               "src_port: 10000, dst_port: 9000, vlan_id: 37}}",
+               cfg) == Status::SUCCESS);
+  const auto& match = cfg.ifs_[0].rx_.flows_[0].match_;
+  assert(match.type_ == FlowMatchType::NETWORK && match.network_match_.protocol_ == 6 &&
+         match.network_match_.dst_[15] == 1 && match.network_match_.vlan_id_ == 37);
+  assert(validate_network_config(cfg) && validate_mgbe_config(cfg));
+  auto other_engine = cfg;
+  other_engine.common_.engine_type = EngineType::IBVERBS;
+  assert(!validate_network_config(other_engine));
+  for (const auto* invalid : {"{network: {version: 5}}", "{network: {protocol: icmp}}",
+                              "{network: {dst_port: 65536}}", "{network: {dst: garbage}}",
+                              "{network: {version: 4, src: '::1'}}", "{network: {vlan_id: 4096}}",
+                              "{network: {dst_port: 9000}, udp_dst: 9001}", "{network: {typo: 1}}"})
+    assert(parse(invalid, cfg) != Status::SUCCESS);
 }
 void multiple_direct_owners() {
   MultiFixture fixture;
@@ -773,6 +1016,11 @@ void partial_failure() {
 }
 }  // namespace
 int main() {
+  isolation_capacity();
+  flow_fields();
+  network_yaml();
+  automatic_tap(false);
+  automatic_tap(true);
   validation();
   rx_ownership();
   empty_poll_reuse();

@@ -57,12 +57,13 @@ remain unchanged; select MGBE explicitly.
   payload exhaustion return the usual no-free-buffer statuses. A held RX buffer
   can block ring rearming; an exhausted RX handoff leaves packets on the bounded
   hardware ring, which can eventually drop new arrivals.
-- No flow steering, flow isolation, reorder, pacing, accurate send, hardware
-  timestamps, offloads or internal-loopback mode through this engine. All
+- No reorder, pacing, accurate send, hardware timestamps, offloads or
+  internal-loopback mode through this engine. Without explicit flow rules,
   IPv4 UDP/TCP flows are distributed across the enabled RX queues by hardware
   RSS, with a per-port key and a balanced 128-entry table. Packets without an
   applicable hash enter queue zero. One flow stays on one queue; several flows
-  are needed to spread receive work over cores. Applications filter traffic.
+  are needed to spread receive work over cores. Hardware matching and automatic
+  Linux fallback are described below.
   Unsupported configuration fails the native validator before hardware opens.
 
 Raw Ethernet frames are exposed directly. Leave the physical Linux netdev
@@ -95,13 +96,83 @@ needs credits; `wait_for_tx_idle()` explicitly drains completions at shutdown.
 No hardware-owned TX slot is reused before its ordered completion and DMA read
 barrier. The indirect worker retains its normal completion and batching loop.
 
-## Optional Linux kernel exception path
+## Hardware matching and automatic Linux fallback
+
+Static `rx.flows` rules are compiled into the MGBE Flexible Receive Parser
+(FRP). They run in configuration order; the first match selects its single
+`action: {type: queue, id: N}` destination. Matching does not require an
+application poller to inspect packets on other queues. Supported criteria:
+
+- Exact Ethernet source/destination MAC addresses (`match.ethernet`), alone
+  or combined with the following criteria.
+- Existing IPv4/UDP fields (`udp_src`, `udp_dst`, `ipv4_src`, `ipv4_dst`,
+  `ipv4_len`). Zero ports/legacy IPv4 addresses retain their wildcard meaning.
+- `match.network`: IPv4 or IPv6, TCP or UDP, optional exact source/destination
+  addresses and ports, and optional single 802.1Q VLAN ID. IPv4 port matching
+  handles all legal IHL values and excludes noninitial fragments. IPv6 matches
+  the base header's next-header field; extension chains do not match a port
+  rule. VLAN priority/DEI bits are ignored; packet bytes retain the VLAN header.
+- Existing UDP flex items: one masked 32-bit comparison at an offset after
+  the UDP header, including comparisons crossing word boundaries.
+- Existing eCPRI EtherType, message type and identifier criteria.
+
+Hardware rule mode disables RSS. A rule selects one queue; grouped RSS
+destinations, transforms, arbitrary protocol parsers and runtime flow changes
+remain unsupported. Rules consume aligned 32-bit parser instructions, including
+guard comparisons and the final catch-all. IPv4 port/flex rules expand over
+eleven IHL values. Hardware limits are queried and checked before DMA starts;
+an unsupported rule or exhausted table fails initialization rather than
+installing a weaker match. `get_packet_flow_id()` returns the first matching
+rule ID, derived in software from the hardware-routed frame.
+
+Set `rx.flow_isolation: true` to create **`<netdev>-tap`**, such as
+`mgbe0_0-tap`. The library reserves one private RX/TX hardware queue pair and
+programs the catch-all to that queue. Its own forwarding worker copies misses
+to TAP and transmits Linux replies; applications need no TAP calls and need
+not poll for fallback traffic. The TAP I/O and forwarding workers run on
+`master_core` under `SCHED_OTHER`; choose a housekeeping CPU. The fallback uses
+bounded queues and may drop under overload; `print_stats()` reports delivered,
+dropped, invalid and error counters. A failed TAP worker faults the session.
+
+Isolation permits **at most three application queue pairs per interface** on
+this four-pair implementation. Defining four with isolation produces a clear
+validation error before opening the NIC. Application queue IDs remain `0..N-1`;
+the private pair is not exposed through the DAQIRI packet API. Isolation with
+no rules sends all traffic to TAP. Without isolation, unmatched traffic enters
+application queue zero and no TAP/private pair is created.
+
+With isolation, physical DMA channel zero is the private pair, including frames
+the parser bypasses because they are shorter than an inspected field. Logical
+application queue `N` maps to DMA channel `N+1`; this does not change DAQIRI
+queue IDs or require polling another application queue for Linux traffic.
+
+[`config/daqiri_mgbe_isolated.yaml`](config/daqiri_mgbe_isolated.yaml) selects
+UDP destination port 9000 for application queue zero and hands everything else
+to Linux:
+
+```bash
+sudo taskset -c 10 build/mgbe/examples/daqiri_mgbe_raw_echo \
+  drivers/mgbe/config/daqiri_mgbe_isolated.yaml
+# While it runs; assign an unused subnet appropriate for your cabled peer:
+sudo ip address add 198.18.77.1/30 dev mgbe0_0-tap
+```
+
+Ordinary Linux applications bind addresses on the TAP. The physical interface
+stays exclusive and unaddressed. Closing the engine removes TAP and its routes.
+Do not use the echo example's manual `--tap` option together with automatic
+isolation. TAP creation requires `CAP_NET_ADMIN` and `/dev/net/tun`.
+
+Rebuild **both** the shim and DAQIRI: this feature uses control **ABI v3** and
+adds `NetworkMatch` to the public C++ flow types (**DAQIRI ABI v4**). Rebuild
+applications and Python bindings against the updated library as well.
+
+## Optional application-controlled Linux exception path
 
 `mgbe::KernelTap` provides a bidirectional TAP interface for Ethernet frames an
 application chooses to hand to Linux. The PMD retains exclusive ownership of
 the physical port; Linux addresses and routes belong to the virtual TAP.
-Rebuild DAQIRI and its echo example to use the helper with the existing control
-ABI. Creating the TAP requires `CAP_NET_ADMIN` and `/dev/net/tun`.
+Use this helper when automatic `flow_isolation` is disabled. Creating the TAP
+requires `CAP_NET_ADMIN` and `/dev/net/tun`.
 
 `send_to_kernel()` copies a frame into a bounded preallocated handoff queue,
 so the caller can immediately release its DMA RX buffer. It returns false on
@@ -208,12 +279,13 @@ queue do not consume another queue's DMA slots. `wait_for_tx_idle()` drains all
 queues; stop new submissions first. A link or DMA fault stops every DMA channel
 on that port and invalidates the DAQIRI session, which requires shutdown/restart.
 
-The control shim and userspace driver must both use **control ABI v2**. Rebuild
+The control shim and userspace driver must both use **control ABI v3**. Rebuild
 and reload the matching module and rebuild applications using the low-level
-C++ driver. ABI v1 configure requests are rejected before DMA allocation. The
+C++ driver. Older ABI configure requests are rejected before DMA allocation. The
 low-level `Device` accepts a queue count and exposes `queue(id)`; RSS key/table
-queries and updates are available before start. DAQIRI uses the default hardware
-RSS distribution; user-supplied flow rules remain unsupported.
+queries and updates are available before start in RSS mode. Explicit hardware
+flow programming is mutually exclusive with RSS; use the ordered FRP rules
+and queried limits described above.
 
 To expose multiple ports, pass a comma-separated netdev list or `all` to the
 module manager's `--interface` option. Acquisition remains exclusive per port,
@@ -222,7 +294,7 @@ live/configured or a dependency is active. For example, after quiescing ports:
 
 ```bash
 drivers/mgbe/container.sh --root python3 drivers/mgbe/manage_module.py load \
-  --module "$PWD/build/mgbe-kernel-v2/nvethernet/nvethernet.ko" \
+  --module "$PWD/build/mgbe-kernel-v3/nvethernet/nvethernet.ko" \
   --interface all --state "$PWD/build/mgbe-module.json" --unload-idle-coe
 ```
 
@@ -243,7 +315,7 @@ privileged NVIDIA build environment and exposes all GPUs.
 docker build --network host -f drivers/mgbe/Dockerfile -t daqiri:mgbe .
 drivers/mgbe/container.sh cmake -S . -B build/mgbe \
   -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON \
-  -DDAQIRI_ENGINE="mgbe" -DDAQIRI_BUILD_PYTHON=OFF
+  -DDAQIRI_ENGINE="mgbe" -DDAQIRI_BUILD_PYTHON=OFF -DDAQIRI_ABI_VERSION=4
 drivers/mgbe/container.sh cmake --build build/mgbe -j8
 drivers/mgbe/container.sh ctest --test-dir build/mgbe --output-on-failure
 
@@ -257,8 +329,29 @@ The default build remains `dpdk ibverbs`. Python builds expose
 link `daqiri::daqiri`; the optional engine is installed as `libdaqiri_mgbe`.
 Driver sources, configuration and management scripts are installed below
 `share/daqiri/drivers/mgbe`.
+The explicit ABI setting also updates older CMake caches; rebuild consumers
+when upgrading from the ABI v3 library.
 For a non-system prefix, add its `lib` directory to `LD_LIBRARY_PATH`; Python
 also needs its `lib/python` directory on `PYTHONPATH`.
+
+The hardware-free tests include parser-program bounds, masked comparisons,
+field layouts, queue-capacity rejection before acquisition, flow IDs,
+bidirectional automatic TAP forwarding in direct/indirect mode, and cleanup
+after parser/TAP initialization failure. For an explicitly acquired test port,
+the separate hardware test checks matching and fallback queues with internal
+MAC loopback, packet contents and repeated ring reuse:
+
+```bash
+# Requires a loaded matching shim and an idle, exclusive test port.
+# This is a correctness test; it does not measure wire latency or bandwidth.
+drivers/mgbe/container.sh --root \
+  build/mgbe/tests/cpp/daqiri_mgbe_flow_hardware_test /dev/mgbe-pmd-mgbe0_0
+```
+
+It is never registered with CTest. Follow with cabled testing of application
+traffic alongside ping and TCP/UDP sockets bound to the automatic TAP. Keep
+startup/loopback failures in the validation record; the experimental startup
+limitations described above remain relevant.
 
 ## Build and install the kernel control shim
 
@@ -276,10 +369,10 @@ git -C /tmp/tegra-oot rev-parse HEAD
 # Install the running kernel's headers and IGX OOT headers first. The builder
 # uses /lib/modules/$(uname -r)/build and the matching OOT Module.symvers.
 drivers/mgbe/container.sh bash drivers/mgbe/build-kernel.sh \
-  /tmp/tegra-oot build/mgbe-kernel-v2 patched
+  /tmp/tegra-oot build/mgbe-kernel-v3 patched
 
 sudo install -d /opt/daqiri/lib/modules/"$(uname -r)"
-sudo install -m 0644 build/mgbe-kernel-v2/nvethernet/nvethernet.ko \
+sudo install -m 0644 build/mgbe-kernel-v3/nvethernet/nvethernet.ko \
   /opt/daqiri/lib/modules/"$(uname -r)"/nvethernet.ko
 ```
 
@@ -313,7 +406,7 @@ drivers/mgbe/container.sh --root python3 drivers/mgbe/manage_module.py load \
 ```
 
 If using the container, bind-mount `/opt/daqiri` to load the installed artifact,
-or use `--module "$PWD/build/mgbe-kernel-v2/nvethernet/nvethernet.ko"` directly.
+or use `--module "$PWD/build/mgbe-kernel-v3/nvethernet/nvethernet.ko"` directly.
 The control node is `/dev/mgbe-pmd-mgbe0_0`, mode 0600. Leave the selected
 kernel netdev down. Configure a compatible cabled peer and establish carrier;
 the application waits briefly for PHY training and refuses to start without it.
