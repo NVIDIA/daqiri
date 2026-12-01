@@ -30,6 +30,8 @@ class MgbeEngine : public Engine {
   MgbeEngine();
   ~MgbeEngine() override;
   bool set_config_and_initialize(const NetworkConfig& config) override;
+  Status set_external_memory_regions(const NetworkConfig& config,
+                                     const MemoryRegionBindings& bindings) override;
   void initialize() override;
   void run() override;
   bool validate_config() const override;

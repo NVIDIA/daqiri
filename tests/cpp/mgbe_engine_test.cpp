@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "src/engines/mgbe/daqiri_mgbe_engine.h"
 #include "mgbe_pmd.hpp"
+#include "mgbe_tap_daqiri.hpp"
 #include "src/engines/mgbe/mgbe_flow.h"
 #include <daqiri/daqiri.h>
 #include <endian.h>
@@ -19,6 +20,13 @@
 #include <sched.h>
 #include <sys/socket.h>
 #include <unistd.h>
+
+namespace daqiri {
+// Existing internal registration helpers used by EngineFactory. Keep the
+// mock engine on the ordinary public API path without opening real hardware.
+void initialize_engine(Engine* engine);
+Engine* get_active_engine();
+}  // namespace daqiri
 
 namespace mgbe {
 struct KernelTapTestAccess {
@@ -152,6 +160,23 @@ void validation() {
     assert(!engine.set_config_and_initialize(cfg));
     assert(f.opened == 0);  // Validation happens before device/DMA acquisition.
   }
+}
+void external_memory_rejected_before_acquisition() {
+  auto cfg = config();
+  std::array<uint8_t, 64 * 2048> memory{};
+  MemoryRegionBindings bindings{{"RX", {memory.data(), memory.size()}}};
+  // Exercise public initialization as well as dispatch through Engine: a
+  // rejected binding must keep its status, reset the factory, and open no NIC.
+  assert(get_active_engine() == nullptr);
+  assert(daqiri_init(cfg, bindings) == Status::NOT_SUPPORTED);
+  assert(get_active_engine() == nullptr && get_engine_type() == EngineType::UNKNOWN);
+  Fixture f;
+  TestEngine engine(f);
+  Engine& base = engine;
+  assert(base.set_external_memory_regions(cfg, bindings) == Status::NOT_SUPPORTED);
+  assert(f.opened == 0);
+  assert(base.set_external_memory_regions(cfg, {}) == Status::SUCCESS);
+  assert(engine.set_config_and_initialize(cfg) && f.opened == 1);
 }
 void rx_ownership() {
   Fixture f;
@@ -339,6 +364,56 @@ std::vector<int> cpus() {
     if (CPU_ISSET(i, &set)) result.push_back(i);
   assert(!result.empty());
   return result;
+}
+void tap_retries_tx_pressure() {
+  Fixture f;
+  TestEngine engine(f);
+  assert(engine.set_config_and_initialize(config()));
+  struct ActiveEngineGuard {
+    Engine* previous = get_active_engine();
+    explicit ActiveEngineGuard(Engine& current) {
+      initialize_engine(&current);
+    }
+    ~ActiveEngineGuard() {
+      initialize_engine(previous);
+    }
+  } active(engine);
+  // Leave all usable TX descriptors hardware-owned. Metadata remains free,
+  // so the public checked API reports NO_FREE_BURST_BUFFERS for this case.
+  for (size_t i = 0; i < 63; ++i) {
+    auto* burst = tx_burst(engine);
+    assert(engine.set_packet_lengths(burst, 0, {60}) == Status::SUCCESS);
+    assert(engine.send_tx_burst(burst) == Status::SUCCESS);
+  }
+  auto* probe = engine.create_tx_burst_params();
+  assert(probe);
+  set_header(probe, 0, 0, 1, 1);
+  assert(get_tx_packet_burst(probe) == Status::NO_FREE_BURST_BUFFERS);
+  free_all_packets_and_burst_tx(probe);
+  int fds[2];
+  assert(!socketpair(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, fds));
+  mgbe::KernelTap::Options options;
+  options.name = "mgbe-test";
+  options.mac = {2, 0, 0, 0, 0, 1};
+  options.worker_cpu = cpus().front();
+  auto tap = mgbe::KernelTapTestAccess::adopt(options, fds[0]);
+  std::array<uint8_t, 60> frame{};
+  frame.fill(0xa5);
+  assert(send(fds[1], frame.data(), frame.size(), 0) == ssize_t(frame.size()));
+  until([&] { return tap->has_tx(); });
+  for (size_t i = 0; i < 8; ++i) {
+    assert(!mgbe::transmit_from_kernel(*tap));
+    assert(tap->has_tx() && tap->stats().from_kernel_delivered == 0);
+  }
+  // Complete one descriptor and retry the same queued frame without a leak
+  // or exception. The frame must be submitted once with its bytes intact.
+  complete(f.tx[0]);
+  assert(mgbe::transmit_from_kernel(*tap));
+  assert(!tap->has_tx() && tap->stats().from_kernel_delivered == 1);
+  assert(flags(f.tx[63]) & own);
+  assert(!std::memcmp(f.tx_pool.data() + 63 * 2048, frame.data(), frame.size()));
+  assert(!mgbe::transmit_from_kernel(*tap));
+  close(fds[1]);
 }
 NetworkConfig indirect(bool rx = true, bool tx = true, bool separate = false) {
   auto cfg = config();
@@ -1042,6 +1117,8 @@ void partial_failure() {
 }
 }  // namespace
 int main() {
+  external_memory_rejected_before_acquisition();
+  tap_retries_tx_pressure();
   isolation_capacity();
   flow_fields();
   shared_flow_yaml();

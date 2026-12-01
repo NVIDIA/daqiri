@@ -18,6 +18,7 @@ inline bool transmit_from_kernel(KernelTap& tap, int port = 0, int queue = 0) {
     daqiri::set_header(burst, port, queue, 1, 1);
     const auto status = daqiri::get_tx_packet_burst(burst);
     if (status == daqiri::Status::NOT_READY || status == daqiri::Status::NO_FREE_PACKET_BUFFERS ||
+        status == daqiri::Status::NO_FREE_BURST_BUFFERS ||
         status == daqiri::Status::RESOURCE_IN_USE) {
       daqiri::free_all_packets_and_burst_tx(burst);
       return false;

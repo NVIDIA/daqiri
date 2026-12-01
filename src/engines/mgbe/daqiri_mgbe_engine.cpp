@@ -591,6 +591,14 @@ std::unique_ptr<mgbe::KernelTap> MgbeEngine::open_kernel_tap(
 bool MgbeEngine::validate_config() const {
   return cfg_.common_.engine_type == EngineType::MGBE && validate_network_config(cfg_);
 }
+Status MgbeEngine::set_external_memory_regions(const NetworkConfig& config,
+                                               const MemoryRegionBindings& bindings) {
+  if (!bindings.empty()) {
+    DAQIRI_LOG_ERROR("MGBE memory is allocated and DMA-mapped by its kernel control shim");
+    return Status::NOT_SUPPORTED;
+  }
+  return Engine::set_external_memory_regions(config, bindings);
+}
 bool MgbeEngine::set_config_and_initialize(const NetworkConfig& config) {
   if (initialized_) return false;
   cfg_ = config;

@@ -865,20 +865,18 @@ static Status daqiri_init_impl(NetworkConfig& config, const MemoryRegionBindings
     }
   }
 
-  if (config.common_.engine_type == EngineType::MGBE && !bindings.empty()) {
-    DAQIRI_LOG_ERROR("MGBE memory is allocated and DMA-mapped by its kernel control shim");
-    return Status::NOT_SUPPORTED;
-  }
-
   EngineFactory::set_engine_type(config.common_.engine_type);
 
   auto engine = &(EngineFactory::get_active_engine());
 
-  if (engine->set_external_memory_regions(config, bindings) != Status::SUCCESS ||
-      engine->set_device_memory_prefixes(config, prefixes) != Status::SUCCESS) {
+  auto memory_status = engine->set_external_memory_regions(config, bindings);
+  if (memory_status == Status::SUCCESS) {
+    memory_status = engine->set_device_memory_prefixes(config, prefixes);
+  }
+  if (memory_status != Status::SUCCESS) {
     reset_active_engine();
     metrics::shutdown();
-    return Status::INVALID_PARAMETER;
+    return memory_status;
   }
 
   if (!engine->set_config_and_initialize(config)) {
