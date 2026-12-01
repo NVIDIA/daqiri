@@ -81,10 +81,9 @@ a `cpu_core` are grouped across queues and ports. Poll RX by DAQIRI port ID
 reserving buffers. RX metadata retains the port/queue identity. RX metadata
 pools are sized per queue; TX metadata is shared across the engine.
 
-The module and userspace driver must both use **control ABI v3**. The public
-`NetworkMatch` addition requires **DAQIRI ABI v4**; rebuild applications and
-Python bindings. Rebuild and
-reload the matching shim after upgrading. The module manager's `--interface`
+The module and userspace driver must both use **control ABI v3**. Flow matching
+uses the existing public DAQIRI ABI v3 types. Rebuild and reload the matching
+shim after upgrading. The module manager's `--interface`
 accepts a comma-separated list of MGBE netdevs or `all` for multi-port sessions.
 
 Before runtime, load the matching shim in exclusive-port mode and quiesce the
@@ -121,12 +120,14 @@ housekeeping CPU. Queues are bounded, and `print_stats()` reports fallback
 traffic and drops. No rules plus isolation sends all traffic to TAP. Rules
 without isolation send misses to application queue zero.
 
-Hardware rules support Ethernet MAC addresses, IPv4/UDP fields, explicit
-IPv4/IPv6 TCP/UDP `match.network` fields, a single VLAN ID, UDP flex items and
-eCPRI. Rules are ordered, disable RSS, and consume a finite parser table;
+Hardware rules use the same Ethernet MAC, IPv4/UDP, UDP flex-item and eCPRI
+flow fields as the ConnectX engines. Address/length-only IPv4 criteria leave
+the IP protocol wildcard; UDP port/flex criteria select UDP. IPv6,
+TCP-specific and VLAN-specific matches are unsupported.
+Rules are ordered, disable RSS, and consume a finite parser table;
 unsupported actions and table exhaustion fail initialization. See the
-configuration reference for `match.network` and the source-tree driver guide
-for parser limits. Start with `drivers/mgbe/config/daqiri_mgbe_isolated.yaml`.
+configuration reference and source-tree driver guide for parser limits.
+Start with `drivers/mgbe/config/daqiri_mgbe_isolated.yaml`.
 
 The following application-controlled helper remains available when automatic
 isolation is disabled.

@@ -66,17 +66,22 @@ std::vector<mgbe::FlowRule> build_mgbe_flows(const InterfaceConfig& port) {
       rules.push_back(std::move(base));
       continue;
     }
-    NetworkMatch n;
+    uint16_t src_port = 0, dst_port = 0;
     const FlexItemConfig* flex = nullptr;
-    if (match.type_ == FlowMatchType::NETWORK) {
-      n = match.network_match_;
-    } else if (match.type_ == FlowMatchType::IPV4_UDP) {
-      n.src_port_ = match.udp_src_;
-      n.dst_port_ = match.udp_dst_;
-      n.match_src_ = match.ipv4_src_ != INADDR_ANY;
-      n.match_dst_ = match.ipv4_dst_ != INADDR_ANY;
-      std::copy_n(reinterpret_cast<const uint8_t*>(&match.ipv4_src_), 4, n.src_.data());
-      std::copy_n(reinterpret_cast<const uint8_t*>(&match.ipv4_dst_), 4, n.dst_.data());
+    if (match.type_ == FlowMatchType::IPV4_UDP) {
+      src_port = match.udp_src_;
+      dst_port = match.udp_dst_;
+      if (!src_port && !dst_port && match.ipv4_src_ == INADDR_ANY &&
+          match.ipv4_dst_ == INADDR_ANY && !match.ipv4_len_) {
+        if (base.terms.empty()) throw std::invalid_argument("empty MGBE flow match");
+        rules.push_back(std::move(base));
+        continue;
+      }
+      if (match.ipv4_src_ != INADDR_ANY)
+        exact(base, 26, reinterpret_cast<const uint8_t*>(&match.ipv4_src_), 4);
+      if (match.ipv4_dst_ != INADDR_ANY)
+        exact(base, 30, reinterpret_cast<const uint8_t*>(&match.ipv4_dst_), 4);
+      if (match.ipv4_len_) be16(base, 16, match.ipv4_len_);
     } else if (match.type_ == FlowMatchType::FLEX_ITEM) {
       const auto found = std::find_if(
           port.rx_.flex_items_.begin(), port.rx_.flex_items_.end(),
@@ -84,41 +89,29 @@ std::vector<mgbe::FlowRule> build_mgbe_flows(const InterfaceConfig& port) {
       if (found == port.rx_.flex_items_.end() || !found->udp_dst_port_)
         throw std::invalid_argument("unknown MGBE flex item or zero UDP activation port");
       flex = &*found;
-      n.dst_port_ = flex->udp_dst_port_;
+      dst_port = flex->udp_dst_port_;
     } else {
       throw std::invalid_argument("unsupported MGBE match type");
     }
-    if ((n.version_ != 4 && n.version_ != 6) || (n.protocol_ != 6 && n.protocol_ != 17) ||
-        (n.match_vlan_ && n.vlan_id_ > 4095))
-      throw std::invalid_argument("invalid MGBE network match");
-    const unsigned ip = n.match_vlan_ ? 18 : 14;
-    if (n.match_vlan_) {
-      be16(base, 12, 0x8100);
-      be16(base, 14, n.vlan_id_, 0x0fff);
-    }
-    be16(base, ip - 2, n.version_ == 4 ? 0x0800 : 0x86dd);
-    octet(base, ip, n.version_ << 4, 0xf0);
-    octet(base, ip + (n.version_ == 4 ? 9 : 6), n.protocol_);
-    if (n.match_src_)
-      exact(base, ip + (n.version_ == 4 ? 12 : 8), n.src_.data(), n.version_ == 4 ? 4 : 16);
-    if (n.match_dst_)
-      exact(base, ip + (n.version_ == 4 ? 16 : 24), n.dst_.data(), n.version_ == 4 ? 4 : 16);
-    if (match.type_ == FlowMatchType::IPV4_UDP && match.ipv4_len_)
-      be16(base, ip + 2, match.ipv4_len_);
-    if (!n.src_port_ && !n.dst_port_ && !flex) {
+    constexpr unsigned ip = 14;
+    be16(base, 12, 0x0800);
+    octet(base, ip, 0x40, 0xf0);
+    // Match the shared ConnectX semantics: address/length-only criteria do
+    // not constrain the IP protocol. UDP ports/flex activation do.
+    if (src_port || dst_port || flex) octet(base, ip + 9, IPPROTO_UDP);
+    if (!src_port && !dst_port && !flex) {
       rules.push_back(std::move(base));
       continue;
     }
     // Port fields exist only in a first IPv4 fragment. Enumerate every legal
-    // IHL instead of silently assuming a 20-byte IPv4 header. IPv6 NETWORK
-    // means a base-header next-header match (extension chains go to fallback).
-    if (n.version_ == 4) be16(base, ip + 6, 0, 0x1fff);
-    for (unsigned ihl = n.version_ == 4 ? 5 : 10; ihl <= (n.version_ == 4 ? 15U : 10U); ++ihl) {
+    // IHL instead of silently assuming a 20-byte IPv4 header.
+    be16(base, ip + 6, 0, 0x1fff);
+    for (unsigned ihl = 5; ihl <= 15; ++ihl) {
       auto r = base;
-      if (n.version_ == 4) octet(r, ip, ihl, 0x0f);
+      octet(r, ip, ihl, 0x0f);
       const unsigned transport = ip + ihl * 4;
-      if (n.src_port_) be16(r, transport, n.src_port_);
-      if (n.dst_port_) be16(r, transport + 2, n.dst_port_);
+      if (src_port) be16(r, transport, src_port);
+      if (dst_port) be16(r, transport + 2, dst_port);
       if (flex)
         be32(r, transport + 8 + flex->offset_, match.flex_item_match_.val_,
              match.flex_item_match_.mask_);

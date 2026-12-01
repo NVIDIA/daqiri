@@ -22,7 +22,7 @@ daqiri:
               id: 1
               action: {type: queue, id: 0}
               match:
-                network: {version: 4, protocol: udp, dst_port: 9000}
+                udp_dst: 9000
           queues:
             - {name: RX, id: 0, poll_mode: direct, memory_regions: [RX]}
         tx:

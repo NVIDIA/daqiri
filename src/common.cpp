@@ -1324,7 +1324,7 @@ bool YAML::convert<daqiri::NetworkConfig>::parse_flow_config(const YAML::Node& f
   if (match.IsDefined() && !daqiri::detail::validate_yaml_mapping_keys(
                                match,
                                {"udp_src", "udp_dst", "ipv4_len", "ipv4_src", "ipv4_dst",
-                                "flex_item_id", "val", "mask", "ethernet", "ecpri", "network"},
+                                "flex_item_id", "val", "mask", "ethernet", "ecpri"},
                                "flow.match")) {
     return false;
   }
@@ -1370,50 +1370,6 @@ bool YAML::convert<daqiri::NetworkConfig>::parse_flow_config(const YAML::Node& f
       DAQIRI_LOG_ERROR("Flow '{}' Ethernet match requires 'src' and/or 'dst'", flow.name_);
       return false;
     }
-  }
-
-  if (match.IsDefined() && match["network"].IsDefined()) {
-    for (const auto& item : match) {
-      const auto key = item.first.as<std::string>();
-      if (key != "network" && key != "ethernet") {
-        DAQIRI_LOG_ERROR("network match may only be combined with Ethernet addresses");
-        return false;
-      }
-    }
-    const auto network = match["network"];
-    if (!daqiri::detail::validate_yaml_mapping_keys(
-            network, {"version", "protocol", "src", "dst", "src_port", "dst_port", "vlan_id"},
-            "flow.match.network"))
-      return false;
-    auto& n = flow.match_.network_match_;
-    n = daqiri::NetworkMatch{};
-    if (!daqiri::detail::parse_optional_yaml_integer(network, "version", uint8_t(4), n.version_,
-                                                     "flow.match.network"))
-      return false;
-    if (n.version_ != 4 && n.version_ != 6) return false;
-    const auto protocol =
-        network["protocol"].IsDefined() ? network["protocol"].as<std::string>() : "udp";
-    if (protocol != "udp" && protocol != "tcp") return false;
-    n.protocol_ = protocol == "udp" ? 17 : 6;
-    if (!daqiri::detail::parse_optional_yaml_integer(network, "src_port", uint16_t(0), n.src_port_,
-                                                     "flow.match.network") ||
-        !daqiri::detail::parse_optional_yaml_integer(network, "dst_port", uint16_t(0), n.dst_port_,
-                                                     "flow.match.network"))
-      return false;
-    n.match_src_ = network["src"].IsDefined();
-    n.match_dst_ = network["dst"].IsDefined();
-    const int family = n.version_ == 4 ? AF_INET : AF_INET6;
-    if ((n.match_src_ &&
-         inet_pton(family, network["src"].as<std::string>().c_str(), n.src_.data()) != 1) ||
-        (n.match_dst_ &&
-         inet_pton(family, network["dst"].as<std::string>().c_str(), n.dst_.data()) != 1))
-      return false;
-    n.match_vlan_ = network["vlan_id"].IsDefined();
-    if (n.match_vlan_ &&
-        (!daqiri::detail::parse_yaml_integer(network["vlan_id"], n.vlan_id_) || n.vlan_id_ > 4095))
-      return false;
-    flow.match_.type_ = daqiri::FlowMatchType::NETWORK;
-    return true;
   }
 
   // eCPRI-over-Ethernet match: selected by the presence of a `match.ecpri` map.

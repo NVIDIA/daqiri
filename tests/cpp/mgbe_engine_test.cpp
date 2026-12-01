@@ -5,6 +5,7 @@
 #include "src/engines/mgbe/mgbe_flow.h"
 #include <daqiri/daqiri.h>
 #include <endian.h>
+#include <arpa/inet.h>
 #include <array>
 #include <algorithm>
 #include <cassert>
@@ -124,6 +125,12 @@ void validation() {
       [](auto& c) { c.ifs_.push_back(c.ifs_[0]); },
       [](auto& c) { c.ifs_[0].address_ = "../../not-a-netdev"; },
       [](auto& c) { c.ifs_[0].rx_.hardware_timestamps_ = true; },
+      [](auto& c) { c.ifs_[0].rx_.flows_.push_back(FlowConfig{}); },
+      [](auto& c) {
+        FlowConfig flow{};
+        flow.match_.type_ = static_cast<FlowMatchType>(123);
+        c.ifs_[0].rx_.flows_.push_back(flow);
+      },
       [](auto& c) { c.ifs_[0].rx_.queues_[0].poll_mode_ = QueuePollMode::INDIRECT; },
       [](auto& c) { c.ifs_[0].tx_.queues_[0].common_.id_ = 1; },
       [](auto& c) { c.ifs_[0].tx_.queues_[0].common_.offloads_.push_back("tx_eth_src"); },
@@ -648,9 +655,8 @@ FlowConfig udp_flow(unsigned queue = 1) {
   f.id_ = 71;
   f.action_.type_ = FlowType::QUEUE;
   f.action_.id_ = queue;
-  f.match_.type_ = FlowMatchType::NETWORK;
-  f.match_.network_match_ = NetworkMatch{};
-  f.match_.network_match_.dst_port_ = 9000;
+  f.match_.type_ = FlowMatchType::IPV4_UDP;
+  f.match_.udp_dst_ = 9000;
   return f;
 }
 std::array<uint8_t, 128> udp_packet(unsigned ihl = 5, unsigned port = 9000) {
@@ -761,38 +767,57 @@ void flow_fields() {
     assert(!matches(packet, 34));
     assert(!matches(udp_packet(ihl, 9001), 128));
   }
-  auto& n = port.rx_.flows_[0].match_.network_match_;
-  n.version_ = 6;
-  n.protocol_ = 6;
-  n.match_dst_ = true;
-  n.dst_[15] = 1;
+  // A UDP-port rule selects IPv4/UDP. Other IP protocols/families
+  // and VLAN-encapsulated traffic must miss these rules.
+  auto tcp = udp_packet();
+  tcp[23] = 6;
+  assert(!matches(tcp, tcp.size()));
   std::array<uint8_t, 128> ipv6{};
   ipv6[12] = 0x86;
   ipv6[13] = 0xdd;
   ipv6[14] = 0x60;
-  ipv6[20] = 6;
+  ipv6[20] = 17;
   ipv6[53] = 1;
   ipv6[56] = 9000 >> 8;
   ipv6[57] = 9000 & 255;
-  assert(matches(ipv6, 128));
-  ipv6[53] = 2;
   assert(!matches(ipv6, 128));
-  ipv6[53] = 1;
-  ipv6[20] = 17;
-  assert(!matches(ipv6, 128));
-  ipv6[20] = 6;
-  n.match_vlan_ = true;
-  n.vlan_id_ = 37;
-  auto tagged = ipv6;
+  auto tagged = udp_packet();
   std::copy_backward(tagged.begin() + 12, tagged.begin() + 124, tagged.end());
   tagged[12] = 0x81;
   tagged[13] = 0;
   tagged[14] = 0xa0;
   tagged[15] = 37;
-  assert(matches(tagged, 128));  // VLAN priority bits are intentionally ignored.
-  tagged[15] = 38;
   assert(!matches(tagged, 128));
   auto& m = port.rx_.flows_[0].match_;
+  m.ipv4_src_ = inet_addr("192.0.2.2");
+  m.ipv4_dst_ = inet_addr("192.0.2.1");
+  m.udp_src_ = 10000;
+  m.ipv4_len_ = 114;
+  auto addressed = udp_packet();
+  std::memcpy(addressed.data() + 26, &m.ipv4_src_, 4);
+  std::memcpy(addressed.data() + 30, &m.ipv4_dst_, 4);
+  addressed[34] = 10000 >> 8;
+  addressed[35] = 10000 & 255;
+  addressed[17] = 114;
+  assert(matches(addressed, 128));
+  for (const unsigned offset : {17U, 29U, 33U, 35U}) {
+    addressed[offset] ^= 1;
+    assert(!matches(addressed, 128));
+    addressed[offset] ^= 1;
+  }
+  m.udp_src_ = m.udp_dst_ = 0;
+  for (uint8_t protocol : {uint8_t(6), uint8_t(1)}) {
+    addressed[23] = protocol;
+    assert(matches(addressed, 128));  // IP-only criteria leave the protocol wildcard.
+  }
+  addressed[33] ^= 1;
+  assert(!matches(addressed, 128));
+  addressed[33] ^= 1;
+  m = {};
+  m.ethernet_match_.match_dst_ = true;
+  std::copy_n(addressed.begin(), 6, m.ethernet_match_.dst_.begin());
+  addressed[13] = 6;  // MAC-only criteria also accept ARP.
+  assert(matches(addressed, 128));
   m = {};
   m.type_ = FlowMatchType::FLEX_ITEM;
   port.rx_.flex_items_.push_back({"tag", 9, 9000, 3});
@@ -821,7 +846,7 @@ void flow_fields() {
   p[19] ^= 1;
   assert(!matches(p, 60));
 }
-void network_yaml() {
+void shared_flow_yaml() {
   std::ifstream input(MGBE_TEST_CONFIG);
   const std::string base((std::istreambuf_iterator<char>(input)), {});
   auto parse = [&](const std::string& match, NetworkConfig& cfg) {
@@ -836,20 +861,21 @@ void network_yaml() {
     return parse_network_config_from_yaml_string(text, cfg);
   };
   NetworkConfig cfg{};
-  assert(parse("{network: {version: 6, protocol: tcp, src: '2001:db8::2', dst: '2001:db8::1', "
-               "src_port: 10000, dst_port: 9000, vlan_id: 37}}",
+  assert(parse("{ipv4_src: '192.0.2.2', ipv4_dst: '192.0.2.1', "
+               "udp_src: 10000, udp_dst: 9000, ipv4_len: 46}",
                cfg) == Status::SUCCESS);
   const auto& match = cfg.ifs_[0].rx_.flows_[0].match_;
-  assert(match.type_ == FlowMatchType::NETWORK && match.network_match_.protocol_ == 6 &&
-         match.network_match_.dst_[15] == 1 && match.network_match_.vlan_id_ == 37);
+  assert(match.type_ == FlowMatchType::IPV4_UDP && match.udp_src_ == 10000 &&
+         match.udp_dst_ == 9000 && match.ipv4_src_ == inet_addr("192.0.2.2") &&
+         match.ipv4_dst_ == inet_addr("192.0.2.1") && match.ipv4_len_ == 46);
   assert(validate_network_config(cfg) && validate_mgbe_config(cfg));
   auto other_engine = cfg;
   other_engine.common_.engine_type = EngineType::IBVERBS;
-  assert(!validate_network_config(other_engine));
-  for (const auto* invalid : {"{network: {version: 5}}", "{network: {protocol: icmp}}",
-                              "{network: {dst_port: 65536}}", "{network: {dst: garbage}}",
-                              "{network: {version: 4, src: '::1'}}", "{network: {vlan_id: 4096}}",
-                              "{network: {dst_port: 9000}, udp_dst: 9001}", "{network: {typo: 1}}"})
+  other_engine.common_.engine = EngineType::IBVERBS;
+  assert(validate_network_config(other_engine));
+  for (const auto* invalid :
+       {"{network: {version: 4, protocol: udp, dst_port: 9000}}", "{ipv6_dst: '2001:db8::1'}",
+        "{tcp_dst: 9000}", "{vlan_id: 37}", "{udp_dst: 65536}", "{ipv4_dst: '::1'}"})
     assert(parse(invalid, cfg) != Status::SUCCESS);
 }
 void multiple_direct_owners() {
@@ -1018,7 +1044,7 @@ void partial_failure() {
 int main() {
   isolation_capacity();
   flow_fields();
-  network_yaml();
+  shared_flow_yaml();
   automatic_tap(false);
   automatic_tap(true);
   validation();

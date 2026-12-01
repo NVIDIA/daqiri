@@ -940,15 +940,6 @@ enum class FlowMatchType {
   FLEX_ITEM,
   ECPRI,
   ETHERNET,
-  NETWORK,  // Explicit IPv4/IPv6 TCP/UDP and optional single 802.1Q tag (MGBE).
-};
-
-struct NetworkMatch {
-  uint8_t version_ = 4, protocol_ = 17;
-  uint16_t src_port_ = 0, dst_port_ = 0;  // Zero is a wildcard.
-  bool match_src_ = false, match_dst_ = false, match_vlan_ = false;
-  std::array<uint8_t, 16> src_{}, dst_{};  // IPv4 uses the first four bytes.
-  uint16_t vlan_id_ = 0;
 };
 
 struct FlowMatch {
@@ -961,7 +952,6 @@ struct FlowMatch {
   FlexItemMatch flex_item_match_;
   EcpriMatch ecpri_match_;
   EthernetMatch ethernet_match_;
-  NetworkMatch network_match_;
 };
 struct FlowConfig {
   std::string name_;

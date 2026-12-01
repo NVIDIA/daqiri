@@ -1498,11 +1498,6 @@ bool validate_network_config(const NetworkConfig& config) {
     }
 
     for (const auto& flow : intf.rx_.flows_) {
-      if (flow.match_.type_ == FlowMatchType::NETWORK &&
-          config.common_.engine_type != EngineType::MGBE) {
-        DAQIRI_LOG_ERROR("Explicit network matches currently require the MGBE engine");
-        pass = false;
-      }
       if (!interface_rx_flow_ids.insert(flow.id_).second) {
         DAQIRI_LOG_ERROR("Duplicate flow ID {} in interface '{}'", flow.id_, intf.name_);
         pass = false;
@@ -1622,10 +1617,6 @@ bool validate_network_config(const NetworkConfig& config) {
     }
 
     for (const auto& flow : intf.tx_.flows_) {
-      if (flow.match_.type_ == FlowMatchType::NETWORK) {
-        DAQIRI_LOG_ERROR("Explicit network matches are RX-only on the MGBE engine");
-        pass = false;
-      }
       const auto actions = flow_config_actions(flow);
       if (actions.size() > kMaxFlowActions) {
         DAQIRI_LOG_ERROR("TX flow '{}' on interface '{}' has {} actions; maximum supported is {}",

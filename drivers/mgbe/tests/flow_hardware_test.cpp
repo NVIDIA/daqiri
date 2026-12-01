@@ -2,6 +2,7 @@
 // Explicit MAC-loopback classification check; never registered with CTest.
 #include "src/engines/mgbe/mgbe_flow.h"
 #include "mgbe_pmd.hpp"
+#include <arpa/inet.h>
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -109,8 +110,7 @@ void exchange(mgbe::Device& d, const Frame& p, unsigned destination, size_t leng
               << " errors=" << d.queue(q).counters().rx_errors << '\n';
   throw std::runtime_error("hardware classification timeout");
 }
-void check(const std::string& device, unsigned version, unsigned proto, unsigned ihl, bool vlan,
-           bool flex = false, bool ecpri = false) {
+void check(const std::string& device, unsigned ihl, bool flex = false, bool ecpri = false) {
   mgbe::Device d(device, 64, 1500, 4);
   daqiri::InterfaceConfig port{};
   port.rx_.queues_.resize(3);
@@ -118,17 +118,16 @@ void check(const std::string& device, unsigned version, unsigned proto, unsigned
   f.id_ = 71;
   f.action_.id_ = 2;
   auto& m = f.match_;
-  m.type_ = daqiri::FlowMatchType::NETWORK;
-  auto& n = m.network_match_;
-  n.version_ = version;
-  n.protocol_ = proto;
-  n.dst_port_ = 9000;
-  n.match_vlan_ = vlan;
-  n.vlan_id_ = 37;
-  Frame matched = network(d.queue().info().mac, version, proto, ihl, vlan), missed = matched;
-  be16(missed, (vlan ? 18 : 14) + ihl * 4 + 2, 9001);
-  checksum(missed, version, proto, ihl, vlan);
+  m.type_ = daqiri::FlowMatchType::IPV4_UDP;
+  m.udp_src_ = 10000;
+  m.udp_dst_ = 9000;
+  m.ipv4_src_ = inet_addr("192.0.2.2");
+  m.ipv4_dst_ = inet_addr("192.0.2.1");
+  Frame matched = network(d.queue().info().mac, 4, 17, ihl, false), missed = matched;
+  be16(missed, 14 + ihl * 4 + 2, 9001);
+  checksum(missed, 4, 17, ihl, false);
   if (flex) {
+    m = {};
     m.type_ = daqiri::FlowMatchType::FLEX_ITEM;
     port.rx_.flex_items_.push_back({"sample", 9, 9000, 3});
     m.flex_item_match_ = {9, 0x12345678, 0xffff00ff};
@@ -142,6 +141,7 @@ void check(const std::string& device, unsigned version, unsigned proto, unsigned
     checksum(missed, 4, 17, 5, false);
   }
   if (ecpri) {
+    m = {};
     m.type_ = daqiri::FlowMatchType::ECPRI;
     m.ecpri_match_ = {true, 0, true, 0x1234};
     be16(matched, 12, 0xaefe);
@@ -153,6 +153,14 @@ void check(const std::string& device, unsigned version, unsigned proto, unsigned
     missed[19] ^= 1;
   }
   port.rx_.flows_ = {f};
+  if (!ecpri) {
+    auto ip_only = f;
+    ip_only.id_ = 73;
+    ip_only.action_.id_ = 1;
+    ip_only.match_ = {};
+    ip_only.match_.ipv4_src_ = inet_addr("198.51.100.7");
+    port.rx_.flows_.push_back(ip_only);
+  }
   auto rules = daqiri::build_mgbe_flows(port);
   // A second ordered Ethernet rule exercises AND guards and a distinct channel.
   mgbe::FlowRule second{{}, 1, 72};
@@ -172,6 +180,26 @@ void check(const std::string& device, unsigned version, unsigned proto, unsigned
     other[6] = 0xf0;
     exchange(d, other, 1);
   }
+  // These packet formats are outside the shared IPv4/UDP match. They must
+  // reach the fallback channel, including when their ports happen to agree.
+  if (!ecpri) {
+    for (const auto& unmatched : {network(d.queue().info().mac, 4, 6, 5, false),
+                                  network(d.queue().info().mac, 6, 17, 10, false),
+                                  network(d.queue().info().mac, 4, 17, 5, true)})
+      exchange(d, unmatched, 3);
+    auto ip_only = network(d.queue().info().mac, 4, 6, 5, false);
+    const auto source = inet_addr("198.51.100.7");
+    std::memcpy(ip_only.data() + 26, &source, 4);
+    checksum(ip_only, 4, 6, 5, false);
+    exchange(d, ip_only, 1);
+    ip_only = network(d.queue().info().mac, 4, 17, 5, false);
+    std::memcpy(ip_only.data() + 26, &source, 4);
+    checksum(ip_only, 4, 17, 5, false);
+    exchange(d, ip_only, 1);
+    ip_only[29] ^= 1;
+    checksum(ip_only, 4, 17, 5, false);
+    exchange(d, ip_only, 3);
+  }
   if (flex) {
     // A legal, empty UDP datagram is shorter than this flex item. Hardware
     // bypasses FRP to channel zero: the engine reserves it for isolation TAP.
@@ -188,9 +216,12 @@ void check(const std::string& device, unsigned version, unsigned proto, unsigned
     std::fill_n(options.data(), 6, 2);  // Promiscuous, nonlocal unicast bypass.
     exchange(d, options, 0, 82);
   }
-  std::cout << "PASS IPv" << version << " protocol=" << proto << " ihl=" << ihl << " vlan=" << vlan
-            << " flex=" << flex << " ecpri=" << ecpri << " entries=" << program.count
-            << " checked=" << (flex ? 387 : 384) << '\n';
+  std::cout << "PASS IPv4/UDP ihl=" << ihl << " flex=" << flex << " ecpri=" << ecpri
+            << " entries=" << program.count << " checked="
+            << (ecpri  ? 384
+                : flex ? 393
+                       : 390)
+            << '\n';
 }
 }  // namespace
 int main(int argc, char** argv) {
@@ -198,18 +229,13 @@ int main(int argc, char** argv) {
     require(argc == 2 || (argc == 3 && std::string(argv[2]) == "flex"),
             "usage: daqiri_mgbe_flow_hardware_test /dev/mgbe-pmd-mgbe0_0 [flex]");
     if (argc == 3) {
-      check(argv[1], 4, 17, 5, false, true);
+      check(argv[1], 5, true);
       return 0;
     }
-    check(argv[1], 4, 17, 5, false);
-    check(argv[1], 4, 17, 15, false);
-    check(argv[1], 4, 6, 7, false);
-    check(argv[1], 6, 17, 10, false);
-    check(argv[1], 6, 6, 10, false);
-    check(argv[1], 4, 17, 5, true);
-    check(argv[1], 6, 6, 10, true);
-    check(argv[1], 4, 17, 5, false, true);
-    check(argv[1], 4, 17, 5, false, false, true);
+    check(argv[1], 5);
+    check(argv[1], 15);
+    check(argv[1], 5, true);
+    check(argv[1], 5, false, true);
   } catch (const std::exception& e) {
     std::cerr << e.what() << '\n';
     return 1;

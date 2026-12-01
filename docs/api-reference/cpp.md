@@ -1424,12 +1424,11 @@ runtime flow/resource operations, GPU memory, timestamps and scheduling are unsu
 See [driver build, installation and configuration](../tutorials/mgbe-driver.md).
 
 Static MGBE rules support existing Ethernet, IPv4/UDP, flex-item and eCPRI
-matches, plus `FlowMatchType::NETWORK` and `FlowMatch::network_match_`.
-`NetworkMatch` selects `version_` (4/6), `protocol_` (6 TCP/17 UDP), optional
-source/destination addresses (`match_src_`/`match_dst_` and `src_`/`dst_`, IPv4
-in the first four bytes), ports (zero wildcard), and a single VLAN ID
-(`match_vlan_`, `vlan_id_`). This public type addition requires DAQIRI ABI v4;
-rebuild consumers and use the matching control ABI v3 shim.
+matches through the same `FlowMatch` fields used by the ConnectX engines.
+IPv4 address/length-only criteria leave the IP protocol wildcard; UDP
+port/flex criteria select UDP. IPv6, TCP-specific and VLAN-specific matches
+are unsupported. Public DAQIRI ABI v3 is unchanged; use the matching control
+ABI v3 shim.
 
 With `rx.flow_isolation_ = true`, the library reserves a private hardware queue
 pair and automatically forwards misses and Linux replies through `<netdev>-tap`.

@@ -575,8 +575,7 @@ void bind_enums(py::module_& m) {
       .value("IPV4_UDP", FlowMatchType::IPV4_UDP)
       .value("FLEX_ITEM", FlowMatchType::FLEX_ITEM)
       .value("ECPRI", FlowMatchType::ECPRI)
-      .value("ETHERNET", FlowMatchType::ETHERNET)
-      .value("NETWORK", FlowMatchType::NETWORK);
+      .value("ETHERNET", FlowMatchType::ETHERNET);
 
   py::enum_<FlowOpType>(m, "FlowOpType")
       .value("ADD_RX", FlowOpType::ADD_RX)
@@ -834,19 +833,6 @@ void bind_config_types(py::module_& m) {
       .def_readwrite("val", &FlexItemMatch::val_)
       .def_readwrite("mask", &FlexItemMatch::mask_);
 
-  py::class_<NetworkMatch>(m, "NetworkMatch")
-      .def(py::init<>())
-      .def_readwrite("version", &NetworkMatch::version_)
-      .def_readwrite("protocol", &NetworkMatch::protocol_)
-      .def_readwrite("src_port", &NetworkMatch::src_port_)
-      .def_readwrite("dst_port", &NetworkMatch::dst_port_)
-      .def_readwrite("match_src", &NetworkMatch::match_src_)
-      .def_readwrite("match_dst", &NetworkMatch::match_dst_)
-      .def_readwrite("src", &NetworkMatch::src_)
-      .def_readwrite("dst", &NetworkMatch::dst_)
-      .def_readwrite("match_vlan", &NetworkMatch::match_vlan_)
-      .def_readwrite("vlan_id", &NetworkMatch::vlan_id_);
-
   py::class_<FlowMatch>(m, "FlowMatch")
       .def(py::init<>())
       .def_readwrite("type", &FlowMatch::type_)
@@ -856,8 +842,7 @@ void bind_config_types(py::module_& m) {
       .def_readwrite("ipv4_src", &FlowMatch::ipv4_src_)
       .def_readwrite("ipv4_dst", &FlowMatch::ipv4_dst_)
       .def_readwrite("flex_item_match", &FlowMatch::flex_item_match_)
-      .def_readwrite("ethernet_match", &FlowMatch::ethernet_match_)
-      .def_readwrite("network_match", &FlowMatch::network_match_);
+      .def_readwrite("ethernet_match", &FlowMatch::ethernet_match_);
 
   py::class_<FlowConfig>(m, "FlowConfig")
       .def(py::init<>())

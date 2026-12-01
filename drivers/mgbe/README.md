@@ -107,14 +107,16 @@ application poller to inspect packets on other queues. Supported criteria:
   or combined with the following criteria.
 - Existing IPv4/UDP fields (`udp_src`, `udp_dst`, `ipv4_src`, `ipv4_dst`,
   `ipv4_len`). Zero ports/legacy IPv4 addresses retain their wildcard meaning.
-- `match.network`: IPv4 or IPv6, TCP or UDP, optional exact source/destination
-  addresses and ports, and optional single 802.1Q VLAN ID. IPv4 port matching
-  handles all legal IHL values and excludes noninitial fragments. IPv6 matches
-  the base header's next-header field; extension chains do not match a port
-  rule. VLAN priority/DEI bits are ignored; packet bytes retain the VLAN header.
 - Existing UDP flex items: one masked 32-bit comparison at an offset after
   the UDP header, including comparisons crossing word boundaries.
 - Existing eCPRI EtherType, message type and identifier criteria.
+
+These are the existing DAQIRI flow fields also used by the ConnectX engines;
+MGBE adds no match syntax or public flow types. Address/length-only rules
+select untagged IPv4 and leave the IP protocol wildcard, as on ConnectX.
+UDP ports or flex activation additionally select UDP. IPv4 port matching
+handles all legal IHL values and excludes noninitial fragments. IPv6,
+TCP-specific and VLAN-specific matches are unsupported.
 
 Hardware rule mode disables RSS. A rule selects one queue; grouped RSS
 destinations, transforms, arbitrary protocol parsers and runtime flow changes
@@ -163,8 +165,8 @@ Do not use the echo example's manual `--tap` option together with automatic
 isolation. TAP creation requires `CAP_NET_ADMIN` and `/dev/net/tun`.
 
 Rebuild **both** the shim and DAQIRI: this feature uses control **ABI v3** and
-adds `NetworkMatch` to the public C++ flow types (**DAQIRI ABI v4**). Rebuild
-applications and Python bindings against the updated library as well.
+the existing public **DAQIRI ABI v3**. Consumers built against the temporary
+ABI v4 flow extension must be rebuilt against the restored ABI v3 library.
 
 ## Optional application-controlled Linux exception path
 
@@ -315,7 +317,7 @@ privileged NVIDIA build environment and exposes all GPUs.
 docker build --network host -f drivers/mgbe/Dockerfile -t daqiri:mgbe .
 drivers/mgbe/container.sh cmake -S . -B build/mgbe \
   -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON \
-  -DDAQIRI_ENGINE="mgbe" -DDAQIRI_BUILD_PYTHON=OFF -DDAQIRI_ABI_VERSION=4
+  -DDAQIRI_ENGINE="mgbe" -DDAQIRI_BUILD_PYTHON=OFF -DDAQIRI_ABI_VERSION=3
 drivers/mgbe/container.sh cmake --build build/mgbe -j8
 drivers/mgbe/container.sh ctest --test-dir build/mgbe --output-on-failure
 
@@ -329,8 +331,8 @@ The default build remains `dpdk ibverbs`. Python builds expose
 link `daqiri::daqiri`; the optional engine is installed as `libdaqiri_mgbe`.
 Driver sources, configuration and management scripts are installed below
 `share/daqiri/drivers/mgbe`.
-The explicit ABI setting also updates older CMake caches; rebuild consumers
-when upgrading from the ABI v3 library.
+The explicit ABI setting also updates CMake caches from the temporary ABI v4
+flow extension; consumers of that extension must be rebuilt.
 For a non-system prefix, add its `lib` directory to `LD_LIBRARY_PATH`; Python
 also needs its `lib/python` directory on `PYTHONPATH`.
 
