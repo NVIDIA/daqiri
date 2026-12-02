@@ -27,6 +27,7 @@
 #include <cstring>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <poll.h>
 #include <pthread.h>
 #include <sched.h>
 #include <sys/socket.h>
@@ -52,21 +53,6 @@ namespace {
 
 constexpr size_t kMaxUdpPayloadBytes = 65507;
 constexpr uint32_t kMaxUdpRxBatch = 32;
-
-bool parse_ipv4_addr(const std::string& ip, uint16_t port, sockaddr_in* addr) {
-  if (addr == nullptr) { return false; }
-
-  std::memset(addr, 0, sizeof(sockaddr_in));
-  addr->sin_family = AF_INET;
-  addr->sin_port = htons(port);
-
-  if (inet_pton(AF_INET, ip.c_str(), &addr->sin_addr) != 1) {
-    DAQIRI_LOG_ERROR("Invalid IPv4 address '{}'", ip);
-    return false;
-  }
-
-  return true;
-}
 
 std::string sockaddr_to_ip(const sockaddr_in& addr) {
   char ip_buf[INET_ADDRSTRLEN] = {0};
@@ -101,6 +87,17 @@ bool pin_socket_rx_thread(int cpu_core, uint16_t port, const char* transport) {
 }
 
 }  // namespace
+
+bool SocketEngine::parse_ipv4_addr(const std::string& ip, uint16_t port, sockaddr_in* addr) {
+  *addr = {};
+  addr->sin_family = AF_INET;
+  addr->sin_port = htons(port);
+  if (::inet_pton(AF_INET, ip.c_str(), &addr->sin_addr) == 1) {
+    return true;
+  }
+  DAQIRI_LOG_ERROR("Invalid IPv4 address '{}'", ip);
+  return false;
+}
 
 SocketEngine::SocketEngine() = default;
 
@@ -205,10 +202,13 @@ void SocketEngine::initialize() {
       ep->socket_cfg = if_cfg.socket_;
       ep->rx_queue = select_queue_id(if_cfg.rx_.queues_);
       ep->tx_queue = select_queue_id(if_cfg.tx_.queues_);
+      if (ep->socket_cfg.mode_ == SocketMode::DEFERRED && if_cfg.rx_.queues_.empty()) {
+        ep->rx_queue = ep->tx_queue;
+      }
       ep->rx_cpu_core = select_cpu_core(if_cfg.rx_.queues_);
       if (cfg_.common_.protocol == SocketProtocol::UDP) {
         ep->rx_batch_size = select_batch_size(if_cfg.rx_.queues_);
-        if (ep->socket_cfg.mode_ == SocketMode::SERVER && ep->socket_cfg.remote_ip_.empty() &&
+        if (ep->socket_cfg.mode_ != SocketMode::CLIENT && ep->socket_cfg.remote_ip_.empty() &&
             ep->rx_batch_size > 1) {
           DAQIRI_LOG_WARN(
               "UDP server '{}' has no configured remote_addr; limiting RX batch_size to 1",
@@ -240,6 +240,9 @@ void SocketEngine::initialize() {
     }
 
     for (auto& ep : endpoints_) {
+      if (ep->socket_cfg.mode_ == SocketMode::DEFERRED) {
+        continue;
+      }
       if (cfg_.common_.protocol == SocketProtocol::TCP) {
         setup_tcp_endpoint(*ep);
       } else if (cfg_.common_.protocol == SocketProtocol::UDP) {
@@ -367,7 +370,18 @@ Status SocketEngine::get_tx_packet_burst(BurstParams* burst) {
 
   if (burst == nullptr) { return Status::INVALID_PARAMETER; }
 
+  const auto conn_id = get_connection_id(burst);
+  const bool runtime = is_runtime_socket_id(conn_id);
   const auto* ep = endpoint_for_port(burst->hdr.hdr.port_id);
+  if (runtime) {
+    const auto socket = find_runtime_socket(conn_id);
+    if (!socket || socket->listener || !socket->open.load()) {
+      return Status::INVALID_PARAMETER;
+    }
+    ep = deferred_socket_profile();
+    burst->hdr.hdr.port_id = ep->port;
+    burst->hdr.hdr.q_id = ep->tx_queue;
+  }
   const auto num_pkts = burst->hdr.hdr.num_pkts > 0 ? burst->hdr.hdr.num_pkts : (ep ? ep->tx_batch_size : 1);
   const auto pkt_size = ep ? ep->max_packet_size : static_cast<size_t>(65536);
 
@@ -462,6 +476,10 @@ bool SocketEngine::is_tx_burst_available(BurstParams* burst) {
 #endif
   }
 
+  if (burst != nullptr && is_runtime_socket_id(get_connection_id(burst))) {
+    const auto socket = find_runtime_socket(get_connection_id(burst));
+    return socket && !socket->listener && socket->open.load();
+  }
   return true;
 }
 
@@ -610,18 +628,22 @@ void SocketEngine::close_all_connections() {
 void SocketEngine::clear_rx_queues() {
   for (auto& ep : endpoints_) {
     if (ep == nullptr || ep->rx_queue_state == nullptr) { continue; }
-    std::lock_guard<std::mutex> lock(ep->rx_queue_state->mutex);
-    while (!ep->rx_queue_state->bursts.empty()) {
-      auto* burst = ep->rx_queue_state->bursts.front();
-      ep->rx_queue_state->bursts.pop();
-      if (burst != nullptr) {
-        free_all_packets(burst);
-        free_rx_burst(burst);
-      }
-    }
-    ep->rx_queue_state->queued_packets = 0;
-    ep->rx_queue_state->reserved_packets = 0;
+    clear_rx_queue(*ep->rx_queue_state);
   }
+}
+
+void SocketEngine::clear_rx_queue(RxQueueState& queue) {
+  std::lock_guard<std::mutex> lock(queue.mutex);
+  while (!queue.bursts.empty()) {
+    auto* burst = queue.bursts.front();
+    queue.bursts.pop();
+    if (burst != nullptr) {
+      free_all_packets(burst);
+      free_rx_burst(burst);
+    }
+  }
+  queue.queued_packets = 0;
+  queue.reserved_packets = 0;
 }
 
 void SocketEngine::shutdown() {
@@ -651,6 +673,7 @@ void SocketEngine::shutdown() {
   }
 
   running_.store(false);
+  close_runtime_sockets();
 
   for (auto& ep : endpoints_) {
     if (ep == nullptr) { continue; }
@@ -803,6 +826,18 @@ Status SocketEngine::get_rx_burst(BurstParams** burst, uintptr_t conn_id, bool s
 #endif
   }
 
+  if (is_runtime_socket_id(conn_id)) {
+    if (burst == nullptr) {
+      return Status::INVALID_PARAMETER;
+    }
+    *burst = nullptr;
+    const auto socket = find_runtime_socket(conn_id);
+    if (!socket || socket->listener || !socket->open.load()) {
+      return Status::INVALID_PARAMETER;
+    }
+    return pop_rx_burst(socket->udp ? socket->udp->rx_queue_state : socket->tcp->rx_queue, burst);
+  }
+
   std::shared_ptr<ConnectionState> conn;
   {
     std::lock_guard<std::mutex> lock(state_mutex_);
@@ -903,14 +938,17 @@ bool SocketEngine::send_tcp_burst(int fd, BurstParams* burst, size_t* sent_pkts,
       batch[0].iov_len -= iov_off;
     }
 
-    const ssize_t sent = ::writev(fd, batch.data(), static_cast<int>(batch_n));
+    msghdr message{};
+    message.msg_iov = batch.data();
+    message.msg_iovlen = batch_n;
+    const ssize_t sent = ::sendmsg(fd, &message, MSG_NOSIGNAL);
     if (sent < 0) {
       if (errno == EINTR) { continue; }
-      DAQIRI_LOG_ERROR("TCP writev failed: {}", strerror(errno));
+      DAQIRI_LOG_ERROR("TCP sendmsg failed: {}", strerror(errno));
       return false;
     }
     if (sent == 0) {
-      DAQIRI_LOG_ERROR("TCP writev returned zero without progress");
+      DAQIRI_LOG_ERROR("TCP sendmsg returned zero without progress");
       return false;
     }
 
@@ -935,7 +973,7 @@ bool SocketEngine::send_tcp_burst(int fd, BurstParams* burst, size_t* sent_pkts,
 }
 
 bool SocketEngine::send_udp_burst(EndpointState& ep, BurstParams* burst, size_t* sent_pkts,
-                               uint64_t* sent_bytes) {
+                                  uint64_t* sent_bytes, int flags) {
   if (sent_pkts != nullptr) { *sent_pkts = 0; }
   if (sent_bytes != nullptr) { *sent_bytes = 0; }
   if (burst == nullptr || burst->pkts[0] == nullptr || burst->pkt_lens[0] == nullptr) { return false; }
@@ -985,7 +1023,7 @@ bool SocketEngine::send_udp_burst(EndpointState& ep, BurstParams* burst, size_t*
   while (offset < num_pkts) {
     auto* batch = msgs.data() + offset;
     const auto remaining = static_cast<unsigned int>(num_pkts - offset);
-    const int sent = ::sendmmsg(ep.udp_fd, batch, remaining, 0);
+    const int sent = ::sendmmsg(ep.udp_fd, batch, remaining, flags);
     if (sent < 0) {
       if (errno == EINTR) { continue; }
       DAQIRI_LOG_ERROR("UDP sendmmsg failed: {}", strerror(errno));
@@ -1018,6 +1056,10 @@ Status SocketEngine::send_tx_burst(BurstParams* burst) {
 
   if (burst == nullptr || burst->pkts[0] == nullptr || burst->pkt_lens[0] == nullptr) {
     return Status::INVALID_PARAMETER;
+  }
+  const auto conn_id = get_connection_id(burst);
+  if (is_runtime_socket_id(conn_id)) {
+    return send_runtime_burst(conn_id, burst);
   }
 
   EndpointState* ep = endpoint_for_port(burst->hdr.hdr.port_id);
@@ -1513,7 +1555,16 @@ void SocketEngine::tcp_rx_loop(std::shared_ptr<ConnectionState> conn) {
     max_size = ep->max_packet_size;
     rx_cpu_core = ep->rx_cpu_core;
   }
-  const bool startup_ok = pin_socket_rx_thread(rx_cpu_core, conn->port, "TCP");
+  bool startup_ok = pin_socket_rx_thread(rx_cpu_core, conn->port, "TCP");
+  std::vector<uint8_t> tmp;
+  if (startup_ok) {
+    try {
+      tmp.resize(max_size);
+    } catch (const std::exception& e) {
+      DAQIRI_LOG_ERROR("TCP RX buffer allocation failed: {}", e.what());
+      startup_ok = false;
+    }
+  }
   {
     std::lock_guard<std::mutex> lock(conn->rx_start_mutex);
     conn->rx_start_success = startup_ok;
@@ -1522,11 +1573,11 @@ void SocketEngine::tcp_rx_loop(std::shared_ptr<ConnectionState> conn) {
   conn->rx_start_cv.notify_one();
   if (!startup_ok) {
     conn->running.store(false);
-    close_fd(conn->fd);
+    if (!conn->runtime_managed) {
+      close_fd(conn->fd);
+    }
     return;
   }
-
-  std::vector<uint8_t> tmp(max_size);
 
   while (running_.load() && conn->running.load()) {
     // Wait for data without consuming it or reserving shared queue capacity.
@@ -1583,19 +1634,43 @@ void SocketEngine::tcp_rx_loop(std::shared_ptr<ConnectionState> conn) {
   }
 
   conn->running.store(false);
-  close_fd(conn->fd);
+  if (!conn->runtime_managed) {
+    close_fd(conn->fd);
+  }
 }
 
 void SocketEngine::udp_rx_loop(int if_index) {
   if (if_index < 0 || if_index >= static_cast<int>(endpoints_.size())) { return; }
   auto* ep = endpoints_[if_index].get();
   if (ep == nullptr) { return; }
+  receive_udp(*ep, nullptr, -1);
+}
+
+void SocketEngine::receive_udp(EndpointState& endpoint, const std::atomic<bool>* socket_open,
+                               int wake_fd) {
+  auto* ep = &endpoint;
 
   bool startup_ok = ep->udp_fd >= 0;
   if (!startup_ok) {
     DAQIRI_LOG_ERROR("UDP RX I/O thread for port {} has no socket", ep->port);
   } else {
     startup_ok = pin_socket_rx_thread(ep->rx_cpu_core, ep->port, "UDP");
+  }
+  const size_t rx_batch_size = ep->rx_batch_size;
+  std::vector<uint8_t> rx_storage;
+  std::vector<mmsghdr> msgs;
+  std::vector<iovec> iovs;
+  std::vector<sockaddr_in> peers;
+  if (startup_ok) {
+    try {
+      rx_storage.resize(ep->max_packet_size * rx_batch_size);
+      msgs.resize(rx_batch_size);
+      iovs.resize(rx_batch_size);
+      peers.resize(rx_batch_size);
+    } catch (const std::exception& e) {
+      DAQIRI_LOG_ERROR("UDP RX buffer allocation failed: {}", e.what());
+      startup_ok = false;
+    }
   }
   {
     std::lock_guard<std::mutex> lock(ep->io_start_mutex);
@@ -1607,12 +1682,6 @@ void SocketEngine::udp_rx_loop(int if_index) {
     return;
   }
 
-  const size_t rx_batch_size = ep->rx_batch_size;
-  std::vector<uint8_t> rx_storage(ep->max_packet_size * rx_batch_size);
-  std::vector<mmsghdr> msgs(rx_batch_size);
-  std::vector<iovec> iovs(rx_batch_size);
-  std::vector<sockaddr_in> peers(rx_batch_size);
-
   for (size_t i = 0; i < rx_batch_size; ++i) {
     iovs[i].iov_base = rx_storage.data() + (i * ep->max_packet_size);
     iovs[i].iov_len = ep->max_packet_size;
@@ -1623,11 +1692,13 @@ void SocketEngine::udp_rx_loop(int if_index) {
     msgs[i].msg_hdr.msg_namelen = sizeof(sockaddr_in);
   }
 
-  while (running_.load()) {
+  const auto receiving = [&] { return running_.load() && (!socket_open || socket_open->load()); };
+  while (receiving()) {
     // Reserve packet capacity before consuming datagrams. Once the application
     // falls behind, leave excess UDP traffic in the kernel socket so its bounded
     // receive buffer drops overflow instead of growing DAQIRI's heap queue.
-    const size_t reserved_packets = reserve_rx_packets(ep->rx_queue_state, rx_batch_size);
+    const size_t reserved_packets =
+        reserve_rx_packets(ep->rx_queue_state, rx_batch_size, socket_open);
     if (reserved_packets == 0) {
       break;
     }
@@ -1636,17 +1707,32 @@ void SocketEngine::udp_rx_loop(int if_index) {
       msgs[i].msg_hdr.msg_namelen = sizeof(sockaddr_in);
     }
 
+    if (wake_fd >= 0) {
+      pollfd fds[] = {{ep->udp_fd, POLLIN, 0}, {wake_fd, POLLIN, 0}};
+      int ready;
+      do {
+        ready = ::poll(fds, 2, -1);
+      } while (ready < 0 && errno == EINTR && receiving());
+      if (ready < 0 || !receiving() || fds[1].revents != 0) {
+        cancel_rx_packet_reservation(ep->rx_queue_state, reserved_packets);
+        break;
+      }
+    }
     const int received =
         ::recvmmsg(ep->udp_fd, msgs.data(), static_cast<unsigned int>(reserved_packets),
-                   MSG_WAITFORONE, nullptr);
+                   wake_fd >= 0 ? MSG_DONTWAIT : MSG_WAITFORONE, nullptr);
     if (received < 0) {
       cancel_rx_packet_reservation(ep->rx_queue_state, reserved_packets);
-      if (errno == EINTR) { continue; }
-      if (!running_.load()) { break; }
+      if (errno == EINTR || errno == EAGAIN) {
+        continue;
+      }
+      if (!receiving()) {
+        break;
+      }
       DAQIRI_LOG_WARN("UDP recvmmsg failed on port {}: {}", ep->port, strerror(errno));
       continue;
     }
-    if (!running_.load()) {
+    if (!receiving()) {
       cancel_rx_packet_reservation(ep->rx_queue_state, reserved_packets);
       break;
     }
@@ -1761,6 +1847,16 @@ Status SocketEngine::socket_get_port_queue(uintptr_t conn_id, uint16_t* port, ui
   }
 
   if (port == nullptr || queue == nullptr) { return Status::INVALID_PARAMETER; }
+  if (is_runtime_socket_id(conn_id)) {
+    const auto socket = find_runtime_socket(conn_id);
+    if (!socket || socket->listener || !socket->open.load()) {
+      return Status::INVALID_PARAMETER;
+    }
+    const auto* profile = deferred_socket_profile();
+    *port = profile->port;
+    *queue = profile->rx_queue;
+    return Status::SUCCESS;
+  }
 
   std::lock_guard<std::mutex> lock(state_mutex_);
   auto it = connections_.find(conn_id);
@@ -1803,6 +1899,19 @@ Status SocketEngine::socket_setsockopt(uintptr_t conn_id,
     return Status::NOT_SUPPORTED;
   }
   if (optval == nullptr && optlen != 0) { return Status::INVALID_PARAMETER; }
+  if (is_runtime_socket_id(conn_id)) {
+    const auto socket = find_runtime_socket(conn_id);
+    if (!socket) {
+      return Status::INVALID_PARAMETER;
+    }
+    std::lock_guard<std::mutex> lock(socket->io_mutex);
+    if (!socket->open.load()) {
+      return Status::INVALID_PARAMETER;
+    }
+    return ::setsockopt(socket->fd, level, optname, optval, static_cast<socklen_t>(optlen)) == 0
+               ? Status::SUCCESS
+               : Status::GENERIC_FAILURE;
+  }
 
   std::shared_ptr<ConnectionState> conn;
   {

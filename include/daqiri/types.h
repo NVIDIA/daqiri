@@ -1094,11 +1094,15 @@ enum class SocketMode {
   CLIENT,
   SERVER,
   INVALID,
+  DEFERRED,
 };
 
 inline SocketMode GetSocketModeFromString(const std::string& mode_str) {
   if (mode_str == "client") { return SocketMode::CLIENT; }
   if (mode_str == "server") { return SocketMode::SERVER; }
+  if (mode_str == "deferred") {
+    return SocketMode::DEFERRED;
+  }
   return SocketMode::INVALID;
 }
 

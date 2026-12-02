@@ -587,6 +587,18 @@ this time.
 
 ## Socket and RDMA
 
+For [runtime TCP and UDP sockets](cpp.md#runtime-tcp-and-udp-sockets), initialize
+DAQIRI with a deferred socket profile. Use the connection handle with
+`get_rx_burst_for_connection(conn_id, False)` and `set_connection_id(burst, conn_id)`.
+
+| Function | Result |
+| --- | --- |
+| `socket_bind_udp(local_addr="", local_port=0)` | `(status, conn_id, bound_port)` |
+| `socket_listen_tcp(local_addr="", local_port=0)` | `(status, listener_id, bound_port)` |
+| `socket_accept_tcp(listener_id)` | `(status, conn_id)` |
+| `socket_connect_tcp(remote_addr, remote_port, local_addr="", local_port=0)` | `(status, conn_id, bound_port)` |
+| `socket_close(socket_id)` | `status` |
+
 Socket helpers return connection IDs and queue routing information. The
 returned port and queue can then be used with the normal burst APIs:
 

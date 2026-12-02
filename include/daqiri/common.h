@@ -1295,6 +1295,20 @@ Status socket_get_server_conn_id(const std::string &server_addr,
 Status socket_setsockopt(uintptr_t conn_id, int level, int optname,
                          const void *optval, size_t optlen);
 
+// Runtime IPv4 sockets use the deferred socket profile. An empty local address
+// uses the profile address, and port 0 requests a kernel-assigned port.
+Status socket_bind_udp(const std::string& local_addr, uint16_t local_port, uintptr_t* conn_id,
+                       uint16_t* bound_port);
+Status socket_listen_tcp(const std::string& local_addr, uint16_t local_port, uintptr_t* listener_id,
+                         uint16_t* bound_port);
+// Poll the listener for one connection. Returns NOT_READY if none is pending.
+Status socket_accept_tcp(uintptr_t listener_id, uintptr_t* conn_id);
+Status socket_connect_tcp(const std::string& remote_addr, uint16_t remote_port,
+                          const std::string& local_addr, uint16_t local_port, uintptr_t* conn_id,
+                          uint16_t* bound_port);
+// Close a runtime socket or listener. Accepted connections have their own handles.
+Status socket_close(uintptr_t socket_id);
+
 // RDMA functions
 Status rdma_connect_to_server(const std::string &server_addr,
                               uint16_t server_port, uintptr_t *conn_id);

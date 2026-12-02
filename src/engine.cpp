@@ -1319,7 +1319,23 @@ bool validate_network_config(const NetworkConfig& config) {
       for (const auto& name : q.common_.mrs_) ++region_users[name];
     for (const auto& r : intf.rx_.reorder_configs_) ++region_users[r.memory_region_];
   }
+  bool has_deferred_socket = false;
   for (const auto& intf : config.ifs_) {
+    if (intf.socket_.mode_ == SocketMode::DEFERRED) {
+      if (has_deferred_socket || config.common_.stream_type != StreamType::SOCKET ||
+          (config.common_.protocol != SocketProtocol::UDP &&
+           config.common_.protocol != SocketProtocol::TCP) ||
+          intf.socket_.local_port_ != 0 || intf.socket_.local_ip_.empty() ||
+          (config.common_.protocol == SocketProtocol::TCP &&
+           (!intf.socket_.remote_ip_.empty() || intf.socket_.remote_port_ != 0)) ||
+          intf.rx_.queues_.size() > 1 || intf.tx_.queues_.size() > 1) {
+        DAQIRI_LOG_ERROR(
+            "Expected one deferred IPv4 TCP or UDP profile with at most one queue "
+            "per direction");
+        pass = false;
+      }
+      has_deferred_socket = true;
+    }
     std::set<uint16_t> rx_queue_ids;
     std::set<uint16_t> direct_rx_queue_ids;
     std::unordered_set<FlowId> interface_rx_flow_ids;

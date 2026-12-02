@@ -19,7 +19,7 @@ message(STATUS "PROJECT_NAME: ${ENGINE_TARGET}")
 
 target_include_directories(${ENGINE_TARGET} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 
-target_sources(${ENGINE_TARGET} PRIVATE daqiri_socket_engine.cpp)
+target_sources(${ENGINE_TARGET} PRIVATE daqiri_socket_engine.cpp runtime_socket.cpp)
 
 # The socket engine no longer depends on DPDK: engine.h is libdpdk-free and the
 # engine only uses Linux sockets (plus the rdma engine for its RoCE path).

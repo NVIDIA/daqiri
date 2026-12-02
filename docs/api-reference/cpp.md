@@ -1339,6 +1339,34 @@ example is documented in [RDMA READ/WRITE example](../benchmarks/socket_benchmar
 | `daqiri_s3_write_destroy(handle)` | Release asynchronous S3 upload resources. |
 | `daqiri_s3_writer_destroy(writer)` | Release an S3 writer. |
 
+### Runtime TCP and UDP sockets
+
+Configure one [deferred socket profile](configuration.md#socket-and-rdma-endpoint-configuration)
+for the transport before calling `daqiri_init()`. The profile can coexist with
+startup endpoints of the same transport. Each runtime handle identifies one
+UDP socket, TCP listener, or TCP connection.
+
+| Function | Purpose |
+| --- | --- |
+| `socket_bind_udp(local_ip, local_port, &conn_id, &bound_port)` | Bind a UDP socket to the specified local IPv4 address and port. |
+| `socket_listen_tcp(local_ip, local_port, &listener_id, &bound_port)` | Bind a TCP listener and start listening. |
+| `socket_accept_tcp(listener_id, &conn_id)` | Return a new connection handle or `NOT_READY` if no connection is pending. |
+| `socket_connect_tcp(remote_ip, remote_port, local_ip, local_port, &conn_id, &bound_port)` | Bind a TCP client and make a blocking connection attempt to the peer. |
+| `socket_close(socket_id)` | Close a runtime socket or listener and invalidate its handle. |
+
+Pass an empty local address to use the profile's IPv4 address, or port `0`
+to have Linux choose a port. `bound_port` is the actual local port. An address
+collision returns `RESOURCE_IN_USE`. The port follows Linux address-reuse rules
+after close. Existing accepted TCP connections keep their handles after the
+listener closes.
+
+Use `get_rx_burst(&burst, conn_id, false)` to receive from a runtime data
+socket. Set the destination with `set_connection_id(burst, conn_id)` before
+allocating TX packet buffers with `get_tx_packet_burst()` and submitting with
+`send_tx_burst()`. Without a configured peer, UDP replies go to the most
+recently received datagram's sender. Closing a socket discards bursts waiting
+inside DAQIRI. Applications still free any RX bursts they already received.
+
 ### Ports, Traffic, Socket, and RDMA
 
 Raw userspace TX must supply a destination MAC because transmitting a completed

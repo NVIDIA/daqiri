@@ -101,6 +101,15 @@ class SocketEngine : public Engine {
                                    uintptr_t* conn_id) override;
   Status socket_setsockopt(uintptr_t conn_id, int level, int optname, const void* optval,
                            size_t optlen) override;
+  Status socket_bind_udp(const std::string& local_addr, uint16_t local_port, uintptr_t* conn_id,
+                         uint16_t* bound_port) override;
+  Status socket_listen_tcp(const std::string& local_addr, uint16_t local_port,
+                           uintptr_t* listener_id, uint16_t* bound_port) override;
+  Status socket_accept_tcp(uintptr_t listener_id, uintptr_t* conn_id) override;
+  Status socket_connect_tcp(const std::string& remote_addr, uint16_t remote_port,
+                            const std::string& local_addr, uint16_t local_port, uintptr_t* conn_id,
+                            uint16_t* bound_port) override;
+  Status socket_close(uintptr_t socket_id) override;
 
   // RoCE-only wrappers.
   Status rdma_connect_to_server(const std::string& dst_addr, uint16_t dst_port,
@@ -143,6 +152,7 @@ class SocketEngine : public Engine {
     int if_index = -1;
     bool server_side = false;
     bool is_udp = false;
+    bool runtime_managed = false;
     std::atomic<bool> running{false};
     std::thread rx_thread;
     std::mutex rx_start_mutex;
@@ -152,6 +162,30 @@ class SocketEngine : public Engine {
     std::shared_ptr<RxQueueState> rx_queue;
     std::shared_ptr<metrics::CounterSet> rx_metrics;
   };
+
+  struct EndpointState;
+  struct RuntimeSocket {
+    ~RuntimeSocket();
+
+    int fd = -1;
+    int wake_fd = -1;
+    bool listener = false;
+    std::atomic<bool> open{true};
+    std::mutex io_mutex;
+    std::unique_ptr<EndpointState> udp;
+    std::shared_ptr<ConnectionState> tcp;
+  };
+
+  static bool is_runtime_socket_id(uintptr_t id);
+  static bool parse_ipv4_addr(const std::string& ip, uint16_t port, sockaddr_in* addr);
+  std::shared_ptr<RuntimeSocket> find_runtime_socket(uintptr_t id);
+  const EndpointState* deferred_socket_profile() const;
+  Status open_runtime_socket(const std::string& local_addr, uint16_t local_port,
+                             const sockaddr_in* remote, uintptr_t* id, uint16_t* bound_port);
+  Status start_runtime_socket(const std::shared_ptr<RuntimeSocket>& socket, uintptr_t* id);
+  void stop_runtime_socket(RuntimeSocket& socket);
+  void close_runtime_sockets();
+  Status send_runtime_burst(uintptr_t id, BurstParams* burst);
 
   struct EndpointState {
     int if_index = -1;
@@ -196,6 +230,7 @@ class SocketEngine : public Engine {
   void tcp_accept_loop(int if_index);
   void tcp_rx_loop(std::shared_ptr<ConnectionState> conn);
   void udp_rx_loop(int if_index);
+  void receive_udp(EndpointState& endpoint, const std::atomic<bool>* socket_open, int wake_fd);
 
   uintptr_t next_conn_id();
   std::string endpoint_key(const std::string& ip, uint16_t port) const;
@@ -232,10 +267,11 @@ class SocketEngine : public Engine {
   void close_fd(int& fd);
   void close_all_connections();
   void clear_rx_queues();
+  void clear_rx_queue(RxQueueState& queue);
 
   bool send_tcp_burst(int fd, BurstParams* burst, size_t* sent_pkts, uint64_t* sent_bytes);
   bool send_udp_burst(EndpointState& ep, BurstParams* burst, size_t* sent_pkts,
-                      uint64_t* sent_bytes);
+                      uint64_t* sent_bytes, int flags = 0);
 
   std::atomic<bool> running_{false};
   std::atomic<uintptr_t> next_conn_id_{1};
@@ -246,6 +282,8 @@ class SocketEngine : public Engine {
   std::unordered_map<uintptr_t, std::shared_ptr<ConnectionState>> connections_;
   std::unordered_map<uint16_t, uintptr_t> default_connection_by_port_;
   std::unordered_map<std::string, std::vector<uintptr_t>> server_connections_;
+  std::mutex runtime_mutex_;
+  std::unordered_map<uintptr_t, std::shared_ptr<RuntimeSocket>> runtime_sockets_;
 
   std::atomic<uint64_t> tx_pkts_{0};
   std::atomic<uint64_t> tx_bytes_{0};
