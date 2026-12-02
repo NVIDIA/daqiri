@@ -1255,6 +1255,26 @@ void format_eth_addr(char *dst, std::string addr);
 void shutdown();
 
 /**
+ * @brief Pause dedicated RX workers during application-controlled idle intervals (raw ibverbs).
+ *
+ * RX polling starts enabled; pausing requires an explicit call.
+ * Success requests pausing at the next polling boundary without waiting for workers
+ * to pause. Steering stays active, and runtime RX flow operations are supported
+ * while paused. Coordinate the sender before pausing and after resuming. Packets can
+ * accumulate or drop while workers are paused. Enabled link flow control can throttle
+ * the sender. Caller-driven direct polling and TX continue normally.
+ * Idempotent; shutdown and runtime queue changes are supported while paused.
+ * Other engines return NOT_SUPPORTED.
+ */
+Status pause_rx();
+
+/**
+ * @brief Resume dedicated RX workers without waiting for polling to resume.
+ * Idempotent when already active. Other engines return NOT_SUPPORTED.
+ */
+Status resume_rx();
+
+/**
  * @brief Print port statistics
  *
  */

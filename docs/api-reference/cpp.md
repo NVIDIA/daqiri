@@ -262,6 +262,43 @@ daqiri::free_all_segment_packets(burst, seg);
 daqiri::free_rx_burst(burst);
 ```
 
+## Pausing and resuming RX workers
+
+DAQIRI starts with RX polling enabled. Pausing is opt-in: no initial
+`resume_rx()` call is needed after `daqiri_init()`, and idle traffic does not
+automatically pause polling.
+
+For raw `ibverbs`, call `pause_rx()` to pause dedicated RX workers during an
+application-controlled idle interval, then call `resume_rx()` before restarting
+the sender. Both calls return `Status` and are idempotent. The workers sleep on a
+condition variable at their next polling boundary. `SUCCESS` acknowledges the
+request without waiting for workers to pause or resume polling. TX and caller-driven
+direct polling continue normally. Other engines return `NOT_SUPPORTED`.
+
+Static, dynamic and implicit catch-all rules stay installed during a pause.
+Scalar and batch RX flow additions and flow deletion work normally while
+paused. New rules steer traffic as soon as the normal flow operation completes.
+Shutdown and runtime queue changes also work while paused.
+
+Coordinate with the sender to keep traffic quiet while workers are paused.
+Pausing leaves queued packets in place. Incoming packets can accumulate and
+drop once RX resources fill. Enabled link flow control can throttle the sender.
+Caller-owned bursts may be processed and freed normally while workers are
+paused. Finish any asynchronous GPU consumers before freeing their buffers.
+
+Applications can process or discard published bursts with `get_rx_burst()` and
+`free_all_packets_and_burst_rx()`, including while indirect workers are paused.
+Receive buffers can also contain packets that an RX worker has not yet made
+available to the application. Resuming the workers lets them collect these
+packets and finish partially filled bursts.
+A positive RX `timeout_us` lets partial indirect bursts become visible. With
+zero timeout they can remain hidden until more packets arrive.
+`NOT_READY` is therefore not proof that the whole receive path
+is empty. For reliable receive-session boundaries, use a packet-level epoch,
+expected count or sender completion watermark: dynamic flow IDs are reused.
+Deleting and recreating an RX queue after releasing its flows and held bursts
+provides a stronger reset through the resource lifecycle.
+
 ## Dynamic RX Flows
 
 Raw Ethernet RX flows can be added and deleted after `daqiri_init()` on the
@@ -1057,6 +1094,7 @@ workflow sections above show the common call order and ownership rules.
 | `get_engine_type()` | Return the active engine type after initialization. |
 | `get_engine_type(config)` | Return the engine type selected by a config object. |
 | `shutdown()` | Stop DAQIRI and release engine-owned resources. |
+| `pause_rx()` / `resume_rx()` | Pause/resume raw ibverbs RX workers during idle intervals. See [Pausing and resuming RX workers](#pausing-and-resuming-rx-workers). |
 | `print_stats()` | Print engine statistics. |
 
 ### Burst Metadata
