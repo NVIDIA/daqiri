@@ -31,22 +31,6 @@ void check(Status status, const char* operation) {
   }
 }
 
-template <typename Poll>
-void wait_for_socket(const char* operation, Poll poll) {
-  const auto deadline = std::chrono::steady_clock::now() + 2s;
-  while (std::chrono::steady_clock::now() < deadline) {
-    const auto status = poll();
-    if (status == Status::SUCCESS) {
-      return;
-    }
-    if (status != Status::NOT_READY && status != Status::NULL_PTR) {
-      check(status, operation);
-    }
-    std::this_thread::sleep_for(1ms);
-  }
-  throw std::runtime_error(std::string(operation) + " timed out");
-}
-
 void send_byte(uintptr_t conn_id, char value) {
   std::unique_ptr<daqiri::BurstParams, decltype(&daqiri::free_all_packets_and_burst_tx)> burst(
       daqiri::create_tx_burst_params(), daqiri::free_all_packets_and_burst_tx);
@@ -60,15 +44,25 @@ void send_byte(uintptr_t conn_id, char value) {
 }
 
 void expect_byte(uintptr_t conn_id, char expected) {
-  daqiri::BurstParams* burst = nullptr;
-  wait_for_socket("get_rx_burst", [&] { return daqiri::get_rx_burst(&burst, conn_id, false); });
-  const bool matches = daqiri::get_num_packets(burst) == 1 &&
-                       daqiri::get_packet_length(burst, 0) == 1 &&
-                       *static_cast<const char*>(daqiri::get_packet_ptr(burst, 0)) == expected;
-  daqiri::free_all_packets_and_burst_rx(burst);
-  if (!matches) {
-    throw std::runtime_error("Received an unexpected payload");
+  const auto deadline = std::chrono::steady_clock::now() + 2s;
+  while (std::chrono::steady_clock::now() < deadline) {
+    daqiri::BurstParams* burst = nullptr;
+    const auto status = daqiri::get_rx_burst(&burst, conn_id, false);
+    if (status == Status::NULL_PTR) {
+      std::this_thread::sleep_for(1ms);
+      continue;
+    }
+    check(status, "get_rx_burst");
+    const bool matches = daqiri::get_num_packets(burst) == 1 &&
+                         daqiri::get_packet_length(burst, 0) == 1 &&
+                         *static_cast<const char*>(daqiri::get_packet_ptr(burst, 0)) == expected;
+    daqiri::free_all_packets_and_burst_rx(burst);
+    if (!matches) {
+      throw std::runtime_error("Received an unexpected payload");
+    }
+    return;
   }
+  throw std::runtime_error("get_rx_burst timed out");
 }
 
 struct UdpPeer {
@@ -120,37 +114,11 @@ void run_udp() {
   std::cout << "UDP exchange and rebind succeeded on port " << port << '\n';
 }
 
-void run_tcp() {
-  uintptr_t listener = 0;
-  uint16_t port = 0;
-  check(daqiri::socket_listen_tcp("", 0, &listener, &port), "socket_listen_tcp");
-  std::cout << "TCP listening on " << kLoopback << ':' << port << '\n';
-
-  uintptr_t client = 0;
-  uint16_t client_port = 0;
-  check(daqiri::socket_connect_tcp(kLoopback, port, "", 0, &client, &client_port),
-        "socket_connect_tcp");
-  uintptr_t accepted = 0;
-  wait_for_socket("socket_accept_tcp",
-                  [&] { return daqiri::socket_accept_tcp(listener, &accepted); });
-
-  // The accepted connection has its own lifetime.
-  check(daqiri::socket_close(listener), "socket_close (TCP listener)");
-  send_byte(client, 't');
-  expect_byte(accepted, 't');
-  send_byte(accepted, 't');
-  expect_byte(client, 't');
-  check(daqiri::socket_close(accepted), "socket_close (accepted TCP)");
-  check(daqiri::socket_close(client), "socket_close (TCP client)");
-  std::cout << "TCP exchange succeeded after listener close using client port " << client_port
-            << '\n';
-}
-
 }  // namespace
 
 int main(int argc, char** argv) {
   if (argc != 2 || std::string(argv[1]) == "--help") {
-    std::cout << "Usage: " << argv[0] << " <runtime UDP or TCP YAML>\n";
+    std::cout << "Usage: " << argv[0] << " <runtime UDP YAML>\n";
     return argc == 2 ? 0 : 1;
   }
 
@@ -158,10 +126,8 @@ int main(int argc, char** argv) {
   try {
     daqiri::NetworkConfig config;
     check(daqiri::parse_network_config_from_yaml_file(argv[1], config), "parse_network_config");
-    const auto protocol = config.common_.protocol;
-    if (config.ifs_.size() != 1 ||
-        (protocol != daqiri::SocketProtocol::UDP && protocol != daqiri::SocketProtocol::TCP)) {
-      throw std::runtime_error("Use a runtime UDP or TCP example YAML");
+    if (config.ifs_.size() != 1 || config.common_.protocol != daqiri::SocketProtocol::UDP) {
+      throw std::runtime_error("Use the runtime UDP example YAML");
     }
     const auto& profile = config.ifs_.front().socket_;
     if (profile.mode_ != daqiri::SocketMode::DEFERRED || profile.local_ip_ != kLoopback ||
@@ -170,11 +136,7 @@ int main(int argc, char** argv) {
     }
     check(daqiri::daqiri_init(config), "daqiri_init");
     initialized = true;
-    if (protocol == daqiri::SocketProtocol::UDP) {
-      run_udp();
-    } else {
-      run_tcp();
-    }
+    run_udp();
   } catch (const std::exception& e) {
     std::cerr << e.what() << '\n';
     if (initialized) {

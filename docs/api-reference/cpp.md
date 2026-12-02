@@ -1367,19 +1367,17 @@ allocating TX packet buffers with `get_tx_packet_burst()` and submitting with
 recently received datagram's sender. Closing a socket discards bursts waiting
 inside DAQIRI. Applications still free any RX bursts they already received.
 
-Run the loopback example with either shipped profile. Both runs choose their
-ports at runtime and use the standard Linux loopback interface.
+Run the UDP example on Linux loopback to bind a port at runtime and reuse it
+after closing the socket.
 
 ```bash
-cmake --build build --target daqiri_example_runtime_sockets
-./build/examples/daqiri_example_runtime_sockets ./examples/daqiri_example_runtime_sockets_udp.yaml
-./build/examples/daqiri_example_runtime_sockets ./examples/daqiri_example_runtime_sockets_tcp.yaml
+cmake --build build --target daqiri_example_runtime_udp
+./build/examples/daqiri_example_runtime_udp ./examples/daqiri_example_runtime_udp.yaml
 ```
 
-In the UDP run, a Linux socket sends the first datagram so DAQIRI learns where
-to reply. The example then closes the DAQIRI socket, binds the same port with a
-new handle, and receives another datagram. In the TCP run, the client and
-accepted connection exchange data after the listener closes.
+A Linux socket sends the first datagram so DAQIRI learns where to reply.
+The example then closes the DAQIRI socket, binds the same port with a new
+handle, and receives another datagram.
 
 ### Ports, Traffic, Socket, and RDMA
 
