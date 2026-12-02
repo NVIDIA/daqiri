@@ -594,6 +594,7 @@ DAQIRI with a deferred socket profile. Use the connection handle with
 | Function | Result |
 | --- | --- |
 | `socket_bind_udp(local_addr="", local_port=0)` | `(status, conn_id, bound_port)` |
+| `socket_connect_udp(remote_addr, remote_port, local_addr="", local_port=0)` | `(status, conn_id, bound_port)` |
 | `socket_listen_tcp(local_addr="", local_port=0)` | `(status, listener_id, bound_port)` |
 | `socket_accept_tcp(listener_id)` | `(status, conn_id)` |
 | `socket_connect_tcp(remote_addr, remote_port, local_addr="", local_port=0)` | `(status, conn_id, bound_port)` |

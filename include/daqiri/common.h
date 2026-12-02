@@ -1299,6 +1299,10 @@ Status socket_setsockopt(uintptr_t conn_id, int level, int optname,
 // uses the profile address, and port 0 requests a kernel-assigned port.
 Status socket_bind_udp(const std::string& local_addr, uint16_t local_port, uintptr_t* conn_id,
                        uint16_t* bound_port);
+// Bind a runtime UDP socket and set its send destination and receive peer.
+Status socket_connect_udp(const std::string& remote_addr, uint16_t remote_port,
+                          const std::string& local_addr, uint16_t local_port, uintptr_t* conn_id,
+                          uint16_t* bound_port);
 Status socket_listen_tcp(const std::string& local_addr, uint16_t local_port, uintptr_t* listener_id,
                          uint16_t* bound_port);
 // Poll the listener for one connection. Returns NOT_READY if none is pending.

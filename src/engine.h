@@ -426,6 +426,10 @@ class Engine {
   virtual Status socket_close(uintptr_t) {
     return Status::NOT_SUPPORTED;
   }
+  virtual Status socket_connect_udp(const std::string&, uint16_t, const std::string&, uint16_t,
+                                    uintptr_t*, uint16_t*) {
+    return Status::NOT_SUPPORTED;
+  }
 };
 
 class EngineFactory {

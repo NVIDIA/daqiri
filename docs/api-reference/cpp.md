@@ -1349,6 +1349,7 @@ UDP socket, TCP listener, or TCP connection.
 | Function | Purpose |
 | --- | --- |
 | `socket_bind_udp(local_ip, local_port, &conn_id, &bound_port)` | Bind a UDP socket to the specified local IPv4 address and port. |
+| `socket_connect_udp(remote_ip, remote_port, local_ip, local_port, &conn_id, &bound_port)` | Bind a UDP socket and set the peer for both sends and receives. |
 | `socket_listen_tcp(local_ip, local_port, &listener_id, &bound_port)` | Bind a TCP listener and start listening. |
 | `socket_accept_tcp(listener_id, &conn_id)` | Return a new connection handle or `NOT_READY` if no connection is pending. |
 | `socket_connect_tcp(remote_ip, remote_port, local_ip, local_port, &conn_id, &bound_port)` | Bind a TCP client and make a blocking connection attempt to the peer. |
@@ -1359,6 +1360,9 @@ to have Linux choose a port. `bound_port` is the actual local port. An address
 collision returns `RESOURCE_IN_USE`. The port follows Linux address-reuse rules
 after close. Existing accepted TCP connections keep their handles after the
 listener closes.
+
+`socket_connect_udp()` can send immediately. Linux delivers datagrams to that
+socket only from the selected peer.
 
 Use `get_rx_burst(&burst, conn_id, false)` to receive from a runtime data
 socket. Set the destination with `set_connection_id(burst, conn_id)` before
@@ -1375,9 +1379,10 @@ cmake --build build --target daqiri_example_runtime_udp
 ./build/examples/daqiri_example_runtime_udp ./examples/daqiri_example_runtime_udp.yaml
 ```
 
-A Linux socket sends the first datagram so DAQIRI learns where to reply.
-The example then closes the DAQIRI socket, binds the same port with a new
-handle, and receives another datagram.
+The example creates both sockets through DAQIRI. The connected socket sends
+first so the bound socket learns where to reply. The example then closes the
+bound socket, binds the same port with a new handle, and receives another
+datagram from the same connected peer.
 
 ### Ports, Traffic, Socket, and RDMA
 

@@ -1168,6 +1168,16 @@ Status socket_bind_udp(const std::string& local_addr, uint16_t local_port, uintp
              : Status::NOT_READY;
 }
 
+Status socket_connect_udp(const std::string& remote_addr, uint16_t remote_port,
+                          const std::string& local_addr, uint16_t local_port, uintptr_t* conn_id,
+                          uint16_t* bound_port) {
+  if (conn_id) *conn_id = 0;
+  if (bound_port) *bound_port = 0;
+  return g_daqiri_engine ? g_daqiri_engine->socket_connect_udp(remote_addr, remote_port, local_addr,
+                                                               local_port, conn_id, bound_port)
+                         : Status::NOT_READY;
+}
+
 Status socket_listen_tcp(const std::string& local_addr, uint16_t local_port, uintptr_t* listener_id,
                          uint16_t* bound_port) {
   if (listener_id) *listener_id = 0;

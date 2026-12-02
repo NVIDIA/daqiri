@@ -291,7 +291,9 @@ Use `mode: deferred` with a portless `local_addr` such as `udp://127.0.0.1` or
 can open multiple sockets from one deferred profile and supply each local port
 at runtime. The profile's address is the default bind address. Each UDP socket
 or TCP connection gets its own bounded RX backlog using the profile's queue
-settings. UDP profiles can set an optional `remote_addr` shared by their sockets.
+settings. UDP sockets opened with `socket_bind_udp()` use the profile's optional
+`remote_addr`. Use `socket_connect_udp()` to choose a peer for an individual
+runtime socket.
 See [Runtime TCP and UDP sockets](cpp.md#runtime-tcp-and-udp-sockets).
 
 ```yaml
@@ -377,8 +379,8 @@ TX queues on that interface are already in use.
   - type: `string`
 - **`batch_size`**: Maximum number of packets per batch passed to the application. Larger values
   increase throughput, and smaller values reduce latency. For `udp://` socket endpoints, one
-  `recvmmsg()` call returns up to this many datagrams; valid values are 1-32. UDP servers without
-  a configured `remote_addr` are limited to one datagram per burst. Required in indirect mode and
+  `recvmmsg()` call returns up to this many datagrams; valid values are 1-32. UDP sockets that learn
+  their reply peer are limited to one datagram per burst. Required in indirect mode and
   forbidden in direct mode. A raw ibverbs direct poll returns the packets currently ready,
   up to 256, without waiting; RDMA returns one connection completion per successful call.
   - type: `integer`

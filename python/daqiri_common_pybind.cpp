@@ -1618,6 +1618,17 @@ PYBIND11_MODULE(_daqiri, m) {
       },
       "local_addr"_a = "", "local_port"_a = 0);
   m.def(
+      "socket_connect_udp",
+      [](const std::string& remote_addr, uint16_t remote_port, const std::string& local_addr,
+         uint16_t local_port) {
+        uintptr_t conn_id = 0;
+        uint16_t bound_port = 0;
+        const Status status = socket_connect_udp(remote_addr, remote_port, local_addr, local_port,
+                                                 &conn_id, &bound_port);
+        return py::make_tuple(status, conn_id, bound_port);
+      },
+      "remote_addr"_a, "remote_port"_a, "local_addr"_a = "", "local_port"_a = 0);
+  m.def(
       "socket_listen_tcp",
       [](const std::string& local_addr, uint16_t local_port) {
         uintptr_t listener_id = 0;

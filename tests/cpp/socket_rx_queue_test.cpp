@@ -501,6 +501,32 @@ bool runtime_udp_lifecycle() {
          socket_close(second) == Status::SUCCESS && socket_close(other) == Status::SUCCESS;
 }
 
+bool runtime_udp_connect() {
+  if (daqiri_init_from_yaml_string(deferred_config("udp")) != Status::SUCCESS) {
+    return false;
+  }
+  const ShutdownOnExit cleanup;
+  uintptr_t receiver = 0, connected = 0, unrelated = 0;
+  uint16_t receiver_port = 0, connected_port = 0, unrelated_port = 0;
+  if (socket_connect_udp("127.0.0.1", 0, "", 0, &connected, &connected_port) !=
+          Status::INVALID_PARAMETER ||
+      connected != 0 || connected_port != 0 ||
+      socket_bind_udp("", 0, &receiver, &receiver_port) != Status::SUCCESS ||
+      socket_connect_udp("127.0.0.1", receiver_port, "", 0, &connected, &connected_port) !=
+          Status::SUCCESS ||
+      socket_connect_udp("127.0.0.1", connected_port, "", 0, &unrelated, &unrelated_port) !=
+          Status::SUCCESS) {
+    return false;
+  }
+
+  // The connected socket can send before receiving, and Linux filters other peers.
+  return send_byte(connected, 'a') && contains_byte(receive_burst(receiver), receiver, 'a') &&
+         send_byte(unrelated, 'x') && send_byte(receiver, 'b') &&
+         contains_byte(receive_burst(connected), connected, 'b') &&
+         socket_close(unrelated) == Status::SUCCESS && socket_close(connected) == Status::SUCCESS &&
+         socket_close(receiver) == Status::SUCCESS;
+}
+
 bool runtime_tcp_lifecycle() {
   if (daqiri_init_from_yaml_string(deferred_config("tcp")) != Status::SUCCESS) {
     return false;
@@ -593,6 +619,10 @@ int main() {
   }
   if (!runtime_udp_lifecycle()) {
     std::cerr << "Runtime UDP bind, traffic, close, or rebind failed\n";
+    return 1;
+  }
+  if (!runtime_udp_connect()) {
+    std::cerr << "Runtime UDP connect or peer filtering failed\n";
     return 1;
   }
   if (!runtime_tcp_lifecycle()) {

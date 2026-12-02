@@ -3,11 +3,6 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-#include <arpa/inet.h>
-#include <poll.h>
-#include <sys/socket.h>
-#include <unistd.h>
-
 #include <chrono>
 #include <iostream>
 #include <memory>
@@ -65,15 +60,6 @@ void expect_byte(uintptr_t conn_id, char expected) {
   throw std::runtime_error("get_rx_burst timed out");
 }
 
-struct UdpPeer {
-  int fd = ::socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
-  ~UdpPeer() {
-    if (fd >= 0) {
-      ::close(fd);
-    }
-  }
-};
-
 void run_udp() {
   // Pass an empty address for the profile's address and port 0 for a free port.
   uintptr_t receiver = 0;
@@ -81,36 +67,29 @@ void run_udp() {
   check(daqiri::socket_bind_udp("", 0, &receiver, &port), "socket_bind_udp");
   std::cout << "UDP bound to " << kLoopback << ':' << port << '\n';
 
-  // A plain Linux socket sends the first datagram so DAQIRI learns its reply peer.
-  UdpPeer peer;
-  sockaddr_in destination{};
-  destination.sin_family = AF_INET;
-  destination.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-  destination.sin_port = htons(port);
-  if (peer.fd < 0 ||
-      ::connect(peer.fd, reinterpret_cast<const sockaddr*>(&destination), sizeof(destination)) !=
-          0 ||
-      ::send(peer.fd, "u", 1, 0) != 1) {
-    throw std::runtime_error("UDP peer could not send to DAQIRI");
-  }
+  // The connected socket can send first. The bound socket learns where to reply.
+  uintptr_t sender = 0;
+  uint16_t sender_port = 0;
+  check(daqiri::socket_connect_udp(kLoopback, port, "", 0, &sender, &sender_port),
+        "socket_connect_udp");
+  std::cout << "UDP peer using local port " << sender_port << '\n';
+
+  send_byte(sender, 'u');
   expect_byte(receiver, 'u');
   send_byte(receiver, 'u');
-  pollfd ready{peer.fd, POLLIN, 0};
-  char reply = 0;
-  if (::poll(&ready, 1, 2000) != 1 || ::recv(peer.fd, &reply, 1, MSG_DONTWAIT) != 1 ||
-      reply != 'u') {
-    throw std::runtime_error("UDP peer did not receive the expected DAQIRI reply");
-  }
+  expect_byte(sender, 'u');
 
   check(daqiri::socket_close(receiver), "socket_close (UDP)");
   uintptr_t replacement = 0;
   uint16_t rebound_port = 0;
   check(daqiri::socket_bind_udp("", port, &replacement, &rebound_port), "socket_bind_udp (reuse)");
-  if (rebound_port != port || replacement == receiver || ::send(peer.fd, "r", 1, 0) != 1) {
+  if (rebound_port != port || replacement == receiver) {
     throw std::runtime_error("UDP port reuse failed");
   }
+  send_byte(sender, 'r');
   expect_byte(replacement, 'r');
   check(daqiri::socket_close(replacement), "socket_close (rebound UDP)");
+  check(daqiri::socket_close(sender), "socket_close (connected UDP)");
   std::cout << "UDP exchange and rebind succeeded on port " << port << '\n';
 }
 

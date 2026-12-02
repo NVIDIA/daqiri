@@ -103,6 +103,9 @@ class SocketEngine : public Engine {
                            size_t optlen) override;
   Status socket_bind_udp(const std::string& local_addr, uint16_t local_port, uintptr_t* conn_id,
                          uint16_t* bound_port) override;
+  Status socket_connect_udp(const std::string& remote_addr, uint16_t remote_port,
+                            const std::string& local_addr, uint16_t local_port, uintptr_t* conn_id,
+                            uint16_t* bound_port) override;
   Status socket_listen_tcp(const std::string& local_addr, uint16_t local_port,
                            uintptr_t* listener_id, uint16_t* bound_port) override;
   Status socket_accept_tcp(uintptr_t listener_id, uintptr_t* conn_id) override;
@@ -180,9 +183,13 @@ class SocketEngine : public Engine {
   static bool parse_ipv4_addr(const std::string& ip, uint16_t port, sockaddr_in* addr);
   std::shared_ptr<RuntimeSocket> find_runtime_socket(uintptr_t id);
   const EndpointState* deferred_socket_profile() const;
+  Status connect_runtime_socket(SocketProtocol protocol, const std::string& remote_addr,
+                                uint16_t remote_port, const std::string& local_addr,
+                                uint16_t local_port, uintptr_t* conn_id, uint16_t* bound_port);
   Status open_runtime_socket(const std::string& local_addr, uint16_t local_port,
                              const sockaddr_in* remote, uintptr_t* id, uint16_t* bound_port);
-  Status start_runtime_socket(const std::shared_ptr<RuntimeSocket>& socket, uintptr_t* id);
+  Status start_runtime_socket(const std::shared_ptr<RuntimeSocket>& socket, uintptr_t* id,
+                              bool udp_connected = false);
   void stop_runtime_socket(RuntimeSocket& socket);
   void close_runtime_sockets();
   Status send_runtime_burst(uintptr_t id, BurstParams* burst);

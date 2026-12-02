@@ -65,6 +65,13 @@ Status SocketEngine::socket_bind_udp(const std::string& local_addr, uint16_t loc
   return open_runtime_socket(local_addr, local_port, nullptr, conn_id, bound_port);
 }
 
+Status SocketEngine::socket_connect_udp(const std::string& remote_addr, uint16_t remote_port,
+                                        const std::string& local_addr, uint16_t local_port,
+                                        uintptr_t* conn_id, uint16_t* bound_port) {
+  return connect_runtime_socket(SocketProtocol::UDP, remote_addr, remote_port, local_addr,
+                                local_port, conn_id, bound_port);
+}
+
 Status SocketEngine::socket_listen_tcp(const std::string& local_addr, uint16_t local_port,
                                        uintptr_t* listener_id, uint16_t* bound_port) {
   if (cfg_.common_.protocol != SocketProtocol::TCP) {
@@ -76,7 +83,15 @@ Status SocketEngine::socket_listen_tcp(const std::string& local_addr, uint16_t l
 Status SocketEngine::socket_connect_tcp(const std::string& remote_addr, uint16_t remote_port,
                                         const std::string& local_addr, uint16_t local_port,
                                         uintptr_t* conn_id, uint16_t* bound_port) {
-  if (cfg_.common_.protocol != SocketProtocol::TCP) {
+  return connect_runtime_socket(SocketProtocol::TCP, remote_addr, remote_port, local_addr,
+                                local_port, conn_id, bound_port);
+}
+
+Status SocketEngine::connect_runtime_socket(SocketProtocol protocol, const std::string& remote_addr,
+                                            uint16_t remote_port, const std::string& local_addr,
+                                            uint16_t local_port, uintptr_t* conn_id,
+                                            uint16_t* bound_port) {
+  if (cfg_.common_.protocol != protocol) {
     return Status::NOT_SUPPORTED;
   }
   sockaddr_in remote{};
@@ -106,8 +121,18 @@ Status SocketEngine::open_runtime_socket(const std::string& local_addr, uint16_t
     return Status::INVALID_PARAMETER;
   }
 
-  auto socket = std::make_shared<RuntimeSocket>();
   const bool udp = cfg_.common_.protocol == SocketProtocol::UDP;
+  const auto& config = profile->socket_cfg;
+  sockaddr_in configured_peer{};
+  if (udp && !remote && (!config.remote_ip_.empty() || config.remote_port_ != 0)) {
+    if (config.remote_port_ == 0 ||
+        !parse_ipv4_addr(config.remote_ip_, config.remote_port_, &configured_peer)) {
+      return Status::INVALID_PARAMETER;
+    }
+    remote = &configured_peer;
+  }
+
+  auto socket = std::make_shared<RuntimeSocket>();
   socket->listener = !udp && !remote;
   const int type = udp ? SOCK_DGRAM : SOCK_STREAM;
   socket->fd = ::socket(AF_INET, type | SOCK_CLOEXEC | (socket->listener ? SOCK_NONBLOCK : 0), 0);
@@ -132,7 +157,7 @@ Status SocketEngine::open_runtime_socket(const std::string& local_addr, uint16_t
   }
   if (remote &&
       ::connect(socket->fd, reinterpret_cast<const sockaddr*>(remote), sizeof(*remote)) != 0) {
-    DAQIRI_LOG_ERROR("Runtime TCP connect failed: {}", strerror(errno));
+    DAQIRI_LOG_ERROR("Runtime {} connect failed: {}", udp ? "UDP" : "TCP", strerror(errno));
     return Status::CONNECT_FAILURE;
   }
   socklen_t size = sizeof(local);
@@ -140,7 +165,7 @@ Status SocketEngine::open_runtime_socket(const std::string& local_addr, uint16_t
     DAQIRI_LOG_ERROR("Runtime socket getsockname failed: {}", strerror(errno));
     return Status::GENERIC_FAILURE;
   }
-  const auto status = start_runtime_socket(socket, id);
+  const auto status = start_runtime_socket(socket, id, udp && remote != nullptr);
   if (status == Status::SUCCESS) {
     *bound_port = ntohs(local.sin_port);
   }
@@ -178,7 +203,7 @@ Status SocketEngine::socket_accept_tcp(uintptr_t listener_id, uintptr_t* conn_id
 }
 
 Status SocketEngine::start_runtime_socket(const std::shared_ptr<RuntimeSocket>& socket,
-                                          uintptr_t* id) {
+                                          uintptr_t* id, bool udp_connected) {
   const auto* profile = deferred_socket_profile();
   const auto conn_id = next_runtime_socket_id.fetch_add(1) | kRuntimeSocketBit;
   try {
@@ -190,31 +215,16 @@ Status SocketEngine::start_runtime_socket(const std::shared_ptr<RuntimeSocket>& 
       if (cfg_.common_.protocol == SocketProtocol::UDP) {
         socket->udp = std::make_unique<EndpointState>();
         auto& endpoint = *socket->udp;
-        endpoint.socket_cfg.mode_ = SocketMode::SERVER;
+        endpoint.socket_cfg.mode_ = udp_connected ? SocketMode::CLIENT : SocketMode::SERVER;
         endpoint.port = profile->port;
         endpoint.rx_queue = profile->rx_queue;
         endpoint.rx_cpu_core = profile->rx_cpu_core;
-        endpoint.rx_batch_size = profile->rx_batch_size;
+        endpoint.rx_batch_size = udp_connected ? profile->rx_batch_size : 1;
         endpoint.max_packet_size = profile->max_packet_size;
         endpoint.rx_queue_state = std::move(queue);
         endpoint.rx_metrics = profile->rx_metrics;
         endpoint.primary_conn_id = conn_id;
         endpoint.udp_fd = socket->fd;
-
-        const auto& config = profile->socket_cfg;
-        if (!config.remote_ip_.empty() || config.remote_port_ != 0) {
-          auto& peer = endpoint.udp_peer_addr;
-          if (config.remote_port_ == 0 ||
-              !parse_ipv4_addr(config.remote_ip_, config.remote_port_, &peer)) {
-            return Status::INVALID_PARAMETER;
-          }
-          if (::connect(socket->fd, reinterpret_cast<sockaddr*>(&peer), sizeof(peer)) != 0) {
-            DAQIRI_LOG_ERROR("Runtime UDP peer connect failed: {}", strerror(errno));
-            return Status::CONNECT_FAILURE;
-          }
-          endpoint.udp_peer_valid = true;
-          endpoint.udp_peer_configured = true;
-        }
 
         socket->wake_fd = ::eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
         if (socket->wake_fd < 0) {

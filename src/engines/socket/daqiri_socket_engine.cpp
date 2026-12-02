@@ -208,7 +208,7 @@ void SocketEngine::initialize() {
       ep->rx_cpu_core = select_cpu_core(if_cfg.rx_.queues_);
       if (cfg_.common_.protocol == SocketProtocol::UDP) {
         ep->rx_batch_size = select_batch_size(if_cfg.rx_.queues_);
-        if (ep->socket_cfg.mode_ != SocketMode::CLIENT && ep->socket_cfg.remote_ip_.empty() &&
+        if (ep->socket_cfg.mode_ == SocketMode::SERVER && ep->socket_cfg.remote_ip_.empty() &&
             ep->rx_batch_size > 1) {
           DAQIRI_LOG_WARN(
               "UDP server '{}' has no configured remote_addr; limiting RX batch_size to 1",
