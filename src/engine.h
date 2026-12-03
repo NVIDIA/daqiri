@@ -142,8 +142,8 @@ class Engine {
   virtual void initialize() = 0;
   virtual bool is_initialized() const { return initialized_; }
   virtual bool set_config_and_initialize(const NetworkConfig& cfg) = 0;
-  Status set_external_memory_regions(const NetworkConfig& cfg,
-                                     const MemoryRegionBindings& bindings);
+  virtual Status set_external_memory_regions(const NetworkConfig& cfg,
+                                             const MemoryRegionBindings& bindings);
   Status set_device_memory_prefixes(const NetworkConfig& cfg, const DeviceMemoryPrefixes& prefixes);
   virtual void run() = 0;
 

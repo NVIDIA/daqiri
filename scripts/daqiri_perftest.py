@@ -102,7 +102,7 @@ def parse_args(argv: list[str] | None = None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("test", choices=("bw", "lat"))
     parser.add_argument("--transport", choices=("raw", "roce", "tcp", "udp"), required=True)
-    parser.add_argument("--engine", choices=("ibverbs", "dpdk"))
+    parser.add_argument("--engine", choices=("ibverbs", "dpdk", "mgbe"))
     parser.add_argument("--topology", choices=("hw-loopback", "sw-loopback", "same-host", "two-host"),
                         required=True)
     parser.add_argument("--role", choices=("local", "server", "client"), default="local")
@@ -118,6 +118,8 @@ def parse_args(argv: list[str] | None = None):
                         help="paired TCP control endpoint on the server (default: server address:18500)")
     parser.add_argument("--bidirectional", action="store_true")
     parser.add_argument("--queues", type=positive, default=1)
+    parser.add_argument("--flow-isolation", action=argparse.BooleanOptionalAction, default=True,
+                        help="raw RX flow isolation (default: enabled; MGBE reserves one queue)")
     parser.add_argument("--batch-size", type=positive)
     parser.add_argument("--master-core", type=integer)
     parser.add_argument("--app-cores", type=lambda s: [integer(v) for v in s.split(",")])
@@ -128,7 +130,7 @@ def parse_args(argv: list[str] | None = None):
                             metavar="KIND:BYTES:COUNT[:AFFINITY]")
         parser.add_argument(f"--{direction}-cores", type=lambda s: [integer(v) for v in s.split(",")])
         parser.add_argument(f"--{direction}-poll", choices=("direct", "indirect"),
-                            help="defaults to direct for raw ibverbs and RoCE latency, indirect otherwise")
+                            help="defaults to direct for raw ibverbs, MGBE and RoCE latency, indirect otherwise")
         depth_help = ("RoCE receive work-request depth, defaults to up to 1024 per queue "
                       "for bandwidth and 1 for latency" if direction == "rx" else
                       "RoCE send work-request depth, defaults to 128")
@@ -149,7 +151,7 @@ def parse_args(argv: list[str] | None = None):
     parser.add_argument("--samples", type=positive, default=10_000)
     parser.add_argument("--warmup-samples", type=integer, default=1_000)
     parser.add_argument("--hardware-rtt", action="store_true",
-                        help="time raw ibverbs echoes from the initiator's TX CQE to its reply RX timestamp")
+                        help="time raw ibverbs echoes from the initiator's TX CQE to its reply RX timestamp; MGBE can echo")
     parser.add_argument("--realtime-priority", type=positive,
                         help="SCHED_FIFO priority for latency application threads (1–98)")
     parser.add_argument("--timeout", type=positive, default=5, help="per-probe and phase timeout in seconds")
@@ -193,7 +195,9 @@ def tuning_preflight(args, warn_fn=warn) -> list[str]:
     if "huge" in kinds:
         checks.append("hugepages")
     if any(intf.bdf for intf in args.interfaces.values()):
-        checks.extend(("mrrs", "mps", "mtu", "pause"))
+        checks.extend(("mrrs", "mps"))
+    if any(intf.bdf for intf in args.interfaces.values()) or args.engine == "mgbe":
+        checks.extend(("mtu", "pause"))
     if "device" in kinds:
         checks.extend(("gpudirect", "gpu-clocks", "bar1-size", "topo", "cmdline"))
     findings = []

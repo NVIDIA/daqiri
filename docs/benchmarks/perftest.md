@@ -11,7 +11,8 @@ Use `daqiri_perftest` to compare bandwidth and latency with a consistent command
 | `same-host --role local` | For raw Ethernet, provide two cabled ports with `--client-interface` and `--server-interface`. For IP transports, provide both IPv4 addresses and optionally the two netdevs to verify address assignment. |
 | `same-host` or `two-host` with paired roles | Run once per peer. For raw Ethernet, specify each local `--interface`, the other side’s `--peer-mac`, and the server’s TCP `--control IP:PORT`. For IP transports, specify both IPv4 addresses on each side. Optionally specify the local `--interface` to check address assignment. |
 
-Raw interface arguments accept a netdev or PCI BDF. Use a netdev name when several netdevs map to the same BDF. Paired IP tests use the server address and TCP port 18500 for control by default. Start the server first, then the client with matching test settings. Run each command in its existing network namespace when applicable. Linux can route two local IPs through its local path. Use the directional physical-port counters to confirm a cabled path.
+Raw ibverbs and DPDK interface arguments accept a netdev or PCI BDF. MGBE uses
+a platform netdev name such as `mgbe0_0`. Use a netdev name when several netdevs map to the same BDF. Paired IP tests use the server address and TCP port 18500 for control by default. Start the server first, then the client with matching test settings. Run each command in its existing network namespace when applicable. Linux can route two local IPs through its local path. Use the directional physical-port counters to confirm a cabled path.
 
 This command measures application latency over local TCP for two queue pairs and two message sizes. Append `--dry-run` to print the resolved YAML and validate it without traffic.
 
@@ -33,9 +34,9 @@ sudo daqiri_perftest bw --transport raw --engine ibverbs --topology hw-loopback 
 
 - `--packet-size` and comma-separated `--packet-sizes` select raw Ethernet L2 frame bytes excluding FCS. `--message-size` and `--message-sizes` select application message bytes. Use one size selector per run. The original `--size` and `--sizes` keep their transport-dependent units.
 - `--queues` assigns one steering flow per raw queue, one RC connection per RoCE queue pair, or one endpoint per TCP/UDP queue pair. Socket ports increment for each queue and each sweep size.
-- Repeat `--tx-mr` and `--rx-mr` as `kind:buffer_bytes:buffer_count[:affinity]` to define ordered raw packet segments or a single socket/RoCE region. Each queue has its own region configuration. For TCP/UDP, the region sizes limit payload capacity and RX backlog. Default storage is huge for DPDK, host-pinned for ibverbs/RoCE, and host for TCP/UDP.
+- Repeat `--tx-mr` and `--rx-mr` as `kind:buffer_bytes:buffer_count[:affinity]` to define ordered raw packet segments or a single socket/RoCE region. Each queue has its own region configuration. For TCP/UDP, the region sizes limit payload capacity and RX backlog. Default storage is huge for DPDK, host-pinned for ibverbs/RoCE, and host for TCP/UDP and MGBE.
   Raw ibverbs defaults to RX buffers of at least 1,024 bytes for striding queue compatibility. The largest frame in a sweep can increase this size. `--rx-mr` overrides the default, and the selected packet or message size controls the bytes sent.
-- Raw ibverbs and RoCE latency default to direct TX and RX polling, which submits one packet or operation at a time. Raw bandwidth, DPDK, TCP, and UDP default to indirect polling. Override either direction with `--tx-poll` or `--rx-poll`. Use `--batch-size` for indirect bursts and `--tx-cores` or `--rx-cores` for indirect pollers. Set `--master-core` and `--app-cores` for application placement. A local run lists server queues before client queues. A single CPU value applies to all queues. For bidirectional TCP bandwidth, `--rx-app-cores` controls the application reader threads.
+- Raw ibverbs, MGBE, and RoCE latency default to direct TX and RX polling, which submits one packet or operation at a time. Raw bandwidth, DPDK, TCP, and UDP default to indirect polling. Override either direction with `--tx-poll` or `--rx-poll`. Use `--batch-size` for indirect bursts and `--tx-cores` or `--rx-cores` for indirect pollers. Set `--master-core` and `--app-cores` for application placement. A local run lists server queues before client queues. A single CPU value applies to all queues. For bidirectional TCP bandwidth, `--rx-app-cores` controls the application reader threads.
 - Automatic placement uses allowed isolated CPUs for application and polling threads first and prefers an ordinary CPU for the master. Perftest warns if it finds too few isolated CPUs for the requested layout or none at all. Explicit CPU options take precedence. Paired processes on the same host warn if their benchmark CPU assignments overlap.
 - In latency mode, `--realtime-priority 80` runs the application threads with `SCHED_FIFO` and verifies the requested priority before starting probes. It requires `CAP_SYS_NICE` or a sufficient `RLIMIT_RTPRIO`. With direct polling these threads also poll the hardware queues.
 - Bandwidth defaults to 2 seconds of warmup and 10 seconds of measurement. Use `--warmup-seconds` and `--seconds` to change them. Latency defaults to 1,000 warmup probes and 10,000 measured probes per queue and direction. Use `--warmup-samples` and `--samples` to change them.
@@ -82,6 +83,64 @@ requires the first 42 TX bytes to be CPU-accessible.
 sudo daqiri_perftest lat --transport raw --engine ibverbs --topology hw-loopback \
   --interface eth1 --message-size 1024
 ```
+
+## MGBE and ConnectX peers
+
+Build Thor with `-DDAQIRI_ENGINE="mgbe"` and install the matching MGBE control
+shim as described in the [MGBE driver guide](../tutorials/mgbe-driver.md). Build
+the ConnectX peer with `-DDAQIRI_ENGINE="ibverbs"`. Both peers must use the same
+perftest revision. They may select different engines, memory counts, polling
+modes and CPU placements while agreeing on the wire workload and size units.
+Use a separate management interface for `--control`; leave the physical MGBE
+netdev unaddressed and down before exclusive acquisition.
+
+Start a bandwidth receiver on Thor, then a sender on the ConnectX host. Replace
+the example MAC and management addresses with the actual endpoints. Append
+`--dry-run` to each command to validate the generated native configuration first.
+
+```bash
+# Thor receiver: indirect polling, independent host-memory pools.
+sudo daqiri_perftest bw --transport raw --engine mgbe --topology two-host \
+  --role server --interface mgbe0_0 --peer-mac 02:00:00:00:00:02 \
+  --control 192.168.1.82:18500 --packet-size 64 --queues 1 \
+  --rx-mr host:1514:65536 --tx-mr host:1514:51200 --json mgbe-rx.json
+
+# ConnectX sender: the same workload and the Thor data-port MAC.
+sudo daqiri_perftest bw --transport raw --engine ibverbs --topology two-host \
+  --role client --interface eth1 --peer-mac 02:00:00:00:00:01 \
+  --control 192.168.1.82:18500 --packet-size 64 --queues 1 --json cx-tx.json
+```
+
+Swap the roles and control address to test MGBE TX. Add `--bidirectional` on both
+peers for simultaneous streams. MGBE latency defaults to direct polling;
+bandwidth defaults to indirect batches of 32. Direct TX requires batch size 1,
+and indirect batches may contain at most 64 packets. Each direction has one
+`host` region with 64..1048576 buffers and an equal frame capacity across the
+port (82..9014 bytes). The default packet capacity covers the largest requested
+frame, with a minimum of 82 bytes; pool counts default to 65536 for bandwidth
+and 64 for latency. Inactive RX/TX companion queues are created without extra
+poller threads to satisfy the hardware's queue-pair requirement.
+
+Flow isolation is enabled by default. MGBE reserves one private queue for
+unmatched traffic through TAP, leaving up to three application queues. To use
+four application queues, pass `--queues 4 --no-flow-isolation`; unmatched traffic
+then enters application queue zero. Other supported matches still steer in
+hardware. MGBE does not support internal-loopback topologies through perftest.
+
+For latency, use `lat` on both peers with matching `--samples` and
+`--warmup-samples`. Software RTT works with MGBE as either initiator or responder.
+For hardware RTT, use the ConnectX peer as `--role client` and MGBE as
+`--role server`, with `--hardware-rtt` on both. Only ConnectX requests TX-CQE and
+RX hardware timestamps. MGBE echoes without timestamp requests. This arrangement
+includes MGBE turnaround in the initiator's RTT and requires no clock alignment
+between hosts. Hardware RTT with MGBE as initiator, bidirectional hardware RTT,
+GPU buffers, scatter/gather, and timestamp offloads are rejected.
+
+MGBE reports application bandwidth. Its exclusive userspace DMA path has no
+local `mlnx_perf` counter source, so the launcher warns that local physical-port
+rates are unavailable. Keep the ConnectX peer's physical counters to verify the
+cabled path; missing local counters do not establish a fully verified two-ended
+wire rate. Do not use Linux netdev software counters as MGBE DMA throughput.
 
 ## Interpret the result
 

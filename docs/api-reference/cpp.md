@@ -1402,3 +1402,52 @@ All functions that can fail return `daqiri::Status`:
 | `INTERNAL_ERROR` | Internal error in the engine |
 | `RESOURCE_IN_USE` | A queue or memory region still has a live dependency or outstanding ownership |
 | `ALREADY_EXISTS` | A runtime resource already uses the requested name or queue ID |
+
+## Tegra MGBE raw Ethernet
+
+An MGBE-enabled build accepts `stream_type: raw` with `engine: mgbe` and uses
+the same packet/burst functions. One application thread owns each direct queue direction;
+direct TX sends one packet per call. Indirect queues use pinned workers and
+accept TX bursts of 1..64 packets, up to the configured `batch_size`. Modes may
+differ by direction. Each interface supports 1..4 queue pairs with IDs `0..N-1`,
+and an engine can acquire up to four interfaces. Set port/queue IDs before
+reserving TX packets; bound bursts cannot be redirected by changing their header.
+RX metadata preserves the actual port/queue. Hardware RSS distributes IPv4
+UDP/TCP flows when no explicit rules are configured; unhashed traffic uses queue zero.
+Host buffers belong to the kernel DMA pools;
+free RX bursts explicitly and release canceled TX reservations. Successful
+`send_tx_burst` transfers burst ownership to the engine; an error retains it for
+cleanup. Indirect mode permits concurrent application owners of distinct bursts.
+`wait_for_tx_idle()` covers queued and posted sends, and TX data remains owned by
+the engine until hardware completion. Optional
+runtime flow/resource operations, GPU memory, timestamps and scheduling are unsupported.
+See [driver build, installation and configuration](../tutorials/mgbe-driver.md).
+
+Static MGBE rules support existing Ethernet, IPv4/UDP, flex-item and eCPRI
+matches through the same `FlowMatch` fields used by the ConnectX engines.
+IPv4 address/length-only criteria leave the IP protocol wildcard; UDP
+port/flex criteria select UDP. IPv6, TCP-specific and VLAN-specific matches
+are unsupported. Public DAQIRI ABI v3 is unchanged; use the matching control
+ABI v4 shim. Memory-region `num_bufs_` sizes packet pools independently
+from descriptor rings: 64..1048576 buffers per pool, with non-power-of-two
+counts allowed. Ring depths remain at most 4096. Pool dimensions may differ
+between directions and queues, while frame capacities must agree on each port.
+
+With `rx.flow_isolation_ = true`, the library reserves a private hardware queue
+pair and automatically forwards misses and Linux replies through `<netdev>-tap`.
+No application TAP calls are required. This leaves at most three application
+queue pairs; excessive queue counts fail validation before NIC acquisition.
+Assign Linux addresses to the TAP, choose a housekeeping `master_core_` for its
+workers, and monitor fallback drops with `print_stats()`. Without isolation,
+rule misses go to application queue zero. `get_packet_flow_id()` derives the
+first matching rule ID from hardware-routed packets.
+
+With automatic isolation disabled, the optional `mgbe::KernelTap` helper (`mgbe_tap.hpp`) exposes a Linux TAP
+exception path while the PMD owns the physical port. Applications copy
+unhandled Ethernet frames with `send_to_kernel()` before freeing their RX
+bursts. Bounded queues hand those copies to a worker on a chosen CPU.
+`mgbe::transmit_from_kernel()` (`mgbe_tap_daqiri.hpp`) sends at most one
+kernel-return frame through the ordinary DAQIRI API; call it from the selected
+TX queue's owner. Neither handoff allocates per packet. Monitor queue drops and
+worker faults, and quiesce callers before stopping the helper. Linux addresses
+belong to the virtual TAP, which disappears when the helper closes its FD.

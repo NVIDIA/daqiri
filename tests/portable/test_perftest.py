@@ -602,3 +602,105 @@ def test_hardware_failure_reruns_after_preflight(frontend, monkeypatch, tmp_path
     assert result["measurements"][0]["hardware"] == {"samples": 0}
     with samples.open() as stream:
         assert list(csv.DictReader(stream))[0]["hardware_ns"] == ""
+
+
+RAW_MGBE = ["--transport", "raw", "--engine", "mgbe", "--topology", "two-host",
+            "--role", "server", "--interface", "mgbe0_0",
+            "--peer-mac", "02:00:00:00:00:02", "--control", "127.0.0.1:18500"]
+
+
+@pytest.fixture
+def mgbe_frontend(frontend, monkeypatch):
+    topology = importlib.import_module("daqiri_config.perftest")
+    monkeypatch.setattr(topology, "resolve_interface",
+                        lambda *_, **kw: topology.Interface("mgbe0_0", mac="02:00:00:00:00:01"))
+    return frontend
+
+
+def test_mgbe_platform_interface_resolution(frontend, tmp_path):
+    topology = importlib.import_module("daqiri_config.perftest")
+    netdev = tmp_path / "class/net/mgbe0_0"
+    netdev.mkdir(parents=True)
+    (netdev / "address").write_text("02:00:00:00:00:01\n")
+    (netdev / "device").symlink_to(tmp_path / "devices/platform/6810000.ethernet")
+    interface = topology.resolve_interface("mgbe0_0", tmp_path, raw=True, engine="mgbe")
+    assert interface.name == "mgbe0_0" and interface.bdf == ""
+    with pytest.raises(frontend.ConfigError, match="PCI-backed"):
+        topology.resolve_interface("mgbe0_0", tmp_path, raw=True, engine="ibverbs")
+
+
+@pytest.mark.parametrize("test,direct,count", [("lat", True, 64), ("bw", False, 65536)])
+def test_mgbe_defaults_and_native_companion(mgbe_frontend, test, direct, count):
+    args = mgbe_frontend.parse_args([test, *RAW_MGBE, "--packet-size", "64"])
+    findings = mgbe_frontend.resolve(args)
+    doc = mgbe_frontend.build_config(args, 0, hardware=False, rtt=test == "lat")
+    cfg = doc["daqiri"]["cfg"]
+    (interface,) = cfg["interfaces"]
+    assert interface["address"] == "mgbe0_0"
+    assert all(r["kind"] == "host" and r["num_bufs"] == count and r["buf_size"] == 82
+               for r in cfg["memory_regions"])
+    assert len(interface["tx"]["queues"]) == len(interface["rx"]["queues"]) == 1
+    assert (interface["rx"]["queues"][0].get("poll_mode") == "direct") is direct
+    assert ("tx" in doc["perftest"]["lanes"][0]) is (test == "lat")
+    if test == "bw":
+        assert interface["tx"]["queues"][0]["poll_mode"] == "direct"
+        assert any("physical-port rate counters" in finding for finding in findings)
+
+
+@pytest.mark.parametrize("role", ["server", "client"])
+def test_mgbe_asymmetric_pool_counts_and_multiple_queues(mgbe_frontend, role):
+    args = mgbe_frontend.parse_args([
+        "bw", *RAW_MGBE, "--role", role, "--queues", "3", "--packet-size", "1500",
+        "--rx-mr", "host:1514:65536", "--tx-mr", "host:1514:51200",
+    ])
+    mgbe_frontend.resolve(args)
+    cfg = mgbe_frontend.build_config(args, 0, hardware=False, rtt=False)["daqiri"]["cfg"]
+    (interface,) = cfg["interfaces"]
+    assert all(len(interface[d]["queues"]) == 3 for d in ("tx", "rx"))
+    assert {r["num_bufs"] for r in cfg["memory_regions"]} == {65536, 51200}
+    assert len(interface["rx"].get("flows", [])) == (3 if role == "server" else 0)
+
+
+@pytest.mark.parametrize("flags,message", [
+    (["--queues", "4"], "up to 3 queues"),
+    (["--queues", "5", "--no-flow-isolation"], "up to 3 queues"),
+    (["--tx-mr", "device:1024:4096"], "host memory region"),
+    (["--rx-mr", "host:1024:4096", "--rx-mr", "host:1024:4096"], "one host region"),
+    (["--rx-mr", "host:1024:63"], "64..1048576"),
+    (["--tx-mr", "host:1024:1048577"], "64..1048576"),
+    (["--rx-mr", "host:1500:4096"], "buffer sizes must match"),
+    (["--packet-size", "9015"], "82..9014"),
+    (["--batch-size", "65"], "indirect batches up to 64"),
+    (["--tx-poll", "direct"], "direct TX batch size 1"),
+    (["--hardware-rtt"], "requires paired raw ibverbs latency roles"),
+    (["--topology", "hw-loopback"], "requires a local raw ibverbs"),
+])
+def test_mgbe_rejects_unsupported_configurations(mgbe_frontend, flags, message):
+    with pytest.raises(mgbe_frontend.ConfigError, match=message):
+        mgbe_frontend.resolve(mgbe_frontend.parse_args(["bw", *RAW_MGBE, *flags]))
+
+
+def test_mgbe_four_queues_without_isolation(mgbe_frontend):
+    args = mgbe_frontend.parse_args(["bw", *RAW_MGBE, "--queues", "4", "--no-flow-isolation"])
+    mgbe_frontend.resolve(args)
+    cfg = mgbe_frontend.build_config(args, 0, hardware=False, rtt=False)["daqiri"]["cfg"]
+    (interface,) = cfg["interfaces"]
+    assert len(interface["rx"]["flows"]) == 4
+    assert interface["rx"]["flow_isolation"] is False
+
+
+def test_mgbe_hardware_rtt_echo_is_not_timestamped(mgbe_frontend):
+    args = mgbe_frontend.parse_args(["lat", *RAW_MGBE, "--hardware-rtt"])
+    mgbe_frontend.resolve(args)
+    doc = mgbe_frontend.build_config(args, 0, hardware=True, rtt=True)
+    (interface,) = doc["daqiri"]["cfg"]["interfaces"]
+    assert not doc["perftest"]["hardware"] and doc["perftest"]["hardware_rtt"]
+    assert "hardware_timestamps" not in interface["rx"]
+    assert "accurate_send" not in interface["tx"]
+    # Different engines are valid when wire-level workload settings agree.
+    settings = mgbe_frontend.settings(args)
+    args.engine = "ibverbs"
+    assert mgbe_frontend.settings(args) == settings
+    for flags in (["--role", "client"], ["--bidirectional"]):
+        with pytest.raises(mgbe_frontend.ConfigError, match="server echo role only"):
+            mgbe_frontend.resolve(mgbe_frontend.parse_args(["lat", *RAW_MGBE, "--hardware-rtt", *flags]))

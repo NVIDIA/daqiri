@@ -69,7 +69,7 @@ def materialize_integer_placeholders(text: str) -> str:
 
 
 def checked_in_paths() -> list[Path]:
-    paths = sorted((REPOSITORY_ROOT / "examples").glob("daqiri_*.yaml"))
+    paths = sorted((REPOSITORY_ROOT / "examples").rglob("daqiri_*.yaml"))
     paths.extend(
         sorted((REPOSITORY_ROOT / "applications").glob("**/configs/*.yaml"))
     )

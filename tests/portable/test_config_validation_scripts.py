@@ -15,6 +15,27 @@ REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
 GENERATED_CHECK = REPOSITORY_ROOT / "scripts/check_generated_configs.py"
 CHECKED_IN_CHECK = REPOSITORY_ROOT / "scripts/check_daqiri_configs.py"
 
+
+def test_mgbe_engine_query_and_explicit_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(
+        "mgbe_config_validation", REPOSITORY_ROOT / "scripts/config_validation.py"
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    validator, log = fake_validator(tmp_path)
+    monkeypatch.setenv("FAKE_VALIDATOR_ENGINES", "socket mgbe")
+    monkeypatch.setenv("FAKE_VALIDATOR_LOG", str(log))
+    assert module.query_compiled_engines(validator) == frozenset({"socket", "mgbe"})
+    document = {"daqiri": {"cfg": {"stream_type": "raw", "engine": "mgbe"}}}
+    assert module.required_engines(document) == frozenset({"mgbe"})
+    assert module.supports_engines(document, frozenset({"mgbe"}))
+    assert not module.supports_engines(document, frozenset({"ibverbs", "dpdk"}))
+
+
 FAKE_VALIDATOR = """\
 #!/usr/bin/env python3
 import os
@@ -223,3 +244,26 @@ def test_checked_in_explicit_path_is_unfiltered_and_validator_failure_is_reporte
 
     assert result.returncode == 1
     assert any(line.endswith("\tinvalid") for line in log.read_text().splitlines())
+
+
+def test_mgbe_configs_run_with_standard_tx_rx_application():
+    import yaml
+
+    paths = sorted((REPOSITORY_ROOT / "examples/mgbe").glob("*.yaml"))
+    assert len(paths) == 5
+    for path in paths:
+        doc = yaml.safe_load(path.read_text())
+        cfg = doc["daqiri"]["cfg"]
+        assert cfg["engine"] == "mgbe"
+        interface, = cfg["interfaces"]
+        for direction in ("tx", "rx"):
+            queues = {q["id"]: q for q in interface[direction]["queues"]}
+            entries = doc[f"bench_{direction}"]
+            assert {e["queue_id"] for e in entries} == queues.keys()
+            assert all(e["interface_name"] == interface["name"] for e in entries)
+            if direction == "tx":
+                for entry in entries:
+                    queue = queues[entry["queue_id"]]
+                    assert entry["batch_size"] == queue.get("batch_size", 1)
+                    assert entry["header_size"] + entry["payload_size"] <= min(
+                        r["buf_size"] for r in cfg["memory_regions"])

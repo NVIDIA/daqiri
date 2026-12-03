@@ -56,7 +56,22 @@ These settings apply globally to both TX and RX:
   Mellanox/mlx5 NICs; set `engine: "dpdk"` to use DPDK instead. RoCE configs infer `ibverbs` from
   `roce://` endpoint URIs by default.
   - type: `string`
-  - values: `dpdk`, `socket`, `ibverbs`
+  - values: `dpdk`, `socket`, `ibverbs`, `mgbe`
+  - `mgbe` selects the [Tegra MGBE userspace driver](../tutorials/mgbe-driver.md)
+    for raw Ethernet. It requires an MGBE-enabled build and the matching kernel
+    shim; interfaces use netdev names and host DMA pools. Direct and indirect
+    polling are supported on 1..4 RX/TX queue pairs per interface (matching IDs
+    `0..N-1`), with up to four interfaces. Each queue direction requires its own
+    memory region; port regions must have equal frame capacities. Each pool's
+    `num_bufs` may independently be 64..1048576, without a power-of-two restriction.
+    The descriptor-ring size is the largest power of two up to 4096 fitting all
+    pools on that port. Hardware
+    RSS distributes IPv4 UDP/TCP flows when no explicit rules are configured.
+    Static hardware matching selects a single queue per rule. With
+    `rx.flow_isolation: true`, one pair is reserved for automatic Linux TAP
+    fallback, leaving at most three application pairs; excessive queues fail
+    validation before hardware acquisition. Indirect queues support batches of 1..64;
+    see the driver guide for ownership and worker configuration.
   - Builds with `DAQIRI_IBVERBS_DLOPEN=ON` require the selected raw ibverbs or
     RoCE engine's glue library and compatible system RDMA shared libraries at
     initialization. This is a CMake option; YAML engine selection uses the same
@@ -491,7 +506,7 @@ firmware steering, so any interface with eCPRI flows is automatically switched t
 `dv_flow_en=1` (logged as a warning); a side effect is that the async/template dynamic-RX-flow
 API is unavailable on that interface. The `ibverbs` engine has no such restriction.
 
-A single RX interface must use exactly one protocol flow class: standard UDP/IP (including
+A single RX interface on DPDK/raw ibverbs must use exactly one protocol flow class: standard UDP/IP (including
 Ethernet-only rules), flex-item, or eCPRI. Ethernet address criteria may qualify a rule in
 any of these classes and do not select a separate class when protocol criteria are present.
 Each class installs its own DPDK group-0 jump rule, and these conflict when mixed, so only one
@@ -515,6 +530,14 @@ the NIC rejects an RSS action, static initialization or the dynamic flow
 completion fails rather than falling back to one queue.
 
 ### Flow Isolation
+
+For MGBE, isolation reserves one private RX/TX pair and creates `<netdev>-tap`;
+the library forwards unmatched frames and Linux replies automatically. At most
+three application pairs may be defined; four produce a validation error before
+opening hardware. Workers use `master_core` with `SCHED_OTHER`. Empty rules
+send all traffic to TAP; runtime flow additions remain unsupported. Without
+isolation, rule misses use application queue zero. The following per-flow-class
+fallback and dynamic-flow behavior applies to DPDK and raw ibverbs.
 
 `rx.flow_isolation:` When `true`, only packets matching an explicit flow rule are delivered
 to the application. Static startup flows install send-to-kernel fallback rules per flow class

@@ -56,6 +56,10 @@
 #include <numaif.h>
 #endif
 
+#if DAQIRI_ENGINE_MGBE
+#include "src/engines/mgbe/daqiri_mgbe_engine.h"
+#endif
+
 namespace daqiri {
 
 TxTimestampId detail::next_tx_timestamp_id() {
@@ -75,8 +79,7 @@ constexpr size_t kTunnelMaxFrameSize = 9100;
 constexpr size_t kMaxFlowActions = 7;
 
 bool is_mac_address(const std::string& address) {
-  static const std::regex mac_regex(
-      "^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$", std::regex::ECMAScript);
+  static const std::regex mac_regex("^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$", std::regex::ECMAScript);
   return std::regex_match(address, mac_regex);
 }
 
@@ -87,10 +90,16 @@ bool is_ipv4_address(const std::string& address) {
 
 SocketProtocol protocol_from_endpoint_addr(const std::string& addr) {
   const auto scheme_end = addr.find("://");
-  if (scheme_end == std::string::npos) { return SocketProtocol::INVALID; }
+  if (scheme_end == std::string::npos) {
+    return SocketProtocol::INVALID;
+  }
   const auto scheme = addr.substr(0, scheme_end);
-  if (scheme == DAQIRI_SOCKET_PROTOCOL_STR__TCP) { return SocketProtocol::TCP; }
-  if (scheme == DAQIRI_SOCKET_PROTOCOL_STR__UDP) { return SocketProtocol::UDP; }
+  if (scheme == DAQIRI_SOCKET_PROTOCOL_STR__TCP) {
+    return SocketProtocol::TCP;
+  }
+  if (scheme == DAQIRI_SOCKET_PROTOCOL_STR__UDP) {
+    return SocketProtocol::UDP;
+  }
   if (scheme == DAQIRI_ENGINE_STR__RDMA || scheme == DAQIRI_SOCKET_PROTOCOL_STR__ROCE) {
     return SocketProtocol::ROCE;
   }
@@ -118,8 +127,7 @@ bool validate_tunnel_action_config(const FlowAction& action, const std::string& 
   switch (tunnel.type_) {
     case TunnelType::VXLAN:
       if (tunnel.vni_ > 0x00ffffffu) {
-        DAQIRI_LOG_ERROR("Flow '{}' VXLAN vni {} is outside [0, 0xffffff]", flow_name,
-                         tunnel.vni_);
+        DAQIRI_LOG_ERROR("Flow '{}' VXLAN vni {} is outside [0, 0xffffff]", flow_name, tunnel.vni_);
         return false;
       }
       if (tunnel.outer_udp_dst_ == 0) {
@@ -135,8 +143,7 @@ bool validate_tunnel_action_config(const FlowAction& action, const std::string& 
       break;
     case TunnelType::NVGRE:
       if (tunnel.tni_ > 0x00ffffffu) {
-        DAQIRI_LOG_ERROR("Flow '{}' NVGRE tni {} is outside [0, 0xffffff]", flow_name,
-                         tunnel.tni_);
+        DAQIRI_LOG_ERROR("Flow '{}' NVGRE tni {} is outside [0, 0xffffff]", flow_name, tunnel.tni_);
         return false;
       }
       break;
@@ -154,8 +161,7 @@ bool validate_flow_action_config(const FlowAction& action, const std::string& fl
       return false;
     }
     if (action.vlan_.pcp_ > 7 || action.vlan_.dei_ > 1) {
-      DAQIRI_LOG_ERROR("Flow '{}' VLAN pcp/dei values must be in ranges [0, 7]/[0, 1]",
-                       flow_name);
+      DAQIRI_LOG_ERROR("Flow '{}' VLAN pcp/dei values must be in ranges [0, 7]/[0, 1]", flow_name);
       return false;
     }
     if (action.vlan_.ethertype_ == 0) {
@@ -359,11 +365,13 @@ void Engine::free_memory_regions() noexcept {
 
 std::string Engine::generate_random_string(int len) {
   constexpr char tokens[] = "abcdefghijklmnopqrstuvwxyz";
-  if (len <= 0) { return {}; }
+  if (len <= 0) {
+    return {};
+  }
 
   std::random_device random_device;
-  const auto timestamp = static_cast<uint64_t>(
-      std::chrono::steady_clock::now().time_since_epoch().count());
+  const auto timestamp =
+      static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
   std::seed_seq seed{
       random_device(),
       random_device(),
@@ -376,7 +384,9 @@ std::string Engine::generate_random_string(int len) {
 
   std::string tmp;
   tmp.reserve(static_cast<size_t>(len));
-  for (int i = 0; i < len; i++) { tmp += tokens[dist(rng)]; }
+  for (int i = 0; i < len; i++) {
+    tmp += tokens[dist(rng)];
+  }
 
   return tmp;
 }
@@ -418,13 +428,17 @@ std::unique_ptr<Engine> EngineFactory::create_instance(EngineType type) {
       _engine = std::make_unique<IbverbsEngine>();
       break;
 #endif
+#if DAQIRI_ENGINE_MGBE
+    case EngineType::MGBE:
+      _engine = std::make_unique<MgbeEngine>();
+      break;
+#endif
     case EngineType::DEFAULT:
       _engine = create_instance(get_default_engine_type());
       return _engine;
     default:
-      throw std::invalid_argument(
-          "Engine type '" + engine_type_to_string(type) +
-          "' is not available in this build");
+      throw std::invalid_argument("Engine type '" + engine_type_to_string(type) +
+                                  "' is not available in this build");
   }
 
   // Initialize the ADV Net Common API
@@ -446,7 +460,9 @@ EngineType EngineFactory::get_engine_type(const Config& config) {
       auto node = yaml_node["daqiri"]["cfg"];
       const std::string stream_type_str = node["stream_type"].template as<std::string>("");
       const auto stream_type = stream_type_from_string(stream_type_str);
-      if (stream_type == StreamType::INVALID) { continue; }
+      if (stream_type == StreamType::INVALID) {
+        continue;
+      }
 
       const std::string engine_str = node["engine"].template as<std::string>("");
       if (!engine_str.empty() && engine_str != DAQIRI_ENGINE_STR__DEFAULT) {
@@ -461,14 +477,18 @@ EngineType EngineFactory::get_engine_type(const Config& config) {
       auto interfaces_node = node["interfaces"];
       for (const auto& intf : interfaces_node) {
         auto socket_config_node = intf["socket_config"];
-        if (!socket_config_node.IsDefined()) { continue; }
+        if (!socket_config_node.IsDefined()) {
+          continue;
+        }
         protocol = protocol_from_endpoint_addr(
             socket_config_node["local_addr"].template as<std::string>(""));
         if (protocol == SocketProtocol::INVALID) {
           protocol = protocol_from_endpoint_addr(
               socket_config_node["remote_addr"].template as<std::string>(""));
         }
-        if (protocol != SocketProtocol::INVALID) { break; }
+        if (protocol != SocketProtocol::INVALID) {
+          break;
+        }
       }
 
       return engine_type_from_stream_type(stream_type, protocol);
@@ -1112,8 +1132,7 @@ Status Engine::allocate_memory_regions() {
             if (cuCtxGetCurrent(&active) != CUDA_SUCCESS ||
                 (active != previous && cuCtxSetCurrent(previous) != CUDA_SUCCESS)) {
               DAQIRI_LOG_CRITICAL(
-                  "Could not restore the CUDA context after allocating memory region {}",
-                  mr.first);
+                  "Could not restore the CUDA context after allocating memory region {}", mr.first);
               return false;
             }
             return true;
@@ -1204,9 +1223,8 @@ Status Engine::allocate_memory_regions() {
       }
 
       if (ptr == nullptr) {
-        DAQIRI_LOG_CRITICAL("Fatal to allocate {} of type {} for MR",
-                              mr.second.ttl_size_,
-                              static_cast<int>(mr.second.kind_));
+        DAQIRI_LOG_CRITICAL("Fatal to allocate {} of type {} for MR", mr.second.ttl_size_,
+                            static_cast<int>(mr.second.kind_));
         return Status::NULL_PTR;
       }
     }
@@ -1216,13 +1234,8 @@ Status Engine::allocate_memory_regions() {
     DAQIRI_LOG_INFO(
         "Successfully allocated memory region {} at {} type {} with {} bytes "
         "({} elements @ {} bytes total {})",
-        mr.second.name_,
-        ptr,
-        (int)mr.second.kind_,
-        mr.second.buf_size_,
-        mr.second.num_bufs_,
-        mr.second.adj_size_,
-        mr.second.ttl_size_);
+        mr.second.name_, ptr, (int)mr.second.kind_, mr.second.buf_size_, mr.second.num_bufs_,
+        mr.second.adj_size_, mr.second.ttl_size_);
     ar_[mr.second.name_] = ar;
   }
   device_memory_prefixes_.clear();
@@ -1253,8 +1266,12 @@ int Engine::numa_from_mem(const MemoryRegionConfig& mr) const {
  */
 int Engine::get_port_id(const std::string& key) {
   for (const auto& intf : cfg_.ifs_) {
-    if (intf.address_ == key) { return intf.port_id_; }
-    if (intf.name_ == key) { return intf.port_id_; }
+    if (intf.address_ == key) {
+      return intf.port_id_;
+    }
+    if (intf.name_ == key) {
+      return intf.port_id_;
+    }
   }
   return -1;
 }
@@ -1284,6 +1301,9 @@ bool validate_queue_memory_regions(const NetworkConfig& config, const CommonQueu
 
 bool validate_network_config(const NetworkConfig& config) {
   bool pass = true;
+#if DAQIRI_ENGINE_MGBE
+  if (config.common_.engine_type == EngineType::MGBE && !validate_mgbe_config(config)) pass = false;
+#endif
   std::set<std::string> mr_names;
   std::set<std::string> q_mr_names;
   std::unordered_set<FlowId> static_rx_flow_ids;
@@ -1329,12 +1349,13 @@ bool validate_network_config(const NetworkConfig& config) {
       if (rxq.poll_mode_ == QueuePollMode::DIRECT) {
         direct_rx_queue_ids.insert(rxq.common_.id_);
         if (!((config.common_.stream_type == StreamType::RAW &&
-               config.common_.engine_type == EngineType::IBVERBS) ||
+               (config.common_.engine_type == EngineType::IBVERBS ||
+                config.common_.engine_type == EngineType::MGBE)) ||
               (config.common_.stream_type == StreamType::SOCKET &&
                config.common_.engine_type == EngineType::RDMA))) {
           DAQIRI_LOG_WARN(
               "RX queue '{}' requests direct polling, which is supported only by the raw "
-              "ibverbs and RDMA engines",
+              "ibverbs, MGBE and RDMA engines",
               rxq.common_.name_);
           pass = false;
         }
@@ -1401,12 +1422,13 @@ bool validate_network_config(const NetworkConfig& config) {
       }
       if (txq.poll_mode_ == QueuePollMode::DIRECT) {
         if (!((config.common_.stream_type == StreamType::RAW &&
-               config.common_.engine_type == EngineType::IBVERBS) ||
+               (config.common_.engine_type == EngineType::IBVERBS ||
+                config.common_.engine_type == EngineType::MGBE)) ||
               (config.common_.stream_type == StreamType::SOCKET &&
                config.common_.engine_type == EngineType::RDMA))) {
           DAQIRI_LOG_WARN(
               "TX queue '{}' requests direct polling, which is supported only by the raw "
-              "ibverbs and RDMA engines",
+              "ibverbs, MGBE and RDMA engines",
               txq.common_.name_);
           pass = false;
         }
@@ -1455,11 +1477,15 @@ bool validate_network_config(const NetworkConfig& config) {
       return total;
     };
     for (const auto& rxq : intf.rx_.queues_) {
-      for (const auto& mr : rxq.common_.mrs_) { q_mr_names.emplace(mr); }
+      for (const auto& mr : rxq.common_.mrs_) {
+        q_mr_names.emplace(mr);
+      }
       max_rx_payload_frame = std::max(max_rx_payload_frame, queue_frame_size(rxq.common_));
     }
     for (const auto& txq : intf.tx_.queues_) {
-      for (const auto& mr : txq.common_.mrs_) { q_mr_names.emplace(mr); }
+      for (const auto& mr : txq.common_.mrs_) {
+        q_mr_names.emplace(mr);
+      }
       max_tx_payload_frame = std::max(max_tx_payload_frame, queue_frame_size(txq.common_));
     }
     for (const auto& reorder : intf.rx_.reorder_configs_) {
@@ -1486,8 +1512,8 @@ bool validate_network_config(const NetworkConfig& config) {
         pass = false;
       }
       if (actions.back().type_ != FlowType::QUEUE) {
-        DAQIRI_LOG_ERROR("RX flow '{}' on interface '{}' must end with a queue action",
-                         flow.name_, intf.name_);
+        DAQIRI_LOG_ERROR("RX flow '{}' on interface '{}' must end with a queue action", flow.name_,
+                         intf.name_);
         pass = false;
       } else {
         const FlowAction& queue_action = actions.back();
@@ -1517,27 +1543,32 @@ bool validate_network_config(const NetworkConfig& config) {
       }
       const bool has_transform = flow_has_transform_actions(flow);
       if (has_transform && flow.match_.type_ == FlowMatchType::FLEX_ITEM) {
-        DAQIRI_LOG_ERROR("RX flow '{}' on interface '{}' combines flex-item matching with tunnel "
-                         "or VLAN actions; this is not supported",
-                         flow.name_, intf.name_);
+        DAQIRI_LOG_ERROR(
+            "RX flow '{}' on interface '{}' combines flex-item matching with tunnel "
+            "or VLAN actions; this is not supported",
+            flow.name_, intf.name_);
         pass = false;
       }
       if (has_transform &&
           (config.common_.stream_type != StreamType::RAW || !tunnel_supported_engine)) {
-        DAQIRI_LOG_ERROR("RX flow '{}' uses tunnel/VLAN actions, which are supported only for raw "
-                         "DPDK or raw ibverbs engines",
-                         flow.name_);
+        DAQIRI_LOG_ERROR(
+            "RX flow '{}' uses tunnel/VLAN actions, which are supported only for raw "
+            "DPDK or raw ibverbs engines",
+            flow.name_);
         pass = false;
       }
       size_t rx_overhead = 0;
       for (const auto& action : actions) {
         if (action.type_ == FlowType::VLAN_PUSH || action.type_ == FlowType::TUNNEL_ENCAP) {
-          DAQIRI_LOG_ERROR("RX flow '{}' on interface '{}' can only use decap/pop transform "
-                           "actions before queue",
-                           flow.name_, intf.name_);
+          DAQIRI_LOG_ERROR(
+              "RX flow '{}' on interface '{}' can only use decap/pop transform "
+              "actions before queue",
+              flow.name_, intf.name_);
           pass = false;
         }
-        if (!validate_flow_action_config(action, flow.name_)) { pass = false; }
+        if (!validate_flow_action_config(action, flow.name_)) {
+          pass = false;
+        }
         rx_overhead += flow_decap_wire_overhead(action);
       }
       if (max_rx_payload_frame + rx_overhead > kTunnelMaxFrameSize) {
@@ -1593,9 +1624,10 @@ bool validate_network_config(const NetworkConfig& config) {
         pass = false;
       }
       if (flow.match_.type_ == FlowMatchType::FLEX_ITEM) {
-        DAQIRI_LOG_ERROR("TX flow '{}' on interface '{}' uses flex-item matching; this is not "
-                         "supported for TX tunnel/VLAN actions",
-                         flow.name_, intf.name_);
+        DAQIRI_LOG_ERROR(
+            "TX flow '{}' on interface '{}' uses flex-item matching; this is not "
+            "supported for TX tunnel/VLAN actions",
+            flow.name_, intf.name_);
         pass = false;
       }
       bool has_transform = false;
@@ -1607,13 +1639,18 @@ bool validate_network_config(const NetworkConfig& config) {
           pass = false;
         }
         if (action.type_ == FlowType::VLAN_POP || action.type_ == FlowType::TUNNEL_DECAP) {
-          DAQIRI_LOG_ERROR("TX flow '{}' on interface '{}' can only use encap/push transform "
-                           "actions",
-                           flow.name_, intf.name_);
+          DAQIRI_LOG_ERROR(
+              "TX flow '{}' on interface '{}' can only use encap/push transform "
+              "actions",
+              flow.name_, intf.name_);
           pass = false;
         }
-        if (flow_action_is_transform(action)) { has_transform = true; }
-        if (!validate_flow_action_config(action, flow.name_)) { pass = false; }
+        if (flow_action_is_transform(action)) {
+          has_transform = true;
+        }
+        if (!validate_flow_action_config(action, flow.name_)) {
+          pass = false;
+        }
         tx_overhead += flow_action_wire_overhead(action);
       }
       if (!has_transform) {
@@ -1623,9 +1660,10 @@ bool validate_network_config(const NetworkConfig& config) {
       }
       if (has_transform &&
           (config.common_.stream_type != StreamType::RAW || !tunnel_supported_engine)) {
-        DAQIRI_LOG_ERROR("TX flow '{}' uses tunnel/VLAN actions, which are supported only for raw "
-                         "DPDK or raw ibverbs engines",
-                         flow.name_);
+        DAQIRI_LOG_ERROR(
+            "TX flow '{}' uses tunnel/VLAN actions, which are supported only for raw "
+            "DPDK or raw ibverbs engines",
+            flow.name_);
         pass = false;
       }
       if (max_tx_payload_frame + tx_overhead > kTunnelMaxFrameSize) {
@@ -1701,8 +1739,7 @@ Status Engine::add_rx_flow_async(int port, const FlowRuleConfig& flow, FlowOpId*
   return Status::NOT_SUPPORTED;
 }
 
-Status Engine::add_rx_flows_async(int port,
-                                  const std::vector<FlowRuleConfig>& flows,
+Status Engine::add_rx_flows_async(int port, const std::vector<FlowRuleConfig>& flows,
                                   FlowOpId* op_id) {
   (void)port;
   (void)flows;
@@ -1887,13 +1924,13 @@ Status Engine::get_rx_burst(BurstParams** burst) {
 }
 
 Status Engine::socket_connect_to_server(const std::string& dst_addr, uint16_t dst_port,
-                                         uintptr_t* conn_id) {
+                                        uintptr_t* conn_id) {
   DAQIRI_LOG_CRITICAL("Socket connect to server not implemented");
   return Status::NOT_SUPPORTED;
 }
 
 Status Engine::socket_connect_to_server(const std::string& dst_addr, uint16_t dst_port,
-                                         const std::string& src_addr, uintptr_t* conn_id) {
+                                        const std::string& src_addr, uintptr_t* conn_id) {
   DAQIRI_LOG_CRITICAL("Socket connect to server not implemented");
   return Status::NOT_SUPPORTED;
 }
@@ -1904,25 +1941,25 @@ Status Engine::socket_get_port_queue(uintptr_t conn_id, uint16_t* port, uint16_t
 }
 
 Status Engine::socket_get_server_conn_id(const std::string& server_addr, uint16_t server_port,
-                                          uintptr_t* conn_id) {
+                                         uintptr_t* conn_id) {
   DAQIRI_LOG_CRITICAL("Socket get server conn ID not implemented");
   return Status::NOT_SUPPORTED;
 }
 
 Status Engine::socket_setsockopt(uintptr_t conn_id, int level, int optname, const void* optval,
-                                  size_t optlen) {
+                                 size_t optlen) {
   DAQIRI_LOG_CRITICAL("Socket setsockopt not implemented");
   return Status::NOT_SUPPORTED;
 }
 
 Status Engine::rdma_connect_to_server(const std::string& dst_addr, uint16_t dst_port,
-                                       uintptr_t* conn_id) {
+                                      uintptr_t* conn_id) {
   DAQIRI_LOG_CRITICAL("RDMA connect to server not implemented");
   return Status::NOT_SUPPORTED;
 }
 
 Status Engine::rdma_connect_to_server(const std::string& dst_addr, uint16_t dst_port,
-                                       const std::string& src_addr, uintptr_t* conn_id) {
+                                      const std::string& src_addr, uintptr_t* conn_id) {
   DAQIRI_LOG_CRITICAL("RDMA connect to server not implemented");
   return Status::NOT_SUPPORTED;
 }
@@ -1933,7 +1970,7 @@ Status Engine::rdma_get_port_queue(uintptr_t conn_id, uint16_t* port, uint16_t* 
 }
 
 Status Engine::rdma_get_server_conn_id(const std::string& server_addr, uint16_t server_port,
-                                        uintptr_t* conn_id) {
+                                       uintptr_t* conn_id) {
   DAQIRI_LOG_CRITICAL("RDMA get server conn ID not implemented");
   return Status::NOT_SUPPORTED;
 }
@@ -1943,24 +1980,25 @@ Status Engine::get_rx_burst(BurstParams** burst, uintptr_t conn_id, bool server)
   return Status::NOT_SUPPORTED;
 }
 
-Status Engine::set_all_packet_lengths(BurstParams* burst,
-                                       const std::initializer_list<int>& lens) {
-  if (burst == nullptr) { return Status::NULL_PTR; }
+Status Engine::set_all_packet_lengths(BurstParams* burst, const std::initializer_list<int>& lens) {
+  if (burst == nullptr) {
+    return Status::NULL_PTR;
+  }
   for (size_t idx = 0; idx < burst->hdr.hdr.num_pkts; ++idx) {
     const auto status = set_packet_lengths(burst, static_cast<int>(idx), lens);
-    if (status != Status::SUCCESS) { return status; }
+    if (status != Status::SUCCESS) {
+      return status;
+    }
   }
   return Status::SUCCESS;
 }
 
 Status Engine::set_reorder_cuda_stream(const std::string& interface_name,
-                                        const std::string& reorder_name,
-                                        cudaStream_t stream) {
+                                       const std::string& reorder_name, cudaStream_t stream) {
   DAQIRI_LOG_ERROR(
       "set_reorder_cuda_stream not implemented for this engine type "
       "(interface='{}', reorder='{}')",
-      interface_name,
-      reorder_name);
+      interface_name, reorder_name);
   return Status::NOT_SUPPORTED;
 }
 
