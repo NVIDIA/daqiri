@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
+// Explicit cabled test and manual TAP usage example; never registered with CTest.
 #include <daqiri/daqiri.h>
 #include "mgbe_tap_daqiri.hpp"
 #include <memory>
@@ -19,7 +20,7 @@ void stop(int) {
 }  // namespace
 int main(int argc, char** argv) {
   if (argc < 2 || argc % 2) {
-    std::cerr << "Usage: daqiri_mgbe_raw_echo config.yaml [--tap NAME] [--tap-cpu CORE] "
+    std::cerr << "Usage: daqiri_mgbe_tap_echo_test config.yaml [--tap NAME] [--tap-cpu CORE] "
                  "[--udp-port PORT]\n";
     return 2;
   }

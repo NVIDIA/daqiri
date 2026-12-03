@@ -7,6 +7,8 @@
 #include <unistd.h>
 #include <cerrno>
 #include <limits>
+#include <algorithm>
+#include <utility>
 #include <stdexcept>
 #include <system_error>
 
@@ -48,12 +50,14 @@ void doorbell(volatile uint32_t* regs, uint32_t offset, uint64_t address) {
 }
 }  // namespace
 
-Queue::Queue(Mapping mapping) : m_(mapping), mask_(mapping.info.ring_size - 1) {
+Queue::Queue(Mapping mapping) : m_(std::move(mapping)), mask_(m_.info.ring_size - 1) {
   const auto& i = m_.info;
   if (i.abi != MGBE_PMD_ABI || i.ring_size < 64 || i.ring_size > MGBE_PMD_MAX_RING ||
       (i.ring_size & (i.ring_size - 1)) || (i.slot_size != 2048 && i.slot_size != 16384) ||
       i.mtu < 68 || i.mtu > 9000 || i.mtu + 18 > i.slot_size || !m_.rx || !m_.tx || !m_.rx_pool ||
-      !m_.tx_pool || !m_.regs || !m_.status) {
+      !m_.tx_pool || !m_.regs || !m_.status || i.rx_pool_size < i.ring_size ||
+      i.tx_pool_size < i.ring_size || i.rx_pool_size > MGBE_PMD_MAX_POOL ||
+      i.tx_pool_size > MGBE_PMD_MAX_POOL) {
     throw std::invalid_argument("invalid MGBE mapping/capabilities");
   }
   for (auto offset : {i.rx_tail_offset, i.tx_tail_offset, i.rx_completed_offset}) {
@@ -66,9 +70,39 @@ Queue::Queue(Mapping mapping) : m_(mapping), mask_(mapping.info.ring_size - 1) {
     if ((base & 15) || (base & 0xffffffffULL) + uint64_t(i.ring_size) * 16 > 0xffffffffULL)
       throw std::invalid_argument("DMA ring crosses tail-pointer address boundary");
   }
-  rx_state_.resize(i.ring_size);
-  rx_ticket_.resize(i.ring_size);
+  for (bool rx : {true, false}) {
+    auto& chunks = rx ? m_.rx_dma_chunks : m_.tx_dma_chunks;
+    const auto base = rx ? i.rx_pool_dma : i.tx_pool_dma;
+    const uint64_t bytes = uint64_t(rx ? i.rx_pool_size : i.tx_pool_size) * i.slot_size;
+    const size_t count = (bytes + MGBE_PMD_POOL_CHUNK_SIZE - 1) / MGBE_PMD_POOL_CHUNK_SIZE;
+    if (chunks.empty() && count == 1) chunks.push_back(base);
+    if (chunks.size() != count || chunks.front() != base)
+      throw std::invalid_argument("invalid MGBE pool chunk table");
+    for (size_t chunk = 0; chunk < count; ++chunk) {
+      const uint64_t length =
+          std::min<uint64_t>(MGBE_PMD_POOL_CHUNK_SIZE, bytes - chunk * MGBE_PMD_POOL_CHUNK_SIZE);
+      if ((chunks[chunk] & 4095) || chunks[chunk] > UINT64_MAX - length)
+        throw std::invalid_argument("invalid MGBE pool DMA range");
+    }
+  }
+  rx_state_.resize(i.rx_pool_size);
+  rx_ticket_.resize(i.rx_pool_size);
   tx_lengths_.resize(i.ring_size);
+  if (i.rx_pool_size > i.ring_size) {
+    rx_descriptor_slots_.resize(i.ring_size);
+    rx_free_slots_.reserve(i.rx_pool_size);
+    for (uint32_t slot = 0; slot < i.ring_size; ++slot) rx_descriptor_slots_[slot] = slot;
+    for (uint32_t slot = i.rx_pool_size; slot-- > i.ring_size;) {
+      rx_state_[slot] = 2;
+      rx_free_slots_.push_back(slot);
+    }
+  }
+}
+
+uint64_t Queue::buffer_dma(bool rx, uint32_t slot) const {
+  const uint64_t offset = uint64_t(slot) * m_.info.slot_size;
+  const auto& chunks = rx ? m_.rx_dma_chunks : m_.tx_dma_chunks;
+  return chunks[offset / MGBE_PMD_POOL_CHUNK_SIZE] + offset % MGBE_PMD_POOL_CHUNK_SIZE;
 }
 
 void Queue::check_running() const {
@@ -91,24 +125,28 @@ size_t Queue::receive(Packet* packets, size_t capacity) {
     const uint32_t flags = load(&d.word[3]);
     if (flags & own) break;
     dma_read_barrier();
+    const uint32_t buffer = rx_descriptor_slots_.empty() ? slot : rx_descriptor_slots_[slot];
+    if (!rx_descriptor_slots_.empty()) rx_descriptor_slots_[slot] = UINT32_MAX;
     const uint32_t length = flags & 0x7fffU;
-    rx_ticket_[slot] = rx_next_++;
+    rx_ticket_[buffer] = rx_next_++;
     // Timestamp context descriptors are unsupported in v1. Drain them safely;
     // never expose them as packet buffers. Disable timestamping in the shim.
     if ((flags & (context | rx_error | rx_context_available)) ||
         (flags & (first | last)) != (first | last) || length < 14 || length > m_.info.mtu + 18 ||
         length > m_.info.slot_size) {
       ++counters_.rx_errors;
-      rx_state_[slot] = 2;
+      rx_state_[buffer] = 2;
+      if (!rx_descriptor_slots_.empty()) rx_free_slots_.push_back(buffer);
       rearm();
       continue;
     }
-    rx_state_[slot] = 1;
-    packets[count++] = {m_.rx_pool + size_t(slot) * m_.info.slot_size, length, slot,
-                        rx_ticket_[slot]};
+    rx_state_[buffer] = 1;
+    packets[count++] = {m_.rx_pool + size_t(buffer) * m_.info.slot_size, length, buffer,
+                        rx_ticket_[buffer]};
     ++counters_.rx_packets;
     counters_.rx_bytes += length;
   }
+  if (!rx_descriptor_slots_.empty()) rearm();
   return count;
 }
 
@@ -118,10 +156,11 @@ void Queue::release(const Packet& p) {
   rearm();
 }
 void Queue::mark_released(const Packet& p) {
-  if (p.slot > mask_ || rx_state_[p.slot] != 1 || rx_ticket_[p.slot] != p.ticket ||
+  if (p.slot >= m_.info.rx_pool_size || rx_state_[p.slot] != 1 || rx_ticket_[p.slot] != p.ticket ||
       p.data != m_.rx_pool + size_t(p.slot) * m_.info.slot_size)
     throw std::invalid_argument("stale, duplicate or foreign RX release");
   rx_state_[p.slot] = 2;
+  if (!rx_descriptor_slots_.empty()) rx_free_slots_.push_back(p.slot);
 }
 void Queue::release(const Packet* packets, size_t count) {
   check_running();
@@ -132,16 +171,25 @@ void Queue::release(const Packet* packets, size_t count) {
 
 void Queue::rearm() {
   const auto initial = rx_rearm_;
-  while (rx_rearm_ != rx_next_ && rx_state_[rx_rearm_ & mask_] == 2) {
+  while (rx_rearm_ != rx_next_) {
     const uint32_t slot = rx_rearm_ & mask_;
+    uint32_t buffer = slot;
+    if (rx_descriptor_slots_.empty()) {
+      if (rx_state_[slot] != 2) break;
+    } else {
+      if (rx_free_slots_.empty()) break;
+      buffer = rx_free_slots_.back();
+      rx_free_slots_.pop_back();
+      rx_descriptor_slots_[slot] = buffer;
+    }
     auto& d = m_.rx[slot];
-    const auto addr = m_.info.rx_pool_dma + uint64_t(slot) * m_.info.slot_size;
+    const auto addr = buffer_dma(true, buffer);
     store(&d.word[0], addr);
     store(&d.word[1], addr >> 32);
     store(&d.word[2], 0);
     dma_write_barrier();
     store(&d.word[3], own);  // IOC deliberately clear: userspace polls.
-    rx_state_[slot] = 0;
+    rx_state_[buffer] = 0;
     ++rx_rearm_;
   }
   if (initial != rx_rearm_)
@@ -161,31 +209,34 @@ uint8_t* Queue::tx_buffer() {
     if (tx_next_ - tx_clean_ >= mask_) return nullptr;
   }
   tx_reserved_ = true;
-  return m_.tx_pool + size_t(tx_next_ & mask_) * m_.info.slot_size;
+  return m_.tx_pool + size_t(tx_pool_next_) * m_.info.slot_size;
 }
 void Queue::cancel_tx() {
   tx_reserved_ = false;
 }
 bool Queue::submit(uint32_t length, bool flush) {
   if (!tx_reserved_) throw std::logic_error("reserve a TX buffer before submission");
-  const bool result = submit_buffer(tx_next_ & mask_, length, flush);
-  if (result) tx_reserved_ = false;
+  const bool result = submit_buffer(tx_pool_next_, length, flush);
+  if (result) {
+    tx_reserved_ = false;
+    if (++tx_pool_next_ == m_.info.tx_pool_size) tx_pool_next_ = 0;
+  }
   return result;
 }
 uint8_t* Queue::tx_buffer_at(uint32_t slot) const {
-  if (slot > mask_) throw std::invalid_argument("invalid TX pool slot");
+  if (slot >= m_.info.tx_pool_size) throw std::invalid_argument("invalid TX pool slot");
   return m_.tx_pool + size_t(slot) * m_.info.slot_size;
 }
 bool Queue::submit_buffer(uint32_t buffer_slot, uint32_t length, bool flush) {
   check_running();
-  if (buffer_slot > mask_) throw std::invalid_argument("invalid TX pool slot");
+  if (buffer_slot >= m_.info.tx_pool_size) throw std::invalid_argument("invalid TX pool slot");
   if (length < 14 || length > m_.info.mtu + 18 || length > 0x3fffU)
     throw std::invalid_argument("TX frame exceeds MTU/buffer limit");
   if (tx_next_ - tx_clean_ >= mask_) return false;
   const uint32_t slot = tx_next_ & mask_;
   auto& d = m_.tx[slot];
   if (load(&d.word[3]) & own) throw std::logic_error("TX slot is still hardware-owned");
-  const auto addr = m_.info.tx_pool_dma + uint64_t(buffer_slot) * m_.info.slot_size;
+  const auto addr = buffer_dma(false, buffer_slot);
   store(&d.word[0], addr);
   store(&d.word[1], addr >> 32);
   store(&d.word[2], length);
@@ -225,13 +276,29 @@ size_t Queue::reclaim() {
   return count;
 }
 
-Device::Device(const std::string& path, uint32_t ring_size, uint32_t mtu, uint32_t queue_count) {
+Device::Device(const std::string& path, uint32_t ring_size, uint32_t mtu, uint32_t queue_count,
+               const std::vector<mgbe_pmd_pool_sizes>& pools) {
   try {
     if (!queue_count || queue_count > MGBE_PMD_MAX_QUEUES)
       throw std::invalid_argument("MGBE queue count must be 1..4");
+    if (ring_size < 64 || ring_size > MGBE_PMD_MAX_RING || (ring_size & (ring_size - 1)) ||
+        (!pools.empty() && pools.size() != queue_count))
+      throw std::invalid_argument("invalid MGBE ring or pool configuration");
+    mgbe_pmd_config config{MGBE_PMD_ABI, ring_size, mtu, queue_count, {}};
+    for (size_t channel = 0; channel < queue_count; ++channel) {
+      auto& p = config.pools[channel];
+      if (!pools.empty()) p = pools[channel];
+      if (!p.rx_buffers) p.rx_buffers = ring_size;
+      if (!p.tx_buffers) p.tx_buffers = ring_size;
+      if (p.rx_buffers < ring_size || p.tx_buffers < ring_size ||
+          p.rx_buffers > MGBE_PMD_MAX_POOL || p.tx_buffers > MGBE_PMD_MAX_POOL)
+        throw std::invalid_argument("MGBE pools must contain ring_size..1048576 buffers");
+    }
+    // Registering a successful mmap must not allocate: failure must never
+    // strand a VMA holding the exclusive control-file reference.
+    regions_.reserve(2 + 4 * queue_count);
     fd_ = ::open(path.c_str(), O_RDWR | O_CLOEXEC);
     if (fd_ < 0) sysfail("open MGBE control device");
-    mgbe_pmd_config config{MGBE_PMD_ABI, ring_size, mtu, queue_count};
     if (ioctl(fd_, MGBE_PMD_IOC_CONFIGURE, &config)) sysfail("configure MGBE");
     mgbe_pmd_info info{};
     if (ioctl(fd_, MGBE_PMD_IOC_INFO, &info)) sysfail("query MGBE capabilities");
@@ -239,7 +306,8 @@ Device::Device(const std::string& path, uint32_t ring_size, uint32_t mtu, uint32
         info.queue_count != queue_count || info.max_queues < queue_count ||
         info.max_queues > MGBE_PMD_MAX_QUEUES || info.channel || info.flags ||
         info.reg_size != 4096 || (info.slot_size != 2048 && info.slot_size != 16384) ||
-        ring_size > MGBE_PMD_MAX_RING)
+        info.rx_pool_size != config.pools[0].rx_buffers ||
+        info.tx_pool_size != config.pools[0].tx_buffers)
       throw std::runtime_error("incompatible MGBE control ABI");
     const auto page = sysconf(_SC_PAGESIZE);
     if (page != 4096) throw std::runtime_error("prototype requires 4-KiB system pages");
@@ -262,7 +330,9 @@ Device::Device(const std::string& path, uint32_t ring_size, uint32_t mtu, uint32
       if (query.abi != MGBE_PMD_ABI || query.channel != channel ||
           query.queue_count != queue_count || query.ring_size != ring_size || query.mtu != mtu ||
           query.slot_size != info.slot_size || query.reg_size != info.reg_size ||
-          query.max_queues != info.max_queues || query.flags)
+          query.max_queues != info.max_queues || query.flags ||
+          query.rx_pool_size != config.pools[channel].rx_buffers ||
+          query.tx_pool_size != config.pools[channel].tx_buffers)
         throw std::runtime_error("incompatible MGBE queue ABI");
       Queue::Mapping m{};
       m.info = query;
@@ -270,12 +340,41 @@ Device::Device(const std::string& path, uint32_t ring_size, uint32_t mtu, uint32
       const uint32_t base = channel * MGBE_PMD_REGIONS;
       m.rx = static_cast<Descriptor*>(map(base + MGBE_PMD_RX_RING, ring_size * sizeof(Descriptor)));
       m.tx = static_cast<Descriptor*>(map(base + MGBE_PMD_TX_RING, ring_size * sizeof(Descriptor)));
-      m.rx_pool =
-          static_cast<uint8_t*>(map(base + MGBE_PMD_RX_POOL, size_t(ring_size) * info.slot_size));
-      m.tx_pool =
-          static_cast<uint8_t*>(map(base + MGBE_PMD_TX_POOL, size_t(ring_size) * info.slot_size));
+      auto map_pool = [&](bool rx) {
+        const uint32_t region = rx ? MGBE_PMD_RX_POOL : MGBE_PMD_TX_POOL;
+        const size_t bytes = size_t(rx ? query.rx_pool_size : query.tx_pool_size) * info.slot_size;
+        const size_t size = (bytes + page - 1) & ~(size_t(page) - 1);
+        auto* address = static_cast<uint8_t*>(
+            mmap(nullptr, size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+        if (address == MAP_FAILED) sysfail("reserve MGBE pool address space");
+        regions_.push_back({address, size});
+        auto& chunks = rx ? m.rx_dma_chunks : m.tx_dma_chunks;
+        for (size_t offset = 0; offset < bytes; offset += MGBE_PMD_POOL_CHUNK_SIZE) {
+          const uint32_t index = offset / MGBE_PMD_POOL_CHUNK_SIZE;
+          mgbe_pmd_pool_chunk chunk{MGBE_PMD_ABI, channel, region, index, 0, 0, 0, 0};
+          if (ioctl(fd_, MGBE_PMD_IOC_POOL_CHUNK, &chunk)) sysfail("query MGBE pool chunk");
+          const size_t length =
+              (std::min<size_t>(MGBE_PMD_POOL_CHUNK_SIZE, bytes - offset) + page - 1) &
+              ~(size_t(page) - 1);
+          const uint64_t expected_offset =
+              uint64_t(index * MGBE_PMD_MAX_QUEUES * MGBE_PMD_REGIONS + base + region) * page;
+          if (chunk.abi != MGBE_PMD_ABI || chunk.channel != channel || chunk.region != region ||
+              chunk.index != index || chunk.reserved || chunk.size != length ||
+              chunk.mmap_offset != expected_offset || (chunk.dma & (page - 1)) ||
+              chunk.dma > UINT64_MAX - length)
+            throw std::runtime_error("incompatible MGBE pool chunk ABI");
+          // MAP_FIXED replaces only this driver's own PROT_NONE reservation.
+          void* mapped = mmap(address + offset, length, PROT_READ | PROT_WRITE,
+                              MAP_SHARED | MAP_FIXED, fd_, off_t(chunk.mmap_offset));
+          if (mapped == MAP_FAILED) sysfail("map MGBE pool chunk");
+          chunks.push_back(chunk.dma);
+        }
+        return address;
+      };
+      m.rx_pool = map_pool(true);
+      m.tx_pool = map_pool(false);
       m.regs = regs;
-      queues_.push_back(std::make_unique<Queue>(m));
+      queues_.push_back(std::make_unique<Queue>(std::move(m)));
     }
   } catch (...) {
     cleanup();

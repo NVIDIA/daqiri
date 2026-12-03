@@ -35,8 +35,13 @@ struct pmd_memory {
   dma_addr_t dma;
   size_t size;
 };
+struct pmd_pool {
+  struct pmd_memory* chunks;
+  u32 count, buffers;
+};
 struct pmd_queue {
   struct pmd_memory memory[MGBE_PMD_REGIONS];
+  struct pmd_pool pools[2];
   struct osi_rx_ring rx;
   struct osi_tx_ring tx;
   struct mgbe_pmd_info info;
@@ -282,12 +287,20 @@ static void pmd_restore(struct mgbe_pmd* p) {
 }
 
 static void pmd_free_dma(struct mgbe_pmd* p) {
-  unsigned int q, i;
+  unsigned int q, i, chunk;
   for (q = 0; q < MGBE_PMD_MAX_QUEUES; ++q) {
     struct pmd_queue* queue = &p->queues[q];
     for (i = MGBE_PMD_RX_RING; i <= MGBE_PMD_TX_POOL; ++i) {
       struct pmd_memory* m = &queue->memory[i];
       if (m->cpu) dma_free_coherent(p->pdata->dev, m->size, m->cpu, m->dma);
+    }
+    for (i = 0; i < 2; ++i) {
+      struct pmd_pool* pool = &queue->pools[i];
+      for (chunk = 0; chunk < pool->count; ++chunk) {
+        struct pmd_memory* m = &pool->chunks[chunk];
+        if (m->cpu) dma_free_coherent(p->pdata->dev, m->size, m->cpu, m->dma);
+      }
+      kfree(pool->chunks);
     }
     kfree(queue->rx.rx_swcx);
     kfree(queue->tx.tx_swcx);
@@ -296,6 +309,32 @@ static void pmd_free_dma(struct mgbe_pmd* p) {
   p->queue_count = 0;
   p->queues[0].info.abi = MGBE_PMD_ABI;
   p->queues[0].info.max_queues = p->max_queues;
+}
+
+static u32 pmd_pool_size(const struct mgbe_pmd_config* cfg, u32 channel, bool rx) {
+  u32 count = rx ? cfg->pools[channel].rx_buffers : cfg->pools[channel].tx_buffers;
+  return count ? count : cfg->ring_size;
+}
+
+static int pmd_allocate_pool(struct mgbe_pmd* p, struct pmd_pool* pool, u32 buffers, size_t slot) {
+  size_t bytes = (size_t)buffers * slot;
+  unsigned int chunk;
+  pool->chunks =
+      kcalloc(DIV_ROUND_UP(bytes, MGBE_PMD_POOL_CHUNK_SIZE), sizeof(*pool->chunks), GFP_KERNEL);
+  if (!pool->chunks) return -ENOMEM;
+  pool->buffers = buffers;
+  for (chunk = 0; bytes; ++chunk) {
+    struct pmd_memory* m = &pool->chunks[chunk];
+    m->size = PAGE_ALIGN(min_t(size_t, bytes, MGBE_PMD_POOL_CHUNK_SIZE));
+    /* Bounded allocations may fail under pressure; do not invoke the OOM
+     * killer to satisfy a caller's large pinned packet-pool request. */
+    m->cpu = dma_alloc_coherent(p->pdata->dev, m->size, &m->dma,
+                                GFP_KERNEL | __GFP_NORETRY | __GFP_NOWARN);
+    if (!m->cpu) return -ENOMEM;
+    ++pool->count;
+    bytes -= min_t(size_t, bytes, MGBE_PMD_POOL_CHUNK_SIZE);
+  }
+  return 0;
 }
 
 static void pmd_shutdown(struct mgbe_pmd* p) {
@@ -316,17 +355,22 @@ static void pmd_shutdown(struct mgbe_pmd* p) {
 static int pmd_allocate_queue(struct mgbe_pmd* p, const struct mgbe_pmd_config* cfg, u32 channel) {
   struct pmd_queue* queue = &p->queues[channel];
   unsigned int i;
+  int ret;
   size_t ring_bytes = PAGE_ALIGN(cfg->ring_size * sizeof(struct osi_rx_desc));
   size_t slot = cfg->mtu <= 1500 ? 2048 : 16384;
 
-  for (i = MGBE_PMD_RX_RING; i <= MGBE_PMD_TX_POOL; ++i) {
+  for (i = MGBE_PMD_RX_RING; i <= MGBE_PMD_TX_RING; ++i) {
     struct pmd_memory* m = &queue->memory[i];
-    m->size = i <= MGBE_PMD_TX_RING ? ring_bytes : slot * cfg->ring_size;
+    m->size = ring_bytes;
     m->cpu = dma_alloc_coherent(p->pdata->dev, m->size, &m->dma, GFP_KERNEL);
     if (!m->cpu) return -ENOMEM;
     memset(m->cpu, 0, m->size);
     if (i <= MGBE_PMD_TX_RING && (u64)lower_32_bits(m->dma) + cfg->ring_size * 16ULL > U32_MAX)
       return -ERANGE;
+  }
+  for (i = 0; i < 2; ++i) {
+    ret = pmd_allocate_pool(p, &queue->pools[i], pmd_pool_size(cfg, channel, i == 0), slot);
+    if (ret) return ret;
   }
   queue->rx.rx_swcx = kcalloc(cfg->ring_size, sizeof(*queue->rx.rx_swcx), GFP_KERNEL);
   queue->tx.tx_swcx = kcalloc(cfg->ring_size, sizeof(*queue->tx.tx_swcx), GFP_KERNEL);
@@ -336,8 +380,11 @@ static int pmd_allocate_queue(struct mgbe_pmd* p, const struct mgbe_pmd_config* 
   queue->tx.tx_desc = queue->memory[MGBE_PMD_TX_RING].cpu;
   queue->tx.tx_desc_phy_addr = queue->memory[MGBE_PMD_TX_RING].dma;
   for (i = 0; i < cfg->ring_size; ++i) {
-    queue->rx.rx_swcx[i].buf_virt_addr = queue->memory[MGBE_PMD_RX_POOL].cpu + i * slot;
-    queue->rx.rx_swcx[i].buf_phy_addr = queue->memory[MGBE_PMD_RX_POOL].dma + i * slot;
+    size_t offset = (size_t)i * slot;
+    struct pmd_memory* m = &queue->pools[0].chunks[offset / MGBE_PMD_POOL_CHUNK_SIZE];
+    offset %= MGBE_PMD_POOL_CHUNK_SIZE;
+    queue->rx.rx_swcx[i].buf_virt_addr = m->cpu + offset;
+    queue->rx.rx_swcx[i].buf_phy_addr = m->dma + offset;
   }
   queue->info = (struct mgbe_pmd_info){
       .abi = MGBE_PMD_ABI,
@@ -347,14 +394,16 @@ static int pmd_allocate_queue(struct mgbe_pmd* p, const struct mgbe_pmd_config* 
       .channel = channel,
       .queue_count = cfg->queue_count,
       .max_queues = p->max_queues,
+      .rx_pool_size = queue->pools[0].buffers,
+      .tx_pool_size = queue->pools[1].buffers,
       .reg_size = PAGE_SIZE,
       .rx_tail_offset = MGBE_DMA_CHX_RDTLP(channel) - PMD_DMA_PAGE,
       .tx_tail_offset = MGBE_DMA_CHX_TDTLP(channel) - PMD_DMA_PAGE,
       .rx_completed_offset = MGBE_DMA_CHX_RX_DESC_WR_RNG_OFFSET(channel) - PMD_DMA_PAGE,
       .rx_ring_dma = queue->memory[MGBE_PMD_RX_RING].dma,
       .tx_ring_dma = queue->memory[MGBE_PMD_TX_RING].dma,
-      .rx_pool_dma = queue->memory[MGBE_PMD_RX_POOL].dma,
-      .tx_pool_dma = queue->memory[MGBE_PMD_TX_POOL].dma,
+      .rx_pool_dma = queue->pools[0].chunks[0].dma,
+      .tx_pool_dma = queue->pools[1].chunks[0].dma,
   };
   ether_addr_copy(queue->info.mac, p->pdata->ndev->dev_addr);
   return 0;
@@ -384,6 +433,16 @@ static int pmd_configure(struct mgbe_pmd* p, const struct mgbe_pmd_config* cfg) 
       cfg->mtu < 68 || cfg->mtu > min_t(u32, 9000, pd->ndev->max_mtu))
     return -EINVAL;
   if (p->saved || p->terminal) return -EBUSY;
+  for (q = 0; q < MGBE_PMD_MAX_QUEUES; ++q) {
+    if (q >= cfg->queue_count) {
+      if (cfg->pools[q].rx_buffers || cfg->pools[q].tx_buffers) return -EINVAL;
+    } else if (pmd_pool_size(cfg, q, true) < cfg->ring_size ||
+               pmd_pool_size(cfg, q, false) < cfg->ring_size ||
+               pmd_pool_size(cfg, q, true) > MGBE_PMD_MAX_POOL ||
+               pmd_pool_size(cfg, q, false) > MGBE_PMD_MAX_POOL) {
+      return -EINVAL;
+    }
+  }
   if (cfg->queue_count > 1 && !pd->hw_feat.rss_en) return -EOPNOTSUPP;
   p->queue_count = cfg->queue_count;
   for (q = 0; q < p->queue_count; ++q) {
@@ -591,6 +650,34 @@ static long pmd_ioctl(struct file* file, unsigned int cmd, unsigned long arg) {
       ret = copy_to_user(user, &p->queues[query.channel].info, sizeof(query)) ? -EFAULT : 0;
       break;
     }
+    case MGBE_PMD_IOC_POOL_CHUNK: {
+      struct mgbe_pmd_pool_chunk query;
+      struct pmd_pool* pool;
+      struct pmd_memory* m;
+      if (copy_from_user(&query, user, sizeof(query))) {
+        ret = -EFAULT;
+        break;
+      }
+      if (!p->hw_open || query.abi != MGBE_PMD_ABI || query.channel >= p->queue_count ||
+          query.reserved ||
+          (query.region != MGBE_PMD_RX_POOL && query.region != MGBE_PMD_TX_POOL)) {
+        ret = -EINVAL;
+        break;
+      }
+      pool = &p->queues[query.channel].pools[query.region == MGBE_PMD_TX_POOL];
+      if (query.index >= pool->count) {
+        ret = -EINVAL;
+        break;
+      }
+      m = &pool->chunks[query.index];
+      query.size = m->size;
+      query.dma = m->dma;
+      query.mmap_offset = (u64)(query.index * MGBE_PMD_MAX_QUEUES * MGBE_PMD_REGIONS +
+                                query.channel * MGBE_PMD_REGIONS + query.region) *
+                          PAGE_SIZE;
+      ret = copy_to_user(user, &query, sizeof(query)) ? -EFAULT : 0;
+      break;
+    }
     case MGBE_PMD_IOC_GET_RSS:
       if (p->flow_attempted) {
         ret = -EOPNOTSUPP;
@@ -718,7 +805,8 @@ out:
 
 static int pmd_mmap(struct file* file, struct vm_area_struct* vma) {
   struct mgbe_pmd* p = file->private_data;
-  unsigned long channel = vma->vm_pgoff / MGBE_PMD_REGIONS;
+  unsigned long chunk = vma->vm_pgoff / (MGBE_PMD_MAX_QUEUES * MGBE_PMD_REGIONS);
+  unsigned long channel = (vma->vm_pgoff / MGBE_PMD_REGIONS) % MGBE_PMD_MAX_QUEUES;
   unsigned long region = vma->vm_pgoff % MGBE_PMD_REGIONS;
   size_t length = vma->vm_end - vma->vm_start;
   struct resource* resource;
@@ -731,7 +819,8 @@ static int pmd_mmap(struct file* file, struct vm_area_struct* vma) {
     goto out;
   }
   if (!p->hw_open || channel >= p->queue_count ||
-      (channel && (region == MGBE_PMD_STATUS || region == MGBE_PMD_REGS)))
+      (channel && (region == MGBE_PMD_STATUS || region == MGBE_PMD_REGS)) ||
+      (chunk && region != MGBE_PMD_RX_POOL && region != MGBE_PMD_TX_POOL))
     goto out;
   vm_flags_set(vma, VM_DONTCOPY | VM_DONTDUMP);
   vm_flags_clear(vma, VM_MAYEXEC);
@@ -750,7 +839,15 @@ static int pmd_mmap(struct file* file, struct vm_area_struct* vma) {
     ret = io_remap_pfn_range(vma, vma->vm_start, (resource->start + PMD_DMA_PAGE) >> PAGE_SHIFT,
                              PAGE_SIZE, vma->vm_page_prot);
   } else {
-    struct pmd_memory* m = &p->queues[channel].memory[region];
+    struct pmd_memory* m;
+    if (region == MGBE_PMD_RX_POOL || region == MGBE_PMD_TX_POOL) {
+      struct pmd_pool* pool = &p->queues[channel].pools[region == MGBE_PMD_TX_POOL];
+      if (chunk >= pool->count) goto out;
+      m = &pool->chunks[chunk];
+    } else {
+      m = &p->queues[channel].memory[region];
+    }
+    if (!m->cpu) goto out;
     if (length != m->size) goto out;
     ret = dma_mmap_coherent(p->pdata->dev, vma, m->cpu, m->dma, m->size);
   }

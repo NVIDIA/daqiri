@@ -38,10 +38,12 @@ daqiri:
             - {name: TX, id: 0, poll_mode: direct, memory_regions: [TX]}
 ```
 
-Both host regions describe the kernel-owned DMA pools. Their slot counts and
-frame capacities must match; slot counts must be powers of two from 64 through
-4096. `buf_size` is the maximum L2 frame excluding FCS; the IP MTU is fourteen
-bytes smaller. External memory bindings are unsupported.
+Both host regions describe kernel-owned DMA pools. Frame capacities must match
+on a port; RX and TX pool counts may differ and range from 64 through 1048576.
+Counts need not be powers of two. Descriptor rings use the largest power of two
+at most 4096 fitting every pool on the port. `buf_size` is the maximum L2 frame
+excluding FCS; the IP MTU is fourteen bytes smaller. External memory bindings
+are unsupported.
 
 For indirect operation, set `poll_mode: indirect`, `cpu_core` and `batch_size`
 (1..64) on each indirect queue. On RX, `timeout_us` publishes a partial batch
@@ -70,18 +72,37 @@ one owner at a time. Stop application threads before shutdown.
 Both modes support **up to four hardware RX/TX queue pairs per interface**,
 with IDs `0..N-1` and matching RX/TX queue sets. One application may own up to
 four interfaces. Each queue direction uses a distinct host memory region;
-all regions on one port must have equal ring sizes and frame capacities.
+all regions on one port must have equal frame capacities. `num_bufs` is the
+independent packet-pool capacity (64..1048576), including non-power-of-two
+counts. Descriptor rings use the largest power of two up to 4096 fitting all
+port pools. RX replaces held buffers from its free pool; TX buffers remain
+unavailable until completion. Large pools use DMA chunks of at most 2 MiB.
 Without explicit flow rules, hardware RSS distributes IPv4 UDP/TCP flows across the enabled RX queues;
 unhashed traffic uses queue zero. A single flow stays on one queue.
 
-The complete indirect sample is `drivers/mgbe/config/daqiri_mgbe_indirect.yaml`;
-`drivers/mgbe/config/daqiri_mgbe_4q.yaml` enables four queue pairs. Workers sharing
+Run the existing raw TX/RX application with these configs; no MGBE-specific
+application is required. Set `bench_tx.eth_src_addr` to the MGBE port MAC and
+`bench_tx.eth_dst_addr` to the cabled peer MAC, then choose available `bench_rx.cpu_core` / `bench_tx.cpu_core` values. These sections
+are included in every MGBE sample, with TX batches matching the queue mode.
+
+```bash
+sudo build/mgbe/examples/daqiri_bench_raw_gpudirect \
+  examples/mgbe/daqiri_mgbe_indirect.yaml --seconds 10 --workload none
+```
+
+RX counts incoming frames while TX independently generates UDP traffic. Run a
+compatible sender/receiver on the peer. The driver uses CPU host memory; leave
+GPU workloads disabled. The latency preset selects small rings for direct
+polling; use perftest to measure latency.
+
+The complete indirect sample is `examples/mgbe/daqiri_mgbe_indirect.yaml`;
+`examples/mgbe/daqiri_mgbe_4q.yaml` enables four queue pairs. Workers sharing
 a `cpu_core` are grouped across queues and ports. Poll RX by DAQIRI port ID
 (configuration order) and queue ID; set both in the TX burst header before
 reserving buffers. RX metadata retains the port/queue identity. RX metadata
 pools are sized per queue; TX metadata is shared across the engine.
 
-The module and userspace driver must both use **control ABI v3**. Flow matching
+The module and userspace driver must both use **control ABI v4**. Flow matching
 uses the existing public DAQIRI ABI v3 types. Rebuild and reload the matching
 shim after upgrading. The module manager's `--interface`
 accepts a comma-separated list of MGBE netdevs or `all` for multi-port sessions.
@@ -100,9 +121,9 @@ experimental. Validate cold startup as well as sustained traffic for the deploym
 
 See the [driver source and complete build/install/rollback instructions](https://github.com/NVIDIA/daqiri/tree/main/drivers/mgbe)
 for the pinned vendor source, headers, container commands, installed artifacts
-and cabled echo smoke test. The source-tree instructions live at
+and cabled TX/RX smoke test. The source-tree instructions live at
 `drivers/mgbe/README.md` and the complete sample is
-`drivers/mgbe/config/daqiri_mgbe.yaml`.
+`examples/mgbe/daqiri_mgbe.yaml`.
 
 ## Hand unhandled frames to Linux
 
@@ -127,17 +148,18 @@ TCP-specific and VLAN-specific matches are unsupported.
 Rules are ordered, disable RSS, and consume a finite parser table;
 unsupported actions and table exhaustion fail initialization. See the
 configuration reference and source-tree driver guide for parser limits.
-Start with `drivers/mgbe/config/daqiri_mgbe_isolated.yaml`.
+Start with `examples/mgbe/daqiri_mgbe_isolated.yaml`.
 
-The following application-controlled helper remains available when automatic
+The manual integration test in `drivers/mgbe/tests/tap_echo_test.cpp` shows the
+following application-controlled helper, and remains available when automatic
 isolation is disabled.
 
 The optional TAP helper lets Linux handle ARP, ICMP and socket traffic while
-DAQIRI owns the physical port. Rebuild the library and echo example, then run:
+DAQIRI owns the physical port. Build the library and `daqiri_mgbe_tap_echo_test` target with `BUILD_TESTING=ON`, then run:
 
 ```bash
-sudo taskset -c 10 build/mgbe/examples/daqiri_mgbe_raw_echo \
-  drivers/mgbe/config/daqiri_mgbe_latency.yaml \
+sudo taskset -c 10 build/mgbe/tests/cpp/daqiri_mgbe_tap_echo_test \
+  examples/mgbe/daqiri_mgbe_latency.yaml \
   --tap mgbe-kernel0 --tap-cpu 2 --udp-port 9000
 ```
 
@@ -157,3 +179,14 @@ multiple queue pairs. The helper is opt-in and requires `/dev/net/tun` and
 Queue exhaustion is reported as drops; applications should monitor it and
 measure latency under the intended kernel-traffic load. See the
 [C++ helper contract](../api-reference/cpp.md#tegra-mgbe-raw-ethernet).
+
+
+## DAQIRI perftest
+
+The unified [perftest launcher](../benchmarks/perftest.md#mgbe-and-connectx-peers)
+accepts `--transport raw --engine mgbe`. It supports direct and indirect polling,
+bandwidth and software latency, and a timestamp-free MGBE echo responder for a
+ConnectX hardware-RTT initiator. Generated configurations include the paired
+native queues required by MGBE even for one-way bandwidth traffic. Start from
+`--dry-run` before loading traffic. MGBE has exclusive ownership of the physical
+interface; use a separate management interface for the TCP control channel.

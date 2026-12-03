@@ -23,6 +23,16 @@
 namespace daqiri {
 namespace {
 constexpr size_t rx_batch = 64;
+uint32_t descriptor_count(const NetworkConfig& config, const InterfaceConfig& port) {
+  size_t count = MGBE_PMD_MAX_RING;
+  for (const auto& q : port.rx_.queues_)
+    count = std::min(count, config.mrs_.at(q.common_.mrs_[0]).num_bufs_);
+  for (const auto& q : port.tx_.queues_)
+    count = std::min(count, config.mrs_.at(q.common_.mrs_[0]).num_bufs_);
+  uint32_t ring = 64;
+  while (ring * 2 <= count) ring *= 2;
+  return ring;
+}
 uint64_t thread_token() {
   static std::atomic<uint64_t> next{1};
   thread_local const uint64_t token = next.fetch_add(1, std::memory_order_relaxed);
@@ -30,8 +40,9 @@ uint64_t thread_token() {
 }
 class DevicePort final : public MgbePort {
  public:
-  DevicePort(const std::string& interface, uint32_t ring, uint32_t mtu, uint32_t queues)
-      : device_("/dev/mgbe-pmd-" + interface, ring, mtu, queues) {}
+  DevicePort(const std::string& interface, uint32_t ring, uint32_t mtu, uint32_t queues,
+             const std::vector<mgbe_pmd_pool_sizes>& pools)
+      : device_("/dev/mgbe-pmd-" + interface, ring, mtu, queues, pools) {}
   mgbe::Queue& queue(uint32_t id = 0) override {
     return device_.queue(id);
   }
@@ -101,7 +112,7 @@ bool validate_mgbe_config(const NetworkConfig& config) {
     } catch (const std::exception& error) {
       return reject(error.what());
     }
-    size_t ring = 0, capacity = 0;
+    size_t capacity = 0;
     auto check = [&](const CommonQueueConfig& q, QueuePollMode mode, std::set<int>& ids) {
       if (q.id_ < 0 || size_t(q.id_) >= n || !ids.insert(q.id_).second || q.mrs_.size() != 1 ||
           !q.offloads_.empty() || q.split_boundary_ || q.extra_queue_config_)
@@ -122,14 +133,10 @@ bool validate_mgbe_config(const NetworkConfig& config) {
       const auto& mr = found->second;
       if (mr.kind_ != MemoryKind::HOST || !mr.owned_ ||
           (mr.access_ & ~uint32_t(MEM_ACCESS_LOCAL)) || mr.buf_size_ < 82 || mr.buf_size_ > 9014 ||
-          mr.num_bufs_ < 64 || mr.num_bufs_ > MGBE_PMD_MAX_RING ||
-          (mr.num_bufs_ & (mr.num_bufs_ - 1)))
+          mr.num_bufs_ < 64 || mr.num_bufs_ > MGBE_PMD_MAX_POOL)
         return false;
-      if (!ring) {
-        ring = mr.num_bufs_;
-        capacity = mr.buf_size_;
-      }
-      return ring == mr.num_bufs_ && capacity == mr.buf_size_;
+      if (!capacity) capacity = mr.buf_size_;
+      return capacity == mr.buf_size_;
     };
     std::set<int> rx_ids, tx_ids;
     for (const auto& q : port.rx_.queues_)
@@ -137,7 +144,7 @@ bool validate_mgbe_config(const NetworkConfig& config) {
           q.timeout_us_ > uint64_t(INT64_MAX) / 1000)
         return reject(
             "invalid RX queues: unique IDs 0..N-1, distinct owned host pools, equal port "
-            "ring/frame sizes");
+            "frame sizes, 64..1048576 buffers per pool");
     for (const auto& q : port.tx_.queues_)
       if (!check(q.common_, q.poll_mode_, tx_ids) || q.pacing_mbps_ ||
           q.buffer_mode_ != TxBufferMode::CYCLIC || q.max_inflight_sends_)
@@ -578,8 +585,9 @@ MgbeEngine::~MgbeEngine() {
   shutdown();
 }
 std::unique_ptr<MgbePort> MgbeEngine::open_port(const std::string& interface, uint32_t ring,
-                                                uint32_t mtu, uint32_t queues) {
-  return std::make_unique<DevicePort>(interface, ring, mtu, queues);
+                                                uint32_t mtu, uint32_t queues,
+                                                const std::vector<mgbe_pmd_pool_sizes>& pools) {
+  return std::make_unique<DevicePort>(interface, ring, mtu, queues, pools);
 }
 void MgbePort::configure_flows(const std::vector<mgbe::FlowRule>&, uint32_t) {
   throw std::runtime_error("MGBE hardware flow programming unavailable");
@@ -628,8 +636,15 @@ void MgbeEngine::initialize() {
     const auto& mr = cfg_.mrs_.at(port.rx_.queues_[0].common_.mrs_[0]);
     const size_t n = port.rx_.queues_.size();
     const bool isolated = port.rx_.flow_isolation_;
-    s.ports.push_back(
-        open_port(port.address_, mr.num_bufs_, mr.buf_size_ - 14, n + (isolated ? 1 : 0)));
+    const uint32_t ring = descriptor_count(cfg_, port);
+    std::vector<mgbe_pmd_pool_sizes> pools(n + (isolated ? 1 : 0), {ring, ring});
+    for (const auto& rx : port.rx_.queues_)
+      pools[rx.common_.id_ + (isolated ? 1 : 0)].rx_buffers =
+          cfg_.mrs_.at(rx.common_.mrs_[0]).num_bufs_;
+    for (const auto& tx : port.tx_.queues_)
+      pools[tx.common_.id_ + (isolated ? 1 : 0)].tx_buffers =
+          cfg_.mrs_.at(tx.common_.mrs_[0]).num_bufs_;
+    s.ports.push_back(open_port(port.address_, ring, mr.buf_size_ - 14, pools.size(), pools));
     s.port_flows[port_id] = build_mgbe_flows(port);
     // Hardware parser bypasses (for example a short flex frame) enter DMA
     // channel zero. Keep that channel private so they cannot leak to an app.
@@ -657,6 +672,8 @@ void MgbeEngine::initialize() {
                                      [&](const auto& q) { return q.common_.id_ == int(id); });
       const auto& tx = *std::find_if(port.tx_.queues_.begin(), port.tx_.queues_.end(),
                                      [&](const auto& q) { return q.common_.id_ == int(id); });
+      const auto& rx_mr = cfg_.mrs_.at(rx.common_.mrs_[0]);
+      const auto& tx_mr = cfg_.mrs_.at(tx.common_.mrs_[0]);
       auto channel = std::make_unique<Impl::Channel>(s);
       auto& q = *channel;
       q.port = s.ports.back().get();
@@ -676,15 +693,15 @@ void MgbeEngine::initialize() {
       if (q.rx_indirect) {
         q.rx_free = Impl::ring(cfg_.rx_meta_buffers_);
         q.rx_ready = Impl::ring(cfg_.rx_meta_buffers_);
-        q.rx_returned = Impl::ring(mr.num_bufs_);
-        q.rx_slots.resize(mr.num_bufs_);
+        q.rx_returned = Impl::ring(rx_mr.num_bufs_);
+        q.rx_slots.resize(rx_mr.num_bufs_);
       }
       if (q.tx_indirect) {
         q.tx_ready = Impl::ring(cfg_.tx_meta_buffers_);
-        q.tx_free_slots = Impl::ring(mr.num_bufs_);
-        q.tx_slots.resize(mr.num_bufs_);
-        q.inflight.resize(mr.num_bufs_);
-        for (uint32_t i = 0; i < mr.num_bufs_; ++i) {
+        q.tx_free_slots = Impl::ring(tx_mr.num_bufs_);
+        q.tx_slots.resize(tx_mr.num_bufs_);
+        q.inflight.resize(ring);
+        for (uint32_t i = 0; i < tx_mr.num_bufs_; ++i) {
           q.tx_slots[i] = {i, q.port->queue(q.dma_channel).tx_buffer_at(i)};
           q.tx_free_slots->enqueue(&q.tx_slots[i]);
         }

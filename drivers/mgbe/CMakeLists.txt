@@ -32,6 +32,8 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   add_executable(mgbe_lifecycle_test tests/lifecycle_test.cpp)
   target_link_libraries(mgbe_lifecycle_test PRIVATE daqiri_mgbe_driver)
   target_compile_options(mgbe_lifecycle_test PRIVATE -UNDEBUG)
+  add_executable(mgbe_pool_hardware_test tests/pool_hardware_test.cpp)
+  target_link_libraries(mgbe_pool_hardware_test PRIVATE daqiri_mgbe_driver)
   # Real TAP/ARP/ICMP integration needs CAP_NET_ADMIN; never register in CTest.
   add_executable(mgbe_tap_stack_test tests/tap_stack_test.cpp)
   target_link_libraries(mgbe_tap_stack_test PRIVATE daqiri_mgbe_driver)

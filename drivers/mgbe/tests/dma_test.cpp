@@ -18,8 +18,8 @@ void require(bool pass, const char* operation) {
 class LoopbackPort final : public daqiri::MgbePort {
  public:
   LoopbackPort(const std::string& interface, uint32_t ring, uint32_t mtu, uint32_t queues,
-               uint32_t target)
-      : device_("/dev/mgbe-pmd-" + interface, ring, mtu, queues), target_(target) {}
+               uint32_t target, const std::vector<mgbe_pmd_pool_sizes>& pools)
+      : device_("/dev/mgbe-pmd-" + interface, ring, mtu, queues, pools), target_(target) {}
   mgbe::Queue& queue(uint32_t id = 0) override {
     return device_.queue(id);
   }
@@ -56,9 +56,10 @@ class ProbeEngine final : public daqiri::MgbeEngine {
   }
 
  protected:
-  std::unique_ptr<daqiri::MgbePort> open_port(const std::string& interface, uint32_t ring,
-                                              uint32_t mtu, uint32_t queues) override {
-    auto port = std::make_unique<LoopbackPort>(interface, ring, mtu, queues, target_);
+  std::unique_ptr<daqiri::MgbePort> open_port(
+      const std::string& interface, uint32_t ring, uint32_t mtu, uint32_t queues,
+      const std::vector<mgbe_pmd_pool_sizes>& pools) override {
+    auto port = std::make_unique<LoopbackPort>(interface, ring, mtu, queues, target_, pools);
     ports_.push_back(port.get());
     return port;
   }

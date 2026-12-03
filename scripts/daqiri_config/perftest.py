@@ -23,6 +23,8 @@ BDF = re.compile(r"(?:[0-9a-fA-F]{4}:)?[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-7]")
 MEMORY_KINDS = ("host", "host_pinned", "device", "huge")
 MIN_ETHERNET_FRAME_SIZE = 60  # L2 bytes excluding FCS.
 IBVERBS_DEFAULT_RX_BUFFER_MIN = 1024
+MGBE_MAX_POOL = 1048576
+MGBE_MAX_FRAME = 9014
 ROCE_MAX_WR = 1024
 # A single receive occupies one of the engine's shared TX burst slots.
 # Keep this capacity in sync with RdmaEngine::setup_pools_and_rings().
@@ -67,7 +69,8 @@ def run_ip(*args: str) -> list[dict]:
         raise ConfigError(f"cannot inspect network with ip {' '.join(args)}: {exc}") from exc
 
 
-def resolve_interface(value: str, sysfs: Path = Path("/sys"), raw: bool = False) -> Interface:
+def resolve_interface(value: str, sysfs: Path = Path("/sys"), raw: bool = False,
+                      engine: str | None = None) -> Interface:
     if BDF.fullmatch(value):
         bdf = value.lower()
         if len(bdf) == 7:
@@ -87,7 +90,10 @@ def resolve_interface(value: str, sysfs: Path = Path("/sys"), raw: bool = False)
         raise ConfigError(f"cannot resolve netdev {value}: {exc}") from exc
     device = (path / "device").resolve().name
     bdf = device if BDF.fullmatch(device) else ""
-    if raw and (not bdf or not MAC.fullmatch(mac)):
+    if raw and engine == "mgbe":
+        if not re.fullmatch(r"mgbe[0-3]_0", value) or bdf or not MAC.fullmatch(mac):
+            raise ConfigError(f"{value} must be an MGBE platform Ethernet interface")
+    elif raw and (not bdf or not MAC.fullmatch(mac)):
         raise ConfigError(f"{value} must be a PCI-backed Ethernet interface")
     return Interface(value, bdf, mac)
 
@@ -250,11 +256,11 @@ def resolve(args) -> list[str]:
     args.roce = args.transport == "roce"
     args.local_route = False
     if args.raw and not args.engine:
-        raise ConfigError("raw Ethernet requires --engine ibverbs or --engine dpdk")
+        raise ConfigError("raw Ethernet requires --engine ibverbs, dpdk or mgbe")
     if not args.raw and args.engine:
         raise ConfigError("--engine applies to raw Ethernet. --transport roce selects ibverbs.")
     resolve_sizes(args)
-    supports_direct = args.engine == "ibverbs" or args.roce
+    supports_direct = args.engine in ("ibverbs", "mgbe") or args.roce
     default_poll = "direct" if args.test == "lat" and supports_direct else "indirect"
     if (args.roce and args.test == "bw" and args.role == "server" and
             not args.bidirectional and args.tx_poll is None and args.rx_poll is None):
@@ -262,7 +268,7 @@ def resolve(args) -> list[str]:
     args.tx_poll = args.tx_poll or default_poll
     args.rx_poll = args.rx_poll or default_poll
     if "direct" in (args.tx_poll, args.rx_poll) and not supports_direct:
-        raise ConfigError("direct polling requires raw ibverbs or RoCE")
+        raise ConfigError("direct polling requires raw ibverbs, MGBE or RoCE")
     if args.topology in ("hw-loopback", "sw-loopback"):
         engine = "ibverbs" if args.topology == "hw-loopback" else "dpdk"
         if args.role != "local" or args.engine != engine:
@@ -273,8 +279,14 @@ def resolve(args) -> list[str]:
             raise ConfigError("software loopback requires one queue pair, one direction and no interface")
     if args.topology == "two-host" and args.role == "local":
         raise ConfigError("two-host requires --role server or client")
-    if args.hardware_rtt and (args.test != "lat" or args.engine != "ibverbs" or args.role == "local"):
-        raise ConfigError("--hardware-rtt requires paired raw ibverbs latency roles")
+    mgbe_echo = args.engine == "mgbe" and args.role == "server" and not args.bidirectional
+    if args.hardware_rtt and (args.test != "lat" or args.role == "local" or
+                              not (args.engine == "ibverbs" or mgbe_echo)):
+        raise ConfigError("--hardware-rtt requires paired raw ibverbs latency roles; "
+                          "MGBE supports the unidirectional server echo role only")
+    if args.engine == "mgbe" and args.queues > (3 if args.flow_isolation else 4):
+        raise ConfigError("MGBE supports up to 3 queues with flow isolation, "
+                          "or 4 with --no-flow-isolation")
     if args.role == "local" and args.topology == "same-host" and args.interface:
         raise ConfigError("local same-host runs use --client-interface and --server-interface")
     if args.role != "local" and (args.client_interface or args.server_interface):
@@ -306,11 +318,13 @@ def resolve(args) -> list[str]:
         else:
             args.interfaces = {
                 role: resolve_interface((getattr(args, f"{role}_interface") if args.role == "local"
-                                         else args.interface) or "", raw=True)
+                                         else args.interface) or "", raw=True, engine=args.engine)
                 for role in args.roles
             }
-            if args.role == "local" and len({x.bdf for x in args.interfaces.values()}) != 2:
-                raise ConfigError("raw same-host requires two distinct PCI ports")
+            identities = {x.name if args.engine == "mgbe" else x.bdf
+                          for x in args.interfaces.values()}
+            if args.role == "local" and len(identities) != 2:
+                raise ConfigError("raw same-host requires two distinct ports")
     else:
         args.interfaces = socket_interfaces(args, args.roles, warnings)
         for role in args.roles:
@@ -339,6 +353,12 @@ def resolve(args) -> list[str]:
         raise ConfigError("latency requires --batch-size 1")
     if args.transport == "udp" and args.batch_size > 32:
         raise ConfigError("UDP supports batch sizes up to 32")
+    if args.engine == "mgbe":
+        if args.batch_size > 64 or (args.tx_poll == "direct" and args.batch_size != 1):
+            raise ConfigError("MGBE supports indirect batches up to 64 and direct TX batch size 1")
+        for region in (args.tx_mr or []) + (args.rx_mr or []):
+            if region.kind != "host":
+                raise ConfigError("MGBE requires one host memory region per direction")
     args.tx_depth = args.tx_depth or 128
     if args.roce and max(args.tx_depth, args.rx_depth or 0, args.batch_size) > ROCE_MAX_WR:
         raise ConfigError("RoCE queue depths and batch size must not exceed 1024")
@@ -359,7 +379,7 @@ def resolve(args) -> list[str]:
         if args.roce and len(args.roles) * args.queues * (args.rx_depth + 1) > ROCE_BURST_SLOTS:
             raise ConfigError("RoCE latency receive depth exceeds the shared burst pool budget")
 
-    default_kind = ("huge" if args.engine == "dpdk" else
+    default_kind = ("host" if args.engine == "mgbe" else "huge" if args.engine == "dpdk" else
                     "host_pinned" if (args.raw or args.roce) else "host")
     tx_regions = args.tx_mr or ()
     args.prepared_device_frames = (args.raw and args.engine == "ibverbs" and args.test == "bw"
@@ -384,6 +404,7 @@ def resolve(args) -> list[str]:
         mode = getattr(args, f"{direction}_poll")
         batch = args.batch_size if mode == "indirect" else 1
         default_count = (max(24576, 8192 + 4 * batch) if args.engine == "dpdk"
+                         else (65536 if args.test == "bw" else 64) if args.engine == "mgbe"
                          else max(4096, 2 * batch, depth))
         attr = f"{direction}_mr"
         minimum_size = max(args.sizes)
@@ -392,10 +413,18 @@ def resolve(args) -> list[str]:
             minimum_size = (frame - UDP_IPV4_HEADER_SIZE if direction == "tx" and args.named_sender
                             else max(MIN_ETHERNET_FRAME_SIZE, frame))
         default_size = minimum_size
+        if args.engine == "mgbe":
+            default_size = max(82, default_size)
         if args.engine == "ibverbs" and direction == "rx":
             # Some mlx5 firmware rejects very small strides when creating the RX queue.
             default_size = max(default_size, IBVERBS_DEFAULT_RX_BUFFER_MIN)
         regions = getattr(args, attr) or [Region(default_kind, default_size, default_count)]
+        if args.engine == "mgbe" and (len(regions) != 1 or not all(
+            64 <= r.num_bufs <= MGBE_MAX_POOL and 82 <= r.buf_size <= MGBE_MAX_FRAME
+            for r in regions
+        )):
+            raise ConfigError("MGBE requires one host region per direction with "
+                              "64..1048576 buffers of 82..9014 bytes")
         if len(regions) > (4 if args.raw else 1):
             raise ConfigError(f"too many {direction.upper()} segments for {args.transport}")
         if not args.raw and not args.roce and regions[0].kind != "host":
@@ -409,6 +438,8 @@ def resolve(args) -> list[str]:
         if args.raw and sum(region.buf_size for region in regions) > RAW_MAX_FRAME_SIZE:
             raise ConfigError(f"{direction.upper()} raw regions exceed the {RAW_MAX_FRAME_SIZE}-byte limit")
         setattr(args, attr, regions)
+    if args.engine == "mgbe" and args.tx_mr[0].buf_size != args.rx_mr[0].buf_size:
+        raise ConfigError("MGBE TX and RX buffer sizes must match on each interface")
     args.opaque_payload = any(region.kind == "device" for region in args.tx_mr + args.rx_mr)
     if args.topology == "sw-loopback" and (
         [(r.kind, r.buf_size, r.affinity) for r in args.tx_mr]
@@ -433,6 +464,10 @@ def resolve(args) -> list[str]:
         if args.control and args.transport in ("tcp", "roce") and base <= args.control[1] < base + count:
             raise ConfigError("TCP control port overlaps a data port range")
 
+    if args.engine == "mgbe" and args.test == "bw":
+        warnings.append("MGBE reports application bandwidth; local physical-port rate counters "
+                        "are unavailable while the port is exclusively owned. "
+                        "Use the cabled peer's NIC counters to verify wire traffic.")
     resolve_cpus(args, warnings)
     return list(dict.fromkeys(warnings))
 
@@ -508,7 +543,7 @@ def build_config(args, case: int, *, hardware: bool, rtt: bool,
                 interfaces[name] = intf
             intf = interfaces[name]
             for direction, enabled in (("tx", raw_transmits), ("rx", raw_receives)):
-                if args.raw and not enabled:
+                if args.raw and not enabled and args.engine != "mgbe":
                     continue
                 region_specs = [
                     dict(asdict(region), name=f"{role}_{queue}_{direction}_{index}", access=["local"])
@@ -518,12 +553,15 @@ def build_config(args, case: int, *, hardware: bool, rtt: bool,
                     for region in region_specs:
                         if region["kind"] == "device":
                             region["zero_init"] = True
-                lane[direction] = region_specs
+                # MGBE requires paired native RX/TX queues, even for one-way traffic.
+                # Keep inactive companions out of the worker's traffic lanes.
+                if not args.raw or enabled:
+                    lane[direction] = region_specs
                 config["memory_regions"].extend(region_specs)
                 q = {"name": f"{role}_{direction}_{queue}", "id": qid}
                 if not args.roce:
                     q["memory_regions"] = [region["name"] for region in region_specs]
-                mode = getattr(args, f"{direction}_poll")
+                mode = "direct" if args.raw and not enabled else getattr(args, f"{direction}_poll")
                 if mode == "direct":
                     q["poll_mode"] = mode
                 else:
@@ -542,7 +580,8 @@ def build_config(args, case: int, *, hardware: bool, rtt: bool,
                     if hardware:
                         section["hardware_timestamps"] = True
                     if args.raw and args.topology != "sw-loopback":
-                        section["flow_isolation"] = True
+                        section["flow_isolation"] = args.flow_isolation
+                    if args.raw and args.topology != "sw-loopback" and enabled:
                         section.setdefault("flows", []).append(
                             dict(name=f"{role}_{queue}", id=1 + lane_index,
                                  match={"udp_src": rx_flow, "udp_dst": rx_flow},

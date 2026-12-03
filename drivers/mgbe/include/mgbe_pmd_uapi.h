@@ -5,11 +5,13 @@
 #include <linux/ioctl.h>
 #include <linux/types.h>
 
-#define MGBE_PMD_ABI 3U
+#define MGBE_PMD_ABI 4U
 #define MGBE_PMD_MAX_QUEUES 4U
 #define MGBE_PMD_RSS_KEY_SIZE 40U
 #define MGBE_PMD_RSS_TABLE_SIZE 128U
 #define MGBE_PMD_MAX_RING 4096U
+#define MGBE_PMD_MAX_POOL 1048576U
+#define MGBE_PMD_POOL_CHUNK_SIZE (2U * 1024U * 1024U)
 #define MGBE_PMD_MAX_FLOW_ENTRIES 256U
 /* One masked, aligned 32-bit comparison. A route entry accepts a matching
  * frame on channel; a guard continues on match and jumps to next on mismatch.
@@ -52,11 +54,17 @@ enum mgbe_pmd_state {
   MGBE_PMD_REMOVED
 };
 enum mgbe_pmd_fault { MGBE_PMD_FAULT_NONE = 0, MGBE_PMD_FAULT_LINK, MGBE_PMD_FAULT_DMA };
+struct mgbe_pmd_pool_sizes {
+  __u32 rx_buffers;
+  __u32 tx_buffers;
+};
 struct mgbe_pmd_config {
   __u32 abi;
   __u32 ring_size;
   __u32 mtu;
   __u32 queue_count;
+  /* Zero selects ring_size, independently for each queue and direction. */
+  struct mgbe_pmd_pool_sizes pools[MGBE_PMD_MAX_QUEUES];
 };
 struct mgbe_pmd_info {
   __u32 abi;
@@ -71,12 +79,26 @@ struct mgbe_pmd_info {
   __u32 queue_count;
   __u32 max_queues;
   __u32 flags;
+  __u32 rx_pool_size;
+  __u32 tx_pool_size;
   __aligned_u64 rx_ring_dma;
   __aligned_u64 tx_ring_dma;
   __aligned_u64 rx_pool_dma;
   __aligned_u64 tx_pool_dma;
   __u8 mac[6];
   __u8 padding[2];
+};
+/* Pools have contiguous userspace addresses, but independently allocated DMA
+ * chunks. Query/map every chunk before START; addresses remain session-owned. */
+struct mgbe_pmd_pool_chunk {
+  __u32 abi;
+  __u32 channel;
+  __u32 region;
+  __u32 index;
+  __u32 size;
+  __u32 reserved;
+  __aligned_u64 dma;
+  __aligned_u64 mmap_offset;
 };
 /* RSS settings apply to the whole port. Update only before START; every table
  * entry must target an enabled DMA channel. Non-hashed packets use queue zero. */
@@ -115,5 +137,6 @@ struct mgbe_pmd_stats {
 #define MGBE_PMD_IOC_MAC_LOOPBACK _IO('M', 0x75)
 #define MGBE_PMD_IOC_FLOW_CAPS _IOR('M', 0x79, struct mgbe_pmd_flow_caps)
 #define MGBE_PMD_IOC_SET_FLOWS _IOW('M', 0x7a, struct mgbe_pmd_flow_program)
+#define MGBE_PMD_IOC_POOL_CHUNK _IOWR('M', 0x7b, struct mgbe_pmd_pool_chunk)
 
 #endif

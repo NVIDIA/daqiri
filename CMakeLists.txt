@@ -60,6 +60,9 @@ add_subdirectory(src)
 add_subdirectory(tools)
 
 if(TARGET daqiri_mgbe)
+  install(DIRECTORY examples/mgbe/
+    DESTINATION ${CMAKE_INSTALL_DATADIR}/daqiri/examples/mgbe
+    COMPONENT daqiri-cpp FILES_MATCHING PATTERN "*.yaml")
   install(DIRECTORY drivers/mgbe/
     DESTINATION ${CMAKE_INSTALL_DATADIR}/daqiri/drivers/mgbe
     COMPONENT daqiri-cpp

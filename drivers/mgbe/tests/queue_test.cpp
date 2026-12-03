@@ -7,6 +7,7 @@
 #include <functional>
 #include <iostream>
 #include <stdexcept>
+#include <vector>
 
 namespace {
 constexpr uint32_t own = 1U << 31, first_last = (1U << 29) | (1U << 28);
@@ -28,6 +29,7 @@ struct Fixture {
   Fixture() {
     info.abi = MGBE_PMD_ABI;
     info.ring_size = 64;
+    info.rx_pool_size = info.tx_pool_size = 64;
     info.mtu = 1500;
     info.slot_size = 2048;
     info.reg_size = 4096;
@@ -48,6 +50,125 @@ struct Fixture {
     regs[info.rx_completed_offset / 4] = htole32(slot << 16);
   }
 };
+
+struct PoolFixture {
+  Fixture f;
+  std::vector<uint8_t> rx_pool, tx_pool;
+  std::vector<uint64_t> rx_chunks, tx_chunks;
+  PoolFixture(uint32_t rx_count, uint32_t tx_count)
+      : rx_pool(size_t(rx_count) * 2048), tx_pool(size_t(tx_count) * 2048) {
+    f.info.rx_pool_size = rx_count;
+    f.info.tx_pool_size = tx_count;
+    f.info.rx_pool_dma = 0x100000000ULL;
+    f.info.tx_pool_dma = 0x200000000ULL;
+    for (size_t i = 0; i * MGBE_PMD_POOL_CHUNK_SIZE < rx_pool.size(); ++i)
+      rx_chunks.push_back(f.info.rx_pool_dma + i * 2 * MGBE_PMD_POOL_CHUNK_SIZE);
+    for (size_t i = 0; i * MGBE_PMD_POOL_CHUNK_SIZE < tx_pool.size(); ++i)
+      tx_chunks.push_back(f.info.tx_pool_dma + i * 2 * MGBE_PMD_POOL_CHUNK_SIZE);
+    for (size_t i = 0; i < 64; ++i) {
+      const auto addr = dma(true, i);
+      f.rx[i].word[0] = htole32(addr);
+      f.rx[i].word[1] = htole32(addr >> 32);
+    }
+  }
+  uint64_t dma(bool rx, size_t slot) const {
+    return (rx ? rx_chunks : tx_chunks)[slot / 1024] + slot % 1024 * 2048;
+  }
+  mgbe::Queue::Mapping mapping() {
+    auto m = f.mapping();
+    m.rx_pool = rx_pool.data();
+    m.tx_pool = tx_pool.data();
+    m.rx_dma_chunks = rx_chunks;
+    m.tx_dma_chunks = tx_chunks;
+    return m;
+  }
+  void receive(uint32_t descriptor, uint8_t pattern, uint32_t flags = first_last) {
+    const auto& d = f.rx[descriptor];
+    assert(le32toh(d.word[3]) & own);
+    const uint64_t addr = le32toh(d.word[0]) | uint64_t(le32toh(d.word[1])) << 32;
+    size_t chunk = 0;
+    while (chunk < rx_chunks.size() &&
+           !(addr >= rx_chunks[chunk] && addr < rx_chunks[chunk] + MGBE_PMD_POOL_CHUNK_SIZE))
+      ++chunk;
+    assert(chunk < rx_chunks.size());
+    const auto offset = chunk * MGBE_PMD_POOL_CHUNK_SIZE + addr - rx_chunks[chunk];
+    assert(offset + 60 <= rx_pool.size());
+    std::memset(rx_pool.data() + offset, pattern, 60);
+    f.complete_rx(descriptor, 60, flags);
+  }
+};
+
+void detached_rx_pool() {
+  constexpr size_t count = 2053;  // Non-power-of-two; crosses two DMA chunk boundaries.
+  PoolFixture f(count, 64);
+  mgbe::Queue q(f.mapping());
+  std::vector<mgbe::Packet> held;
+  std::vector<bool> seen(count);
+  for (size_t i = 0; i < count; ++i) {
+    f.receive(i % 64, uint8_t(i));
+    mgbe::Packet p{};
+    assert(q.receive(&p, 1) == 1);
+    assert(p.slot < count && !seen[p.slot] && p.length == 60);
+    assert(p.data == f.rx_pool.data() + p.slot * 2048);
+    seen[p.slot] = true;
+    held.push_back(p);
+  }
+  mgbe::Packet empty{};
+  assert(q.receive(&empty, 1) == 0);  // All pool buffers are application-owned.
+  for (size_t i = 0; i < count; ++i)
+    for (size_t byte = 0; byte < 60; ++byte) assert(held[i].data[byte] == uint8_t(i));
+  auto stale = held[0];
+  // Return out of arrival order. A held first packet must not prevent refill.
+  for (size_t i = count; i-- > 1;) q.release(held[i]);
+  for (const auto& d : f.f.rx) assert(le32toh(d.word[3]) & own);
+  for (size_t i = 0; i < 64 * 40; ++i) {
+    f.receive((count + i) % 64, uint8_t(i));
+    assert(q.receive(&empty, 1) == 1 && empty.slot != stale.slot);
+    assert(empty.data[0] == uint8_t(i) && stale.data[0] == 0);
+    q.release(empty);
+  }
+  q.release(stale);
+  throws([&] { q.release(stale); });
+  auto invalid = stale;
+  invalid.slot = count;
+  throws([&] { q.release(invalid); });
+  auto m = f.mapping();
+  m.rx_dma_chunks.pop_back();
+  throws([&] { mgbe::Queue bad(m); });
+  m = f.mapping();
+  m.info.rx_pool_size = 63;
+  throws([&] { mgbe::Queue bad(m); });
+  m = f.mapping();
+  m.info.tx_pool_size = MGBE_PMD_MAX_POOL + 1;
+  throws([&] { mgbe::Queue bad(m); });
+}
+
+void detached_tx_pool() {
+  constexpr uint32_t count = 2053;
+  PoolFixture f(64, count);
+  mgbe::Queue q(f.mapping());
+  for (uint32_t i = 0; i < count * 2; ++i) {
+    const auto slot = i % count;
+    assert(q.tx_buffer() == f.tx_pool.data() + slot * 2048);
+    assert(q.submit(60));
+    const auto& d = f.f.tx[i % 64];
+    const uint64_t addr = le32toh(d.word[0]) | uint64_t(le32toh(d.word[1])) << 32;
+    assert(addr == f.dma(false, slot));
+    f.f.tx[i % 64].word[3] = htole32(first_last | 60);
+  }
+  q.reclaim();
+  assert(q.counters().tx_packets == count * 2);
+  throws([&] { q.tx_buffer_at(count); });
+  PoolFixture external(64, count);
+  mgbe::Queue other(external.mapping());
+  assert(other.tx_buffer_at(count - 1) == external.tx_pool.data() + (count - 1) * 2048);
+  assert(other.submit_buffer(count - 1, 60));
+  assert((le32toh(external.f.tx[0].word[0]) | uint64_t(le32toh(external.f.tx[0].word[1])) << 32) ==
+         external.dma(false, count - 1));
+  assert(other.reclaim() == 0);  // Hardware still owns the submitted buffer.
+  external.f.tx[0].word[3] = 0;
+  assert(other.reclaim() == 1);
+}
 
 void receive_ownership_and_wrap() {
   Fixture f;
@@ -206,13 +327,16 @@ void independent_tx_slots() {
 
 int main() {
   static_assert(sizeof(mgbe::Descriptor) == 16);
-  static_assert(sizeof(mgbe_pmd_info) == 88);
-  static_assert(sizeof(mgbe_pmd_config) == 16);
+  static_assert(sizeof(mgbe_pmd_info) == 96);
+  static_assert(sizeof(mgbe_pmd_config) == 48);
+  static_assert(sizeof(mgbe_pmd_pool_chunk) == 40);
   receive_ownership_and_wrap();
   malformed_and_partial_frames();
   transmit_exhaustion_and_reuse();
   deferred_tx_reclamation();
   capabilities_and_faults();
   independent_tx_slots();
+  detached_rx_pool();
+  detached_tx_pool();
   std::cout << "MGBE queue ownership, wraparound, exhaustion and fault tests passed\n";
 }

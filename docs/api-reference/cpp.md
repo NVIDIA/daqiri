@@ -1428,7 +1428,10 @@ matches through the same `FlowMatch` fields used by the ConnectX engines.
 IPv4 address/length-only criteria leave the IP protocol wildcard; UDP
 port/flex criteria select UDP. IPv6, TCP-specific and VLAN-specific matches
 are unsupported. Public DAQIRI ABI v3 is unchanged; use the matching control
-ABI v3 shim.
+ABI v4 shim. Memory-region `num_bufs_` sizes packet pools independently
+from descriptor rings: 64..1048576 buffers per pool, with non-power-of-two
+counts allowed. Ring depths remain at most 4096. Pool dimensions may differ
+between directions and queues, while frame capacities must agree on each port.
 
 With `rx.flow_isolation_ = true`, the library reserves a private hardware queue
 pair and automatically forwards misses and Linux replies through `<netdev>-tap`.

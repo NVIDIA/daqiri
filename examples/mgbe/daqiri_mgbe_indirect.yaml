@@ -13,12 +13,12 @@ daqiri:
       - name: RX
         kind: host
         affinity: 0
-        num_bufs: 1024
+        num_bufs: 65536
         buf_size: 1514
       - name: TX
         kind: host
         affinity: 0
-        num_bufs: 1024
+        num_bufs: 51200
         buf_size: 1514
     interfaces:
       - name: mgbe
@@ -40,3 +40,24 @@ daqiri:
               cpu_core: 8
               batch_size: 32
               memory_regions: [TX]
+
+# Run with daqiri_bench_raw_gpudirect CONFIG --seconds 10 --workload none.
+# Set the local/peer MACs and application CPUs for your host; frame sizes exclude FCS.
+bench_rx:
+  - interface_name: mgbe
+    queue_id: 0
+    cpu_core: 10
+
+bench_tx:
+  - interface_name: mgbe
+    queue_id: 0
+    cpu_core: 11
+    batch_size: 32
+    header_size: 42
+    payload_size: 22
+    eth_src_addr: <00:00:00:00:00:00>
+    eth_dst_addr: <00:00:00:00:00:00>
+    ip_src_addr: 192.0.2.1
+    ip_dst_addr: 192.0.2.2
+    udp_src_port: 9000
+    udp_dst_port: 9000

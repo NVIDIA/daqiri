@@ -38,10 +38,19 @@ remain unchanged; select MGBE explicitly.
   application threads to stop using the engine first.
 - Two distinct `kind: host`, DAQIRI-owned memory regions per queue pair: one
   per direction, never shared between queues or ports. All regions on a port
-  must have equal `num_bufs` and `buf_size`; different ports may differ. Pools are allocated by the kernel shim,
+  must have equal `buf_size`; pool counts may differ by queue and direction. Pools are allocated by the kernel shim,
   rather than by the generic userspace host allocator. External bindings,
   GPU/host-pinned/huge memory and physical header/data splits are rejected.
-- `num_bufs` sets the hardware ring size: a power of two from 64 through 4096.
+- `num_bufs` sizes each packet pool independently, from 64 through 1048576;
+  pool counts need not be powers of two. Descriptor rings use the largest
+  power of two at most 4096 that fits every pool on the port. Existing 64-buffer
+  configurations retain their 64-entry rings. For example, RX `num_bufs: 65536`
+  and TX `num_bufs: 51200` use 4096-entry descriptor rings.
+  Large pools are mapped into contiguous userspace addresses from independent
+  DMA allocations of at most 2 MiB. Allocation failure aborts initialization.
+  RX replaces application-held buffers with free pool buffers while capacity
+  remains. With no spare buffers, RX waits for releases; unrecycled packets can
+  exhaust the pool and cause NIC drops. TX recycles slots only after completion.
   `buf_size` is the maximum L2 frame excluding FCS, from 82 through 9014 bytes;
   the configured IP MTU is `buf_size - 14`. The sample uses standard MTU 1500.
 - Direct TX reserves one packet at a time; direct RX returns up to 64 packets.
@@ -54,9 +63,9 @@ remain unchanged; select MGBE explicitly.
   application-owned until freed. Successful TX submission transfers burst
   ownership to the engine; failed submission leaves ownership with the caller.
   Hardware-owned TX slots are recycled only after completion. Metadata and
-  payload exhaustion return the usual no-free-buffer statuses. A held RX buffer
-  can block ring rearming; an exhausted RX handoff leaves packets on the bounded
-  hardware ring, which can eventually drop new arrivals.
+  payload exhaustion return the usual no-free-buffer statuses. Unreleased RX
+  packets can exhaust the spare pool and block ring rearming; an exhausted RX
+  handoff leaves packets on the bounded hardware ring, which can eventually drop new arrivals.
 - No reorder, pacing, accurate send, hardware timestamps, offloads or
   internal-loopback mode through this engine. Without explicit flow rules,
   IPv4 UDP/TCP flows are distributed across the enabled RX queues by hardware
@@ -75,11 +84,12 @@ runtime flow/resource operations return `NOT_SUPPORTED`.
 
 ## Direct polling and a small latency working set
 
-[`config/daqiri_mgbe_latency.yaml`](config/daqiri_mgbe_latency.yaml) uses 64-entry
+[`examples/mgbe/daqiri_mgbe_latency.yaml`](../../examples/mgbe/daqiri_mgbe_latency.yaml) uses 64-entry
 RX/TX rings and DMA pools for a direct, one-outstanding-packet application.
 This reduces the active cyclic buffer working set; it also limits buffering
 against bursts or application stalls. Keep larger rings for throughput workloads
-and size all memory regions on the same port equally. This preset does not
+and increase packet-pool counts for throughput workloads. Buffer frame capacities
+must match on each port; pool counts can differ. This preset does not
 change the ordinary or indirect examples. Pin the application to an available
 isolated CPU before polling; the engine does not select an application CPU.
 
@@ -148,23 +158,23 @@ the parser bypasses because they are shorter than an inspected field. Logical
 application queue `N` maps to DMA channel `N+1`; this does not change DAQIRI
 queue IDs or require polling another application queue for Linux traffic.
 
-[`config/daqiri_mgbe_isolated.yaml`](config/daqiri_mgbe_isolated.yaml) selects
+[`examples/mgbe/daqiri_mgbe_isolated.yaml`](../../examples/mgbe/daqiri_mgbe_isolated.yaml) selects
 UDP destination port 9000 for application queue zero and hands everything else
 to Linux:
 
 ```bash
-sudo taskset -c 10 build/mgbe/examples/daqiri_mgbe_raw_echo \
-  drivers/mgbe/config/daqiri_mgbe_isolated.yaml
+sudo build/mgbe/examples/daqiri_bench_raw_gpudirect \
+  examples/mgbe/daqiri_mgbe_isolated.yaml --seconds 30 --workload none
 # While it runs; assign an unused subnet appropriate for your cabled peer:
 sudo ip address add 198.18.77.1/30 dev mgbe0_0-tap
 ```
 
 Ordinary Linux applications bind addresses on the TAP. The physical interface
 stays exclusive and unaddressed. Closing the engine removes TAP and its routes.
-Do not use the echo example's manual `--tap` option together with automatic
+Do not use the manual TAP test's `--tap` option together with automatic
 isolation. TAP creation requires `CAP_NET_ADMIN` and `/dev/net/tun`.
 
-Rebuild **both** the shim and DAQIRI: this feature uses control **ABI v3** and
+Rebuild **both** the shim and DAQIRI: this feature uses control **ABI v4** and
 the existing public **DAQIRI ABI v3**. Consumers built against the temporary
 ABI v4 flow extension must be rebuilt against the restored ABI v3 library.
 
@@ -193,19 +203,19 @@ owner. Keep the TAP MTU within the configured DAQIRI frame capacity. TAP
 checksum/GSO offloads are disabled, and short kernel frames are zero-padded to
 the minimum Ethernet size.
 
-The echo example enables this explicitly:
+The manual TAP test (`drivers/mgbe/tests/tap_echo_test.cpp`) enables this explicitly:
 
 ```bash
 # After acquiring the port as described below; select available CPUs.
-sudo taskset -c 10 build/mgbe/examples/daqiri_mgbe_raw_echo \
-  drivers/mgbe/config/daqiri_mgbe_latency.yaml \
+sudo taskset -c 10 build/mgbe/tests/cpp/daqiri_mgbe_tap_echo_test \
+  examples/mgbe/daqiri_mgbe_latency.yaml \
   --tap mgbe-kernel0 --tap-cpu 2 --udp-port 9000
 
-# In another terminal, while the example runs:
+# In another terminal, while the test runs:
 sudo ip address add 198.18.77.1/30 dev mgbe-kernel0
 ```
 
-With TAP enabled, the example echoes unfragmented IPv4/UDP frames for the
+With TAP enabled, the test echoes unfragmented IPv4/UDP frames for the
 selected destination port (default 9000) and forwards other received frames,
 including ARP and ICMP, to Linux. It supports one physical interface with
 multiple queue pairs; kernel-return TX uses queue zero. Its ordinary echo
@@ -228,7 +238,7 @@ builds the helper in `daqiri_mgbe_driver` without a DAQIRI dependency; use
 
 ## Selecting indirect mode
 
-[`config/daqiri_mgbe_indirect.yaml`](config/daqiri_mgbe_indirect.yaml) uses one
+[`examples/mgbe/daqiri_mgbe_indirect.yaml`](../../examples/mgbe/daqiri_mgbe_indirect.yaml) uses one
 worker on CPU 8 for both directions, batches of 32 and a 100-us partial RX
 batch timeout. Choose an available CPU for your host and pin application work
 on a separate core. Set different RX/TX `cpu_core` values for separate pollers.
@@ -264,7 +274,7 @@ buffers. Link/session faults fail operations and require shutdown/restart.
 
 ## Multiple queues and interfaces
 
-[`config/daqiri_mgbe_4q.yaml`](config/daqiri_mgbe_4q.yaml) enables RX/TX queue
+[`examples/mgbe/daqiri_mgbe_4q.yaml`](../../examples/mgbe/daqiri_mgbe_4q.yaml) enables RX/TX queue
 pairs 0..3 on `mgbe0_0`, with workers on CPUs 8..11. Add interface blocks for
 other MGBE ports, using distinct memory regions for every queue direction.
 Interfaces receive DAQIRI port IDs in configuration order. Set the desired
@@ -281,7 +291,7 @@ queue do not consume another queue's DMA slots. `wait_for_tx_idle()` drains all
 queues; stop new submissions first. A link or DMA fault stops every DMA channel
 on that port and invalidates the DAQIRI session, which requires shutdown/restart.
 
-The control shim and userspace driver must both use **control ABI v3**. Rebuild
+The control shim and userspace driver must both use **control ABI v4**. Rebuild
 and reload the matching module and rebuild applications using the low-level
 C++ driver. Older ABI configure requests are rejected before DMA allocation. The
 low-level `Device` accepts a queue count and exposes `queue(id)`; RSS key/table
@@ -296,7 +306,7 @@ live/configured or a dependency is active. For example, after quiescing ports:
 
 ```bash
 drivers/mgbe/container.sh --root python3 drivers/mgbe/manage_module.py load \
-  --module "$PWD/build/mgbe-kernel-v3/nvethernet/nvethernet.ko" \
+  --module "$PWD/build/mgbe-kernel-v4/nvethernet/nvethernet.ko" \
   --interface all --state "$PWD/build/mgbe-module.json" --unload-idle-coe
 ```
 
@@ -329,8 +339,9 @@ To retain ConnectX engines as well, use `-DDAQIRI_ENGINE="dpdk ibverbs mgbe"`.
 The default build remains `dpdk ibverbs`. Python builds expose
 `daqiri.EngineType.MGBE` and use the same YAML and packet API. CMake consumers
 link `daqiri::daqiri`; the optional engine is installed as `libdaqiri_mgbe`.
-Driver sources, configuration and management scripts are installed below
-`share/daqiri/drivers/mgbe`.
+Driver sources and management scripts are installed below `share/daqiri/drivers/mgbe`.
+Example configurations live in `examples/mgbe` and install below
+`share/daqiri/examples/mgbe`.
 The explicit ABI setting also updates CMake caches from the temporary ABI v4
 flow extension; consumers of that extension must be rebuilt.
 For a non-system prefix, add its `lib` directory to `LD_LIBRARY_PATH`; Python
@@ -371,10 +382,10 @@ git -C /tmp/tegra-oot rev-parse HEAD
 # Install the running kernel's headers and IGX OOT headers first. The builder
 # uses /lib/modules/$(uname -r)/build and the matching OOT Module.symvers.
 drivers/mgbe/container.sh bash drivers/mgbe/build-kernel.sh \
-  /tmp/tegra-oot build/mgbe-kernel-v3 patched
+  /tmp/tegra-oot build/mgbe-kernel-v4 patched
 
 sudo install -d /opt/daqiri/lib/modules/"$(uname -r)"
-sudo install -m 0644 build/mgbe-kernel-v3/nvethernet/nvethernet.ko \
+sudo install -m 0644 build/mgbe-kernel-v4/nvethernet/nvethernet.ko \
   /opt/daqiri/lib/modules/"$(uname -r)"/nvethernet.ko
 ```
 
@@ -408,22 +419,33 @@ drivers/mgbe/container.sh --root python3 drivers/mgbe/manage_module.py load \
 ```
 
 If using the container, bind-mount `/opt/daqiri` to load the installed artifact,
-or use `--module "$PWD/build/mgbe-kernel-v3/nvethernet/nvethernet.ko"` directly.
+or use `--module "$PWD/build/mgbe-kernel-v4/nvethernet/nvethernet.ko"` directly.
 The control node is `/dev/mgbe-pmd-mgbe0_0`, mode 0600. Leave the selected
 kernel netdev down. Configure a compatible cabled peer and establish carrier;
 the application waits briefly for PHY training and refuses to start without it.
 
 ```bash
 drivers/mgbe/container.sh build/mgbe/tools/daqiri_config_validate \
-  drivers/mgbe/config/daqiri_mgbe.yaml
-# The same validator accepts config/daqiri_mgbe_indirect.yaml.
-drivers/mgbe/container.sh --root taskset -c 4 \
-  build/mgbe/examples/daqiri_mgbe_raw_echo drivers/mgbe/config/daqiri_mgbe.yaml
+  examples/mgbe/daqiri_mgbe.yaml
+# The same validator accepts examples/mgbe/daqiri_mgbe_indirect.yaml.
+# Set bench_tx.eth_src_addr to the local MAC and eth_dst_addr to the peer MAC.
+# Select available application CPUs.
+drivers/mgbe/container.sh --root \
+  build/mgbe/examples/daqiri_bench_raw_gpudirect \
+  examples/mgbe/daqiri_mgbe.yaml --seconds 10 --workload none
 ```
 
-The example returns unicast, unfragmented IPv4/UDP frames addressed to the port's
-MAC, swaps the Ethernet/IP/UDP endpoints and preserves the payload. Stop it
-with SIGINT or SIGTERM. Other applications use the normal DAQIRI lifecycle:
+Use the standard TX/RX application with any of the `examples/mgbe/` configurations;
+no MGBE-specific application is needed. The `bench_tx` and `bench_rx` sections
+select queue IDs, application CPUs and peer addresses. Direct TX uses batch size
+1; indirect TX uses the configured queue batch size. RX counts incoming frames,
+and TX independently generates UDP traffic; configure the cabled peer to send
+and receive the selected flows. The small-ring preset is a buffering choice;
+use perftest for latency measurements. The manual TAP integration test below the
+build's `tests/cpp/` directory remains available for an explicit echo check and
+is neither installed nor registered with CTest.
+
+Other applications use the normal DAQIRI lifecycle:
 initialize, retrieve RX bursts/reserve TX, construct/send frames, explicitly free
 RX bursts or canceled TX reservations, then shut down. A successful send consumes
 the TX burst; an error retains it for explicit release. Free all outstanding

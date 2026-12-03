@@ -40,16 +40,20 @@ using namespace daqiri;
 namespace {
 constexpr uint32_t own = 1U << 31, first_last = (1U << 29) | (1U << 28);
 struct Fixture {
-  std::array<mgbe::Descriptor, 64> rx{}, tx{};
-  std::array<uint8_t, 64 * 2048> rx_pool{}, tx_pool{};
+  std::vector<mgbe::Descriptor> rx, tx;
+  std::vector<uint8_t> rx_pool, tx_pool;
+  std::vector<uint64_t> rx_chunks, tx_chunks;
   std::array<uint32_t, 1024> regs{};
   mgbe_pmd_status status{MGBE_PMD_RUNNING, 0, 1, 0};
   mgbe_pmd_info info{};
   int opened = 0, closed = 0;
   bool fail_start = false;
-  Fixture() {
+  Fixture(uint32_t ring = 64, uint32_t rx_buffers = 64, uint32_t tx_buffers = 64)
+      : rx(ring), tx(ring), rx_pool(size_t(rx_buffers) * 2048), tx_pool(size_t(tx_buffers) * 2048) {
     info.abi = MGBE_PMD_ABI;
-    info.ring_size = 64;
+    info.ring_size = ring;
+    info.rx_pool_size = rx_buffers;
+    info.tx_pool_size = tx_buffers;
     info.mtu = 1500;
     info.slot_size = 2048;
     info.reg_size = 4096;
@@ -58,17 +62,35 @@ struct Fixture {
     info.rx_completed_offset = 0x17c;
     info.rx_ring_dma = 0x10000;
     info.tx_ring_dma = 0x20000;
-    info.rx_pool_dma = 0x30000;
-    info.tx_pool_dma = 0x60000;
+    info.rx_pool_dma = rx_buffers > 64 ? 0x10000000 : 0x30000;
+    info.tx_pool_dma = tx_buffers > 64 ? 0x80000000 : 0x60000;
+    for (size_t i = 0; i * MGBE_PMD_POOL_CHUNK_SIZE < rx_pool.size(); ++i)
+      rx_chunks.push_back(info.rx_pool_dma + i * 2 * MGBE_PMD_POOL_CHUNK_SIZE);
+    for (size_t i = 0; i * MGBE_PMD_POOL_CHUNK_SIZE < tx_pool.size(); ++i)
+      tx_chunks.push_back(info.tx_pool_dma + i * 2 * MGBE_PMD_POOL_CHUNK_SIZE);
     info.mac[0] = 2;
     info.mac[5] = 7;
-    for (auto& d : rx) d.word[3] = htole32(own);
+    for (size_t i = 0; i < rx.size(); ++i) {
+      const auto addr = rx_chunks[i / 1024] + i % 1024 * 2048;
+      rx[i].word[0] = htole32(addr);
+      rx[i].word[1] = htole32(addr >> 32);
+      rx[i].word[3] = htole32(own);
+    }
   }
   mgbe::Queue::Mapping mapping() {
-    return {rx.data(), tx.data(), rx_pool.data(), tx_pool.data(), regs.data(), &status, info};
+    return {rx.data(), tx.data(), rx_pool.data(), tx_pool.data(), regs.data(),
+            &status,   info,      rx_chunks,      tx_chunks};
   }
   void receive(size_t slot) {
-    std::memset(rx_pool.data() + slot * 2048, int(slot + 1), 60);
+    const uint64_t addr = le32toh(rx[slot].word[0]) | uint64_t(le32toh(rx[slot].word[1])) << 32;
+    size_t buffer = 0;
+    while (buffer / 1024 < rx_chunks.size() &&
+           !(addr >= rx_chunks[buffer / 1024] &&
+             addr < rx_chunks[buffer / 1024] + MGBE_PMD_POOL_CHUNK_SIZE))
+      buffer += 1024;
+    assert(buffer / 1024 < rx_chunks.size());
+    buffer += (addr - rx_chunks[buffer / 1024]) / 2048;
+    std::memset(rx_pool.data() + buffer * 2048, int(slot + 1), 60);
     __atomic_store_n(&rx[slot].word[3], htole32(first_last | 60), __ATOMIC_RELEASE);
     __atomic_store_n(&regs[info.rx_completed_offset / 4], htole32(slot << 16), __ATOMIC_RELEASE);
   }
@@ -99,8 +121,11 @@ class TestEngine : public MgbeEngine {
 
  protected:
   std::unique_ptr<MgbePort> open_port(const std::string&, uint32_t ring, uint32_t mtu,
-                                      uint32_t queues) override {
-    assert(ring == 64 && mtu == 1500 && queues == 1);
+                                      uint32_t queues,
+                                      const std::vector<mgbe_pmd_pool_sizes>& pools) override {
+    assert(ring == f_.info.ring_size && mtu == 1500 && queues == 1);
+    assert(pools.size() == 1 && pools[0].rx_buffers == f_.info.rx_pool_size &&
+           pools[0].tx_buffers == f_.info.tx_pool_size);
     return std::make_unique<FakePort>(f_);
   }
 
@@ -177,6 +202,18 @@ void external_memory_rejected_before_acquisition() {
   assert(f.opened == 0);
   assert(base.set_external_memory_regions(cfg, {}) == Status::SUCCESS);
   assert(engine.set_config_and_initialize(cfg) && f.opened == 1);
+}
+void independent_pool_capacities() {
+  auto cfg = config();
+  cfg.mrs_.at("RX").num_bufs_ = 65536;
+  cfg.mrs_.at("TX").num_bufs_ = 51200;
+  assert(validate_network_config(cfg) && validate_mgbe_config(cfg));
+  Fixture f(4096, 65536, 51200);
+  TestEngine engine(f);
+  assert(engine.set_config_and_initialize(cfg));
+  engine.shutdown();
+  cfg.mrs_.at("RX").num_bufs_ = MGBE_PMD_MAX_POOL + 1;
+  assert(!validate_mgbe_config(cfg));
 }
 void rx_ownership() {
   Fixture f;
@@ -453,6 +490,75 @@ BurstParams* next_rx(TestEngine& engine) {
   until([&] { return engine.get_rx_burst(&b, 0, 0) == Status::SUCCESS; });
   return b;
 }
+void retained_rx_with_spare_pool(bool worker) {
+  Fixture f(64, 129, 64);
+  auto cfg = indirect(worker, false);
+  cfg.mrs_.at("RX").num_bufs_ = 129;
+  if (worker) cfg.ifs_[0].rx_.queues_[0].common_.batch_size_ = 1;
+  TestEngine engine(f);
+  assert(engine.set_config_and_initialize(cfg));
+  f.receive(0);
+  auto* held = next_rx(engine);
+  auto* pointer = static_cast<uint8_t*>(engine.get_packet_ptr(held, 0));
+  assert(pointer == f.rx_pool.data() && pointer[0] == 1);
+  for (size_t i = 1; i < 64 * 8; ++i) {
+    until([&] { return flags(f.rx[i % 64]) & own; });
+    f.receive(i % 64);
+    auto* current = next_rx(engine);
+    assert(current->hdr.hdr.num_pkts == 1);
+    assert(engine.get_packet_ptr(current, 0) != pointer);
+    assert(static_cast<uint8_t*>(engine.get_packet_ptr(current, 0))[0] == uint8_t(i % 64 + 1));
+    engine.free_rx_burst(current);
+    assert(pointer[0] == 1);
+  }
+  engine.free_rx_burst(held);
+  engine.shutdown();
+}
+void indirect_tx_pool_exhaustion() {
+  Fixture f(64, 64, 129);
+  auto cfg = indirect(false, true);
+  cfg.mrs_.at("TX").num_bufs_ = 129;
+  cfg.tx_meta_buffers_ = 4;
+  TestEngine engine(f);
+  assert(engine.set_config_and_initialize(cfg));
+  auto* first = batched_tx(engine, 64);
+  auto* held = batched_tx(engine, 64);
+  auto* last = batched_tx(engine, 1);
+  auto* extra = engine.create_tx_burst_params();
+  assert(extra);
+  set_header(extra, 0, 0, 1, 1);
+  assert(engine.get_tx_packet_burst(extra) == Status::NO_FREE_PACKET_BUFFERS);
+  engine.free_tx_burst(extra);
+  assert(engine.send_tx_burst(first) == Status::SUCCESS);
+  size_t completions = 0;
+  until([&] {
+    for (auto& d : f.tx)
+      if (flags(d) & own) {
+        complete(d);
+        ++completions;
+      }
+    return completions == 64;
+  });
+  auto* reused = engine.create_tx_burst_params();
+  assert(reused);
+  set_header(reused, 0, 0, 64, 1);
+  until([&] {
+    const auto status = engine.get_tx_packet_burst(reused);
+    assert(status == Status::SUCCESS || status == Status::NO_FREE_PACKET_BUFFERS);
+    return status == Status::SUCCESS;
+  });
+  for (size_t i = 0; i < 64; ++i) {
+    std::memset(engine.get_packet_ptr(reused, i), 0xff, 60);
+    const auto* pointer = static_cast<const uint8_t*>(engine.get_packet_ptr(held, i));
+    for (size_t byte = 0; byte < 60; ++byte) assert(pointer[byte] == uint8_t(i + 1));
+  }
+  assert(static_cast<const uint8_t*>(engine.get_packet_ptr(last, 0))[0] == 1);
+  engine.free_tx_burst(held);
+  engine.free_tx_burst(last);
+  engine.free_tx_burst(reused);
+  assert(engine.wait_for_tx_idle(1000) == Status::SUCCESS);
+  engine.shutdown();
+}
 void indirect_rx(bool separate) {
   Fixture f;
   TestEngine engine(f);
@@ -670,8 +776,11 @@ class MultiEngine final : public MgbeEngine {
 
  protected:
   std::unique_ptr<MgbePort> open_port(const std::string& name, uint32_t ring, uint32_t mtu,
-                                      uint32_t count) override {
+                                      uint32_t count,
+                                      const std::vector<mgbe_pmd_pool_sizes>& pools) override {
     assert(ring == 64 && mtu == 1500 && count >= 1 && count <= 4);
+    assert(pools.size() == count);
+    for (const auto& pool : pools) assert(pool.rx_buffers == 64 && pool.tx_buffers == 64);
     return std::make_unique<MultiPort>(fixture_, name[4] - '0', count);
   }
   std::unique_ptr<mgbe::KernelTap> open_kernel_tap(
@@ -1068,7 +1177,7 @@ void multiple_validation() {
       [](auto& c) { c.ifs_[0].tx_.queues_[3].common_.id_ = 4; },
       [](auto& c) { c.ifs_[0].tx_.queues_.pop_back(); },
       [](auto& c) { c.ifs_[1].address_ = c.ifs_[0].address_; },
-      [](auto& c) { c.mrs_.at("p0q1rx").num_bufs_ = 128; },
+      [](auto& c) { c.mrs_.at("p0q1rx").num_bufs_ = MGBE_PMD_MAX_POOL + 1; },
       [](auto& c) {
         c.ifs_[0].rx_.queues_[1].common_.mrs_ = c.ifs_[0].rx_.queues_[0].common_.mrs_;
       },
@@ -1117,6 +1226,10 @@ void partial_failure() {
 }
 }  // namespace
 int main() {
+  independent_pool_capacities();
+  retained_rx_with_spare_pool(false);
+  retained_rx_with_spare_pool(true);
+  indirect_tx_pool_exhaustion();
   external_memory_rejected_before_acquisition();
   tap_retries_tx_pressure();
   isolation_capacity();

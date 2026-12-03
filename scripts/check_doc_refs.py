@@ -104,7 +104,7 @@ def known_binaries() -> set[str]:
 
 
 def known_yamls() -> set[str]:
-    return {p.name for p in EXAMPLES.glob("*.yaml")}
+    return {p.name for p in EXAMPLES.rglob("daqiri_*.yaml")}
 
 
 def doc_files() -> list[Path]:

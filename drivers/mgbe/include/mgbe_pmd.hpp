@@ -35,6 +35,7 @@ class Queue {
     volatile uint32_t* regs;
     const mgbe_pmd_status* status;
     mgbe_pmd_info info;
+    std::vector<uint64_t> rx_dma_chunks, tx_dma_chunks;
   };
   explicit Queue(Mapping mapping);
   size_t receive(Packet* packets, size_t capacity);
@@ -63,6 +64,7 @@ class Queue {
   void check_running() const;
   void rearm();
   void mark_released(const Packet& packet);
+  uint64_t buffer_dma(bool rx, uint32_t slot) const;
   Mapping m_;
   uint32_t mask_;
   // Separate owners must not bounce a shared cache line on every packet.
@@ -70,16 +72,19 @@ class Queue {
   alignas(64) uint64_t tx_next_ = 0, tx_clean_ = 0;
   bool tx_reserved_ = false;
   bool tx_pending_ = false;
+  uint32_t tx_pool_next_ = 0;
   std::vector<uint8_t> rx_state_;
   std::vector<uint64_t> rx_ticket_;
   std::vector<uint32_t> tx_lengths_;
+  // Extra RX buffers detach application ownership from descriptor recycling.
+  std::vector<uint32_t> rx_descriptor_slots_, rx_free_slots_;
   Counters counters_;
 };
 
 class Device {
  public:
   Device(const std::string& path, uint32_t ring_size = 1024, uint32_t mtu = 1500,
-         uint32_t queue_count = 1);
+         uint32_t queue_count = 1, const std::vector<mgbe_pmd_pool_sizes>& pools = {});
   ~Device();
   Device(const Device&) = delete;
   Device& operator=(const Device&) = delete;

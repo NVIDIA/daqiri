@@ -72,7 +72,8 @@ class MgbeEngine : public Engine {
 
  protected:
   virtual std::unique_ptr<MgbePort> open_port(const std::string& interface, uint32_t ring_size,
-                                              uint32_t mtu, uint32_t queue_count);
+                                              uint32_t mtu, uint32_t queue_count,
+                                              const std::vector<mgbe_pmd_pool_sizes>& pools);
   virtual std::unique_ptr<mgbe::KernelTap> open_kernel_tap(const mgbe::KernelTap::Options& options);
 
  private:

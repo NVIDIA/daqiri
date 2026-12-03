@@ -62,7 +62,10 @@ These settings apply globally to both TX and RX:
     shim; interfaces use netdev names and host DMA pools. Direct and indirect
     polling are supported on 1..4 RX/TX queue pairs per interface (matching IDs
     `0..N-1`), with up to four interfaces. Each queue direction requires its own
-    memory region; port regions must have equal ring/frame dimensions. Hardware
+    memory region; port regions must have equal frame capacities. Each pool's
+    `num_bufs` may independently be 64..1048576, without a power-of-two restriction.
+    The descriptor-ring size is the largest power of two up to 4096 fitting all
+    pools on that port. Hardware
     RSS distributes IPv4 UDP/TCP flows when no explicit rules are configured.
     Static hardware matching selects a single queue per rule. With
     `rx.flow_isolation: true`, one pair is reserved for automatic Linux TAP
