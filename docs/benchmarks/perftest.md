@@ -43,6 +43,23 @@ sudo daqiri_perftest bw --transport raw --engine ibverbs --topology hw-loopback 
 - Indirect RoCE bandwidth submits each RC SEND burst in one verbs call. Providers with atomic posting generate one successful completion per burst. For a receive-only peer, `--rx-poll direct --tx-poll direct` runs both sides of the receiver's queue pair on its application thread. The sender can still use indirect polling to submit batches.
 - `--bidirectional` starts simultaneous bandwidth streams. Latency runs one probe at a time, with a separate phase for each initiator and queue.
 
+TCP and RoCE accept message sizes above 64 KiB, up to 2,147,483,647 bytes
+subject to available memory and RoCE adapter limits. UDP payloads are limited
+to 65,507 bytes. This example sweeps TCP message sizes from 64 KiB to 8 MiB.
+
+```bash
+daqiri_perftest bw --transport tcp --topology same-host \
+  --client-address 127.0.0.1 --server-address 127.0.0.1 \
+  --message-sizes 65536,1048576,8388608
+```
+
+Perftest sizes the default memory regions for the largest message in the sweep.
+For RoCE, it uses a nominal 256 MiB per generated region to scale the default
+buffer counts, queue depths, and indirect batch size. An 8 MiB maximum gives
+32 buffers per default region. Explicit batch sizes, depths, or memory regions
+can increase memory use. Each generated region has room for at least one
+message and covers its configured depth and batch size.
+
 For an example-to-CLI RoCE bandwidth comparison, use `daqiri_bench_rdma
 --workload none`. Set `batch_size` in the sender's `rdma_bench_client` or
 `rdma_bench_server` section and use an indirect TX queue. A receive-only role
