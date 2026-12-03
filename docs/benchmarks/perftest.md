@@ -127,10 +127,59 @@ counts, and the sender-TX and receiver-RX PHY evidence that perftest could
 collect. PHY packet deltas span the case and PHY rates use the stable samples
 from the measurement interval. Each attempt keeps commands, exit status, validated YAML,
 logs, and any perftest JSON with per-queue measurements. The harness continues
-after failed attempts and exits nonzero if any attempt failed. Use the
-[example benchmark runner](https://github.com/nvidia/daqiri/blob/main/examples/run_cabled_loopback_bench.sh)
-for the published platform profiles and their latency, socket, RoCE, and GPU
-workload experiments.
+after failed attempts and exits nonzero if any attempt failed.
+
+## Sweep cabled RoCE, TCP, and UDP bandwidth
+
+Prepare two cabled PCI Ethernet ports in separate network namespaces, each
+with its own IPv4 address and a direct route to the peer. Configure the MTUs
+and, for RoCE, make the RDMA devices and GIDs usable inside the namespaces.
+The harness uses the existing namespaces, link configuration, and routes.
+Use a separate invocation for raw Ethernet, which uses ports in the calling
+network namespace.
+
+```bash
+sudo python3 scripts/run_benchmark_harness.py --perftest ./build/daqiri_perftest \
+  --tx-port enp1s0f0 --rx-port enp1s0f1 \
+  --tx-netns "$CLIENT_NS" --rx-netns "$SERVER_NS" \
+  --tx-address "$CLIENT_IP" --rx-address "$SERVER_IP" \
+  --transport roce --transport tcp --transport udp \
+  --message-size 1024 --message-size 4096 --queues 1 \
+  --warmup-seconds 2 --seconds 10 --output-dir results/cabled-ip
+```
+
+`--message-size` is application payload in bytes. Native perftest accepts up to
+65,535 bytes for TCP or RoCE, where one application message can span multiple
+frames. UDP supports up to 65,507 bytes and must fit the smallest link or route
+MTU after 28 bytes of IPv4 and UDP headers.
+TCP and UDP use host memory. RoCE uses the platform memory detection described
+above and defaults to `host_pinned` when placement is unknown. Run a separate
+RoCE matrix when using `--tx-mr` or `--rx-mr` device-memory overrides.
+
+Use `--tx-app-cores` and `--rx-app-cores` to pin the sender and receiver
+application threads. `--rx-cores` assigns indirect receive pollers, including
+when supplied for RoCE. `--tx-cores` assigns RoCE send pollers. The native
+client retries its startup connection for `--peer-timeout` seconds. Override
+the harness deadline with `--attempt-timeout` if needed. Set `--control-port`,
+`--server-port`, and `--client-port` to select a different control port and
+starting data ports as applicable to the transport.
+
+Append `--dry-run` to check the namespace bindings and routes, validate both
+role configurations, and print each YAML without sending traffic. The harness
+checks each TCP or UDP queue's actual source and destination ports in both
+namespaces. Each live
+attempt saves separate `server` and `client` YAML, logs, and native JSON. The
+summary checks that the two reports agree and counts each endpoint once.
+It records application rates, measurement durations, drain and error counts,
+and the directional physical-port samples. `wire_evidence` records path
+evidence separately from attempt status. A verified path requires positive
+stable sender TX and receiver RX PHY byte-rate samples. A TCP control handshake
+can increment PHY packet counters by itself, so check `wire_evidence` before
+using a completed attempt as a cabled result.
+
+Use the [example benchmark runner](https://github.com/nvidia/daqiri/blob/main/examples/run_cabled_loopback_bench.sh)
+to reproduce the published large-message and platform profiles or run their
+latency, pacing, and GPU workload experiments.
 
 ## Control the workload
 

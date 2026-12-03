@@ -3,20 +3,25 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Run unpaced raw Ethernet bandwidth sweeps across two cabled local ports."""
+"""Run unpaced bandwidth sweeps across two cabled local ports."""
 
 from __future__ import annotations
 
 import argparse
+import contextlib
 import csv
 import ctypes
+import ipaddress
 import json
 import math
 import os
 import shutil
+import signal
 import statistics
 import subprocess
 import sys
+import tempfile
+import time
 from dataclasses import asdict, dataclass
 from itertools import product
 from pathlib import Path
@@ -38,6 +43,9 @@ DPDK_MTU_OVERHEAD = ETHERNET_HEADER_SIZE + ETHERNET_FCS_SIZE
 DPDK_MAX_MTU = perftest.RAW_MAX_FRAME_SIZE - DPDK_MTU_OVERHEAD
 CUDA_INTEGRATED = 18
 CUDA_DMA_BUF_SUPPORTED = 124
+UDP_IPV4_OVERHEAD = perftest.UDP_IPV4_HEADER_SIZE - ETHERNET_HEADER_SIZE
+IP_VALIDATION_TIMEOUT = 40
+ROLE_DIRECTIONS = {"server": "rx", "client": "tx"}
 APPLICATION_METRICS = (
     "packets", "bytes", "messages_per_second", "gbps", "errors", "drain_packets", "drain_bytes",
 )
@@ -48,6 +56,9 @@ SUMMARY_COLUMNS = (
     *(f"{direction}_{metric}" for direction in ("tx", "rx")
       for metric in (*APPLICATION_METRICS, *PHY_METRICS)),
     "path",
+    "transport", "message_size", "tx_measurement_seconds", "rx_measurement_seconds",
+    "server_validation_exit_code", "client_validation_exit_code",
+    "server_perftest_exit_code", "client_perftest_exit_code", "wire_evidence",
 )
 
 
@@ -137,15 +148,30 @@ def detect_memory() -> MemoryChoice:
 
 def parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument("--tx-port", required=True, help="sender netdev or PCI BDF")
-    parser.add_argument("--rx-port", required=True, help="receiver netdev or PCI BDF")
-    parser.add_argument("--engine", choices=("ibverbs", "dpdk"), action="append", required=True,
-                        help="engine to run; repeat to compare both")
+    parser.add_argument("--tx-port", required=True, help="sender netdev (or PCI BDF for raw)")
+    parser.add_argument("--rx-port", required=True, help="receiver netdev (or PCI BDF for raw)")
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--engine", choices=("ibverbs", "dpdk"), action="append",
+                      help="raw Ethernet engine; repeat to compare both")
+    mode.add_argument("--transport", choices=("roce", "tcp", "udp"), action="append",
+                      help="IP transport; repeat to compare transports")
     parser.add_argument("--packet-size", type=int, action="append", metavar="BYTES",
                         help="L2 frame bytes excluding FCS; repeat for a sweep (default: 1024)")
+    ip = parser.add_argument_group("IP transport settings")
+    ip.add_argument("--message-size", type=int, action="append", metavar="BYTES",
+                    help="application message bytes; repeat for a sweep (default: 1024)")
+    for direction in ("tx", "rx"):
+        ip.add_argument(f"--{direction}-netns", help="existing network namespace")
+        ip.add_argument(f"--{direction}-address", type=ipaddress.IPv4Address, metavar="IP")
+        ip.add_argument(f"--{direction}-app-cores", metavar="CPU[,CPU...]")
+        ip.add_argument(f"--{direction}-depth", type=int, help="RoCE work-request depth")
+    for port, default in (("client", 19515), ("server", 18515), ("control", 18500)):
+        ip.add_argument(f"--{port}-port", type=int, metavar="PORT", help=f"default: {default}")
+    ip.add_argument("--peer-timeout", type=int, help="native peer connection deadline in seconds (default: 60)")
+    ip.add_argument("--attempt-timeout", type=int, help="override the paired-run deadline in seconds")
     parser.add_argument("--seconds", type=int, default=10, help="measurement seconds (default: 10)")
     parser.add_argument("--warmup-seconds", type=int, default=2, help="warmup seconds (default: 2)")
-    parser.add_argument("--repeats", type=int, default=1, help="runs per engine and size (default: 1)")
+    parser.add_argument("--repeats", type=int, default=1, help="runs per engine or transport and size (default: 1)")
     parser.add_argument("--queues", type=int, default=1, help="queue pairs per run (default: 1)")
     parser.add_argument("--batch-size", type=int, default=perftest.BW_DEFAULT_BATCH_SIZE,
                         help="indirect poller batch size (default: %(default)s)")
@@ -160,17 +186,67 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser.add_argument("--output-dir", type=Path, required=True, metavar="DIR", help="new results directory")
     parser.add_argument("--dry-run", action="store_true", help="print the plan and validate YAML using perftest")
     args = parser.parse_args(argv)
-    args.packet_size = args.packet_size or [1024]
-    if args.tx_port == args.rx_port:
-        parser.error("--tx-port and --rx-port must identify distinct PCI ports")
-    if len(set(args.engine)) != len(args.engine) or len(set(args.packet_size)) != len(args.packet_size):
-        parser.error("engine and packet size selections must be distinct")
     if args.repeats < 1:
         parser.error("--repeats must be positive")
-    if not all(64 <= size <= perftest.RAW_MAX_FRAME_SIZE for size in args.packet_size):
-        parser.error(f"--packet-size must be in 64..{perftest.RAW_MAX_FRAME_SIZE}")
     if not 1 <= args.batch_size <= 65535:
         parser.error("--batch-size must be in 1..65535")
+    if args.engine:
+        if args.tx_port == args.rx_port:
+            parser.error("--tx-port and --rx-port must identify distinct PCI ports")
+        if any(getattr(args, option) is not None for option in (
+            "message_size", "tx_netns", "rx_netns", "tx_address", "rx_address", "tx_app_cores",
+            "rx_app_cores", "tx_depth", "rx_depth", "client_port", "server_port", "control_port",
+            "peer_timeout", "attempt_timeout",
+        )):
+            parser.error("IP transport settings require --transport")
+        args.packet_size = args.packet_size or [1024]
+        if len(set(args.engine)) != len(args.engine) or len(set(args.packet_size)) != len(args.packet_size):
+            parser.error("engine and packet size selections must be distinct")
+        if not all(64 <= size <= perftest.RAW_MAX_FRAME_SIZE for size in args.packet_size):
+            parser.error(f"--packet-size must be in 64..{perftest.RAW_MAX_FRAME_SIZE}")
+        return args
+
+    if args.packet_size:
+        parser.error("--packet-size requires --engine")
+    args.message_size = args.message_size or [1024]
+    if len(set(args.transport)) != len(args.transport) or len(set(args.message_size)) != len(args.message_size):
+        parser.error("transport and message size selections must be distinct")
+    if not all(1 <= size <= 65535 for size in args.message_size):
+        parser.error("--message-size must be in 1..65535")
+    if not (args.tx_netns and args.rx_netns and args.tx_netns != args.rx_netns):
+        parser.error("IP transports require distinct --tx-netns and --rx-netns")
+    for direction in ROLE_DIRECTIONS.values():
+        namespace = getattr(args, f"{direction}_netns")
+        if namespace in (".", "..") or "/" in namespace:
+            parser.error(f"--{direction}-netns requires the name of an existing network namespace")
+        name = getattr(args, f"{direction}_port")
+        if name in ("lo", ".", "..") or not name or "/" in name or perftest.BDF.fullmatch(name):
+            parser.error(f"--{direction}-port requires a PCI-backed Ethernet netdev name for IP transports")
+        address = getattr(args, f"{direction}_address")
+        if not address or (address.is_loopback or address.is_unspecified
+                           or address.is_multicast or int(address) == 0xffffffff):
+            parser.error(f"--{direction}-address requires a unicast non-loopback IPv4 address")
+    if args.tx_address == args.rx_address:
+        parser.error("IP transports require distinct --tx-address and --rx-address")
+    for name, default in (("client_port", 19515), ("server_port", 18515),
+                          ("control_port", 18500), ("peer_timeout", 60)):
+        if getattr(args, name) is None:
+            setattr(args, name, default)
+    if not all(1 <= p <= 65535 for p in (args.client_port, args.server_port, args.control_port)):
+        parser.error("IP ports must be in 1..65535")
+    if (not 1 <= args.queues <= 512 or not 1 <= args.seconds < 2**31
+            or not 0 <= args.warmup_seconds < 2**31):
+        parser.error("invalid queue count or measurement duration")
+    if not 1 <= args.peer_timeout < 2**31 or (args.attempt_timeout is not None and args.attempt_timeout < 1):
+        parser.error("IP timeouts must be positive")
+    args.attempt_timeout = args.attempt_timeout or (args.seconds + args.warmup_seconds
+                                                   + 180 + 3 * args.peer_timeout)
+    if args.tx_depth is not None or args.rx_depth is not None:
+        if "roce" not in args.transport:
+            parser.error("work-request depths require --transport roce")
+        if any(depth is not None and not 1 <= depth <= perftest.ROCE_MAX_WR
+               for depth in (args.tx_depth, args.rx_depth)):
+            parser.error(f"RoCE work-request depths must be in 1..{perftest.ROCE_MAX_WR}")
     return args
 
 
@@ -208,6 +284,139 @@ def discover_port_mtus(args: argparse.Namespace) -> dict:
     return ports
 
 
+def netns_command(namespace: str) -> list[str]:
+    return ["ip", "netns", "exec", namespace]
+
+
+def read_in_namespace(namespace: str, *argv: str, required: bool = True) -> str:
+    checked = subprocess.run([*netns_command(namespace), *argv], capture_output=True,
+                             text=True, timeout=5, check=False)
+    if checked.returncode:
+        if required:
+            raise ValueError(f"{' '.join(argv)} failed: {checked.stderr.strip() or checked.returncode}")
+        return ""
+    return checked.stdout.strip()
+
+
+def read_ip_route(endpoint: dict, peer: str, *selectors: str) -> dict:
+    route, = json.loads(read_in_namespace(endpoint["namespace"], "ip", "-j", "-4", "route",
+                                          "get", peer, "from", endpoint["address"], *selectors))
+    return route
+
+
+def require_direct_route(endpoint: dict, peer: str, route: dict) -> None:
+    name = endpoint["netdev"]
+    if route.get("dev") != name or route.get("type", "unicast") != "unicast" or route.get("gateway"):
+        raise ValueError(f"expected a direct route to {peer} on {name}, found {route}")
+
+
+def inspect_ip_port(endpoint: dict, peer: str) -> dict:
+    name = endpoint["netdev"]
+    address = endpoint["address"]
+    namespace = endpoint["namespace"]
+
+    def read(*argv: str, required: bool = True) -> str:
+        return read_in_namespace(namespace, *argv, required=required)
+
+    namespace_id = read("readlink", "/proc/self/ns/net")
+    bdf = Path(read("readlink", "-e", f"/sys/class/net/{name}/device")).name
+    link, = json.loads(read("ip", "-j", "-4", "address", "show", "dev", name))
+    if not perftest.BDF.fullmatch(bdf) or link.get("link_type") != "ether":
+        raise ValueError(f"{name} must be a PCI-backed Ethernet interface")
+    if not {"UP", "LOWER_UP"}.issubset(link.get("flags", ())):
+        raise ValueError(f"{name} must be up with carrier")
+    if not any(info.get("local") == address for info in link.get("addr_info", ())):
+        raise ValueError(f"{address} is not assigned to {name}")
+    route = read_ip_route(endpoint, peer)
+    require_direct_route(endpoint, peer, route)
+    mtu = link["mtu"]
+    if type(mtu) is not int or mtu <= 0:
+        raise ValueError(f"invalid MTU {mtu} on {name}")
+    physical_port = {key: read("cat", f"/sys/class/net/{name}/{key}", required=False)
+                     for key in ("phys_switch_id", "phys_port_name")}
+    return endpoint | {"namespace_id": namespace_id, "bdf": bdf, "mtu": mtu, "route": route} | physical_port
+
+
+def discover_ip_ports(endpoints: dict) -> dict:
+    ports = {}
+    for direction, peer in (("tx", "rx"), ("rx", "tx")):
+        endpoint = endpoints[direction]
+        try:
+            ports[direction] = inspect_ip_port(endpoint, endpoints[peer]["address"])
+        except (KeyError, OSError, subprocess.SubprocessError, TypeError, ValueError) as exc:
+            ports[direction] = endpoint | {"error": str(exc)}
+    return ports
+
+
+def route_mtus(route: dict) -> list[int]:
+    metrics = route.get("metrics", [])
+    if isinstance(metrics, dict):
+        metrics = [metrics]
+    return [entry["mtu"] for entry in (route, *metrics) if type(entry.get("mtu")) is int and entry["mtu"] > 0]
+
+
+def require_udp_payload(endpoint: dict, size: int, route: dict) -> None:
+    mtu = min([endpoint["mtu"], *route_mtus(route)])
+    maximum = min(65507, mtu - UDP_IPV4_OVERHEAD)
+    if size > maximum:
+        raise ValueError(f"path MTU {mtu} (netdev MTU {endpoint['mtu']}); UDP message size {size} exceeds the "
+                         f"unfragmented IPv4 payload limit of {maximum} bytes")
+
+
+def require_prepared_ip_ports(ports: dict, attempt: dict) -> None:
+    for direction, endpoint in ports.items():
+        where = f"{direction.upper()} {endpoint['namespace']}/{endpoint['netdev']}"
+        if "error" in endpoint:
+            raise ValueError(f"{where}: {endpoint['error']}")
+        if attempt["transport"] == "udp":
+            try:
+                require_udp_payload(endpoint, attempt["message_size"], endpoint["route"])
+            except ValueError as exc:
+                raise ValueError(f"{where}: {exc}") from exc
+    if ports["tx"]["namespace_id"] == ports["rx"]["namespace_id"]:
+        raise ValueError("TX and RX namespace names refer to the same network namespace")
+    if ports["tx"]["bdf"] == ports["rx"]["bdf"]:
+        raise ValueError("TX and RX netdevs refer to the same PCI function")
+    if all(ports["tx"].get(key) and ports["tx"][key] == ports["rx"].get(key)
+           for key in ("phys_switch_id", "phys_port_name")):
+        raise ValueError("TX and RX netdevs refer to the same physical port")
+
+
+def require_socket_routes(directory: Path, attempt: dict, ports: dict, evidence: dict) -> None:
+    transport = attempt["transport"]
+    if transport == "roce":
+        return
+    failures = []
+    for role, direction in ROLE_DIRECTIONS.items():
+        endpoint = ports[direction]
+        other = ports["rx" if direction == "tx" else "tx"]
+        config = load_document(directory / role / "configuration.yaml")["daqiri"]["cfg"]
+        interfaces = config["interfaces"]
+        if len(interfaces) != attempt["queues"]:
+            raise ValueError(f"{role} native configuration lacks the expected {attempt['queues']} endpoints")
+        evidence[role] = routes = []
+        for queue, interface in enumerate(interfaces):
+            socket = interface["socket_config"]
+            local, sport = socket["local_addr"].removeprefix(f"{transport}://").rsplit(":", 1)
+            remote, dport = socket["remote_addr"].removeprefix(f"{transport}://").rsplit(":", 1)
+            if local != endpoint["address"] or remote != other["address"]:
+                raise ValueError(f"{role} queue {queue} native socket addresses differ from the benchmark endpoints")
+            entry = {"queue": queue, "ipproto": transport, "local_addr": socket["local_addr"],
+                     "remote_addr": socket["remote_addr"]}
+            routes.append(entry)
+            try:
+                route = read_ip_route(endpoint, remote, "ipproto", transport, "sport", sport, "dport", dport)
+                entry["route"] = route
+                require_direct_route(endpoint, remote, route)
+                if transport == "udp":
+                    require_udp_payload(endpoint, attempt["message_size"], route)
+            except (AttributeError, OSError, subprocess.SubprocessError, TypeError, ValueError) as exc:
+                entry["error"] = str(exc)
+                failures.append(f"{role} queue {queue} ({local}:{sport} to {remote}:{dport}): {exc}")
+    if failures:
+        raise ValueError(failures[0])
+
+
 def memory_regions(args, engine: str, direction: str, size: int, memory: MemoryChoice,
                    mtu: int | None) -> list[str]:
     override = getattr(args, f"{direction}_mr")
@@ -230,15 +439,82 @@ def memory_regions(args, engine: str, direction: str, size: int, memory: MemoryC
     return [f"{kind}:{size}:{count}:{memory.affinity}"]
 
 
+def option_argv(args, options: tuple[str, ...]) -> list[str]:
+    return [field for name in options if (value := getattr(args, name)) is not None
+            for field in ("--" + name.replace("_", "-"), str(value))]
+
+
+def build_ip_plan(args, launcher: list[str], output: Path, memory: MemoryChoice) -> dict:
+    endpoints = {direction: {"netdev": getattr(args, f"{direction}_port"),
+                             "namespace": getattr(args, f"{direction}_netns"),
+                             "address": str(getattr(args, f"{direction}_address"))}
+                 for direction in ROLE_DIRECTIONS.values()}
+    ports = discover_ip_ports(endpoints)
+    common = launcher + ["bw", "--topology", "same-host", "--client-address", endpoints["tx"]["address"],
+                         "--server-address", endpoints["rx"]["address"],
+                         "--control", f"{endpoints['rx']['address']}:{args.control_port}"]
+    common += option_argv(args, ("queues", "seconds", "warmup_seconds", "batch_size", "master_core",
+                                "client_port", "server_port", "peer_timeout"))
+    if args.build_dir:
+        common += ["--build-dir", str(args.build_dir.resolve())]
+
+    attempts = []
+    for transport, size, repeat in product(args.transport, args.message_size, range(1, args.repeats + 1)):
+        name = f"{transport}-{size}B-r{repeat:03}"
+        command = common + ["--transport", transport, "--message-size", str(size)]
+        regions = {}
+        for direction in ("tx", "rx"):
+            override = getattr(args, f"{direction}_mr")
+            if override:
+                regions[direction] = override
+            elif transport == "roce" and memory.kind:
+                depth = getattr(args, f"{direction}_depth") or 0
+                count = perftest.default_region_buffer_count(None, args.batch_size, depth)
+                regions[direction] = [f"{memory.kind}:{size}:{count}:{memory.affinity}"]
+            else:
+                regions[direction] = []  # perftest uses host for sockets and host_pinned for RoCE.
+            for region in regions[direction]:
+                command += [f"--{direction}-mr", region]
+        if transport == "roce":
+            command += option_argv(args, ("tx_depth", "rx_depth"))
+
+        roles = {}
+        for role, direction in ROLE_DIRECTIONS.items():
+            endpoint = endpoints[direction]
+            role_command = netns_command(endpoint["namespace"]) + command + [
+                "--role", role, "--interface", endpoint["netdev"],
+            ]
+            if cores := getattr(args, f"{direction}_app_cores") or args.app_cores:
+                role_command += ["--app-cores", cores]
+            if (cores := getattr(args, f"{direction}_cores")) and (transport == "roce" or direction == "rx"):
+                role_command += [f"--{direction}-cores", cores]
+                if transport == "roce":
+                    role_command += [f"--{direction}-poll", "indirect"]
+            roles[role] = {
+                "validation_argv": role_command + ["--dry-run"],
+                "perftest_argv": role_command + ["--json", str(output / name / role / "perftest.json")],
+            }
+        attempts.append({
+            "attempt": name, "transport": transport, "engine": "ibverbs" if transport == "roce" else "socket",
+            "message_size": size, "repetition": repeat, "queues": args.queues,
+            "memory_regions": regions, "roles": roles, "timeout_seconds": args.attempt_timeout,
+        })
+    return {
+        "schema": 1, "test": "bandwidth", "transport": "ip", "transports": args.transport,
+        "topology": "same-host", "offered_load": "unpaced", "tx_port": args.tx_port, "rx_port": args.rx_port,
+        "seconds": args.seconds, "warmup_seconds": args.warmup_seconds, "queues": args.queues,
+        "memory": asdict(memory), "endpoints": endpoints, "ports": ports, "attempts": attempts,
+    }
+
+
 def build_plan(args, launcher: list[str], output: Path, memory: MemoryChoice) -> dict:
+    if args.transport:
+        return build_ip_plan(args, launcher, output, memory)
     ports = discover_port_mtus(args)
     common = launcher + ["bw", "--transport", "raw", "--topology", "same-host", "--role", "local",
                          "--client-interface", args.tx_port, "--server-interface", args.rx_port]
-    for option in ("queues", "seconds", "warmup_seconds", "batch_size", "master_core",
-                   "app_cores", "tx_cores", "rx_cores"):
-        value = getattr(args, option)
-        if value is not None:
-            common += ["--" + option.replace("_", "-"), str(value)]
+    common += option_argv(args, ("queues", "seconds", "warmup_seconds", "batch_size", "master_core",
+                                "app_cores", "tx_cores", "rx_cores"))
     if args.build_dir:
         common += ["--build-dir", str(args.build_dir.resolve())]
 
@@ -252,7 +528,7 @@ def build_plan(args, launcher: list[str], output: Path, memory: MemoryChoice) ->
             for segment in segments:
                 command += [f"--{direction}-mr", segment]
         attempts.append({
-            "attempt": name, "engine": engine, "packet_size": size, "repetition": repeat,
+            "attempt": name, "transport": "raw", "engine": engine, "packet_size": size, "repetition": repeat,
             "queues": args.queues, "memory_regions": regions,
             "validation_argv": command + ["--dry-run"],
             "perftest_argv": command + ["--json", str(output / name / "perftest.json")],
@@ -273,6 +549,36 @@ def dry_run(plan: dict) -> int:
     print(json_text(plan), end="", flush=True)
     failed = False
     for attempt in plan["attempts"]:
+        if "roles" in attempt:
+            with tempfile.TemporaryDirectory(prefix="daqiri-harness-") as path:
+                directory = Path(path)
+                validated = True
+                try:
+                    require_prepared_ip_ports(plan["ports"], attempt)
+                except ValueError as exc:
+                    failed = True
+                    print(f"{attempt['attempt']}: IP preflight failed: {exc}", file=sys.stderr)
+                    continue
+                for role, commands in attempt["roles"].items():
+                    role_dir = directory / role
+                    role_dir.mkdir()
+                    print(f"\n# {attempt['attempt']} {role} validated YAML", flush=True)
+                    code, error = validate_ip_role(role, commands, role_dir)
+                    print((role_dir / "validation.stderr.log").read_text(encoding="utf-8", errors="replace"),
+                          end="", file=sys.stderr)
+                    config = role_dir / ("configuration.yaml" if error is None else "validation.stdout.log")
+                    print(config.read_text(encoding="utf-8", errors="replace"), end="")
+                    if code or error:
+                        validated = False
+                        print(f"{attempt['attempt']} {role}: {error}", file=sys.stderr)
+                if validated:
+                    try:
+                        require_socket_routes(directory, attempt, plan["ports"], {})
+                    except (KeyError, OSError, TypeError, ValueError) as exc:
+                        validated = False
+                        print(f"{attempt['attempt']}: IP preflight failed: {exc}", file=sys.stderr)
+                failed |= not validated
+            continue
         print(f"\n# {attempt['attempt']} validated YAML", flush=True)
         try:
             check = subprocess.run(attempt["validation_argv"], capture_output=True, check=False,
@@ -295,15 +601,22 @@ def summarize_report(report_path: Path, attempt: dict) -> dict:
     if (report["engine"] != attempt["engine"] or report["role"] != "local"
             or case["size_kind"] != "packet" or case["frame_size"] != attempt["packet_size"]):
         raise ValueError("perftest JSON does not match this engine, role and packet size")
+    return summarize_measurements(case, attempt)
+
+
+def summarize_measurements(case: dict, attempt: dict) -> dict:
     version = ", ".join(dict.fromkeys(peer["daqiri_version"] for peer in case["participants"]))
     row = {"path": case["path"], "daqiri_version": version}
-    intervals = set()
+    intervals = {}
     for direction, role, kind in (("tx", "client", "submitted"), ("rx", "server", "received")):
         lanes = [lane for lane in case["measurements"] if lane["kind"] == kind
                  and lane["direction"] == "client->server"]
         if sorted(lane["queue"] for lane in lanes) != list(range(attempt["queues"])):
             raise ValueError(f"perftest JSON has missing or duplicate {direction.upper()} measurement queues")
-        intervals.update(lane["seconds"] for lane in lanes)
+        seconds, = {lane["seconds"] for lane in lanes}
+        if not math.isfinite(seconds) or seconds <= 0:
+            raise ValueError("perftest JSON has an invalid measurement interval")
+        intervals[direction] = seconds
         for metric in APPLICATION_METRICS:
             value = sum(lane[metric] for lane in lanes)
             if not math.isfinite(value) or value < 0:
@@ -321,15 +634,155 @@ def summarize_report(report_path: Path, attempt: dict) -> dict:
             if not all(math.isfinite(rate) and rate >= 0 for rate in rates):
                 raise ValueError(f"perftest JSON has invalid {direction.upper()} PHY rate samples")
             row[f"{direction}_phy_median_gbps"] = statistics.median(rates)
-    seconds, = intervals
-    if not math.isfinite(seconds) or seconds <= 0:
-        raise ValueError("perftest JSON has an invalid measurement interval")
-    return row | {"measurement_seconds": seconds}
+    if "roles" in attempt:
+        row.update({f"{direction}_measurement_seconds": seconds for direction, seconds in intervals.items()})
+    if intervals["tx"] == intervals["rx"]:
+        row["measurement_seconds"] = intervals["tx"]
+    elif "roles" not in attempt:
+        raise ValueError("perftest JSON has differing local measurement intervals")
+    return row
+
+
+def summarize_ip_reports(directory: Path, attempt: dict, ports: dict) -> dict:
+    cases = {}
+    settings = {}
+    for role, direction in ROLE_DIRECTIONS.items():
+        report = json.loads((directory / role / "perftest.json").read_text(encoding="utf-8"))
+        case, = report["cases"]
+        if (report["engine"] != attempt["engine"] or report["role"] != role
+                or report["settings"]["transport"] != attempt["transport"]
+                or case["size_kind"] != "message" or case["size"] != attempt["message_size"]):
+            raise ValueError(f"{role} perftest JSON does not match this engine, role, transport and message size")
+        if sorted(peer["role"] for peer in case["participants"]) != ["client", "server"]:
+            raise ValueError(f"{role} perftest JSON has missing or duplicate participants")
+        if not any(peer["role"] == role and peer["interfaces"][role] == ports[direction]["netdev"]
+                   for peer in case["participants"]):
+            raise ValueError(f"{role} perftest JSON does not identify the intended netdev")
+        cases[role] = case
+        settings[role] = report["settings"]
+
+    server, client = cases["server"], cases["client"]
+    if settings["server"] != settings["client"] or server["path"] != client["path"]:
+        raise ValueError("perftest reports disagree on peer settings or the path")
+    for key in ("measurements", "counters", "participants"):
+        if sorted(json.dumps(item, sort_keys=True) for item in server[key]) != sorted(
+                json.dumps(item, sort_keys=True) for item in client[key]):
+            raise ValueError(f"perftest reports disagree on {key}")
+    row = summarize_measurements(server, attempt)
+    deltas = [row[f"{direction}_phy_packets_delta"] for direction in ROLE_DIRECTIONS.values()]
+    rates = [row.get(f"{direction}_phy_median_gbps") for direction in ROLE_DIRECTIONS.values()]
+    if server["path"] == "local kernel path":
+        row["wire_evidence"] = "local_route"
+    elif all(rate is not None and rate > 0 for rate in rates) and 0 not in deltas:
+        row["wire_evidence"] = "directional_phy_samples"
+    elif 0 in deltas or 0 in rates:
+        row["wire_evidence"] = "flat_or_incomplete_phy"
+    else:
+        row["wire_evidence"] = "unverified"
+    row["path"] = ("physical path verified by directional PHY samples"
+                   if row["wire_evidence"] == "directional_phy_samples" else
+                   "local kernel path" if row["wire_evidence"] == "local_route" else "wire path unverified")
+    return row
 
 
 def run_logged(argv: list[str], stdout: Path, stderr: Path) -> int:
     with stdout.open("wb") as out, stderr.open("wb") as err:
         return subprocess.run(argv, stdout=out, stderr=err, check=False).returncode
+
+
+@dataclass
+class PeerStatuses:
+    codes: dict[str, int | None]
+    error: str | None
+    interrupted: bool
+
+
+def peer_exit_code(proc: subprocess.Popen) -> int | None:
+    # Keep the leader's PID reserved until all signaling of its group has finished.
+    result = os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+    if result is None:
+        return None
+    return result.si_status if result.si_code == os.CLD_EXITED else -result.si_status
+
+
+def signal_peer(proc: subprocess.Popen, sig: int) -> None:
+    try:
+        os.killpg(proc.pid, sig)
+    except ProcessLookupError:
+        pass
+
+
+def run_ip_commands(commands: dict, directory: Path, prefix: str, timeout: int) -> PeerStatuses:
+    processes = {}
+    codes = dict.fromkeys(commands)
+    live = prefix == "perftest"
+    log_prefix = "" if live else "validation."
+    error = None
+    interrupted = False
+    deadline = time.monotonic() + timeout
+
+    def request_stop(_sig, _frame):
+        nonlocal interrupted
+        interrupted = True
+
+    with contextlib.ExitStack() as handlers:
+        # Defer interrupts until the new session leader is registered for cleanup.
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            handlers.callback(signal.signal, sig, signal.signal(sig, request_stop))
+        try:
+            for role, argv in commands.items():
+                if interrupted:
+                    break
+                role_dir = directory / role
+                with (role_dir / f"{log_prefix}stdout.log").open("wb") as out, \
+                        (role_dir / f"{log_prefix}stderr.log").open("wb") as err:
+                    # Start the server first. The native client retries the control handshake.
+                    processes[role] = subprocess.Popen(argv, stdout=out, stderr=err, start_new_session=True)
+            while not interrupted and time.monotonic() < deadline:
+                codes.update({role: peer_exit_code(proc) for role, proc in processes.items()})
+                if failures := [f"{role} exited {code}" for role, code in codes.items() if code]:
+                    error = f"{prefix} failed ({', '.join(failures)})"
+                    break
+                if all(code is not None for code in codes.values()):
+                    break
+                time.sleep(0.05)
+            else:
+                error = f"{prefix} timed out after {timeout} seconds"
+        except OSError as exc:
+            error = f"cannot start or supervise {role} {prefix}: {exc}"
+        finally:
+            try:
+                for proc in processes.values():
+                    signal_peer(proc, signal.SIGTERM)
+                grace = time.monotonic() + 2
+                while time.monotonic() < grace and any(peer_exit_code(proc) is None for proc in processes.values()):
+                    time.sleep(0.05)
+            finally:
+                # Stop remaining descendants even when their launcher has already exited.
+                for proc in processes.values():
+                    signal_peer(proc, signal.SIGKILL)
+                for role, proc in processes.items():
+                    try:
+                        codes[role] = proc.wait(timeout=2)
+                    except subprocess.TimeoutExpired:
+                        error = f"{error + '; ' if error else ''}could not reap {role} {prefix} process"
+    if interrupted:
+        error = "interrupted"
+    return PeerStatuses(codes, error, interrupted)
+
+
+def validate_ip_role(role: str, commands: dict, directory: Path) -> tuple[int | None, str | None]:
+    result = run_ip_commands({role: commands["validation_argv"]}, directory.parent,
+                             "validation", IP_VALIDATION_TIMEOUT)
+    if result.interrupted:
+        raise KeyboardInterrupt
+    output = directory / "validation.stdout.log"
+    if result.error:
+        return result.codes[role], result.error
+    if not output.read_bytes().strip():
+        return result.codes[role], "native validation produced no resolved YAML"
+    output.rename(directory / "configuration.yaml")
+    return result.codes[role], None
 
 
 def require_prepared_mtu(configuration: Path, attempt: dict, tx_port: str, rx_port: str) -> None:
@@ -385,7 +838,7 @@ def run_attempt(attempt: dict, directory: Path, tx_port: str, rx_port: str) -> d
     directory.mkdir()
     metadata = directory / "attempt.json"
     metadata.write_text(json_text(attempt | {"status": "started"}), encoding="utf-8")
-    row = {key: attempt[key] for key in ("attempt", "engine", "packet_size", "repetition", "queues")}
+    row = {key: attempt[key] for key in ("attempt", "transport", "engine", "packet_size", "repetition", "queues")}
     try:
         row["status"] = "validation_failed"
         validation_output = directory / "validation.stdout.log"
@@ -433,6 +886,67 @@ def run_attempt(attempt: dict, directory: Path, tx_port: str, rx_port: str) -> d
     return row
 
 
+def run_ip_attempt(attempt: dict, directory: Path, endpoints: dict) -> dict:
+    directory.mkdir()
+    metadata = directory / "attempt.json"
+    metadata.write_text(json_text(attempt | {"status": "started"}), encoding="utf-8")
+    row = {key: attempt[key] for key in ("attempt", "transport", "engine", "message_size", "repetition", "queues")}
+    port_evidence = {}
+    socket_routes = {}
+    try:
+        row["status"] = "validation_failed"
+        failures = []
+        for role, commands in attempt["roles"].items():
+            role_dir = directory / role
+            role_dir.mkdir()
+            code, error = validate_ip_role(role, commands, role_dir)
+            row[f"{role}_validation_exit_code"] = code
+            if error:
+                failures.append(f"{role}: {error}; see {role}/validation.stderr.log")
+        if failures:
+            row["error"] = "; ".join(failures)
+            return row
+
+        row["status"] = "preflight_failed"
+        port_evidence = discover_ip_ports(endpoints)
+        try:
+            require_prepared_ip_ports(port_evidence, attempt)
+            require_socket_routes(directory, attempt, port_evidence, socket_routes)
+        except (KeyError, OSError, TypeError, ValueError) as exc:
+            row["error"] = f"IP preflight failed: {exc}"
+            return row
+
+        row["status"] = "run_failed"
+        result = run_ip_commands({role: commands["perftest_argv"] for role, commands in attempt["roles"].items()},
+                                 directory, "perftest", attempt["timeout_seconds"])
+        row.update({f"{role}_perftest_exit_code": code for role, code in result.codes.items()})
+        if result.interrupted:
+            raise KeyboardInterrupt
+        if result.error:
+            row["error"] = f"{result.error}; see the peer stderr.log files"
+        reports = all((directory / role / "perftest.json").is_file() for role in attempt["roles"])
+        if result.error is None or reports:
+            try:
+                metrics = summarize_ip_reports(directory, attempt, port_evidence)
+                json_text(metrics)
+            except (AttributeError, KeyError, OSError, OverflowError, TypeError, ValueError) as exc:
+                row["error"] = f"{row['error']}; {exc}" if "error" in row else str(exc)
+                if result.error is None:
+                    row["status"] = "report_invalid"
+            else:
+                row.update(metrics)
+                if result.error is None:
+                    row["status"] = "completed"
+    except OSError as exc:
+        row["error"] = str(exc)
+    except KeyboardInterrupt:
+        row.update(status="interrupted", error="interrupted")
+    finally:
+        metadata.write_text(json_text(attempt | row | {"ports": port_evidence, "socket_routes": socket_routes}),
+                            encoding="utf-8")
+    return row
+
+
 def run_plan(plan: dict, output: Path) -> int:
     try:
         output.mkdir(parents=True)
@@ -446,7 +960,10 @@ def run_plan(plan: dict, output: Path) -> int:
         for attempt in plan["attempts"]:
             directory = output / attempt["attempt"]
             print(f"Running {attempt['attempt']}", file=sys.stderr, flush=True)
-            row = run_attempt(attempt, directory, plan["tx_port"], plan["rx_port"])
+            if "roles" in attempt:
+                row = run_ip_attempt(attempt, directory, plan["endpoints"])
+            else:
+                row = run_attempt(attempt, directory, plan["tx_port"], plan["rx_port"])
             writer.writerow(row)
             csv_out.flush()
             if row["status"] != "completed":
@@ -463,8 +980,12 @@ def main(argv: list[str] | None = None) -> int:
     try:
         launcher = launcher_argv(args)
         output = args.output_dir.resolve()
-        memory = (MemoryChoice(None, 0, "both memory layouts explicitly overridden")
-                  if args.tx_mr and args.rx_mr else detect_memory())
+        if args.tx_mr and args.rx_mr:
+            memory = MemoryChoice(None, 0, "both memory layouts explicitly overridden")
+        elif args.transport and "roce" not in args.transport:
+            memory = MemoryChoice("host", 0, "TCP and UDP use host memory")
+        else:
+            memory = detect_memory()
         print(f"Payload memory: {memory.reason}", file=sys.stderr, flush=True)
         plan = build_plan(args, launcher, output, memory)
         return dry_run(plan) if args.dry_run else run_plan(plan, output)

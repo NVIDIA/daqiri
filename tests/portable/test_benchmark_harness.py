@@ -3,11 +3,18 @@
 
 import csv
 import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
 from textwrap import dedent
 
 import pytest
 
 from scripts import run_benchmark_harness as harness
+
+ORIGINAL_READ_IP_ROUTE = harness.read_ip_route
 
 
 @pytest.fixture
@@ -342,3 +349,287 @@ def test_dpdk_pads_default_capacity_to_each_port_mtu(launcher, tmp_path, monkeyp
     ports = json.loads((output / "plan.json").read_text())["ports"]
     assert ports["tx"]["mtu"] == 1500
     assert ports["rx"]["mtu"] == 9000
+
+
+def ip_args(launcher, output, *transports):
+    return ["--perftest", str(launcher), "--output-dir", str(output), "--tx-port", "eth0", "--rx-port", "eth0",
+            "--tx-netns", "sender", "--rx-netns", "receiver", "--tx-address", "192.0.2.1",
+            "--rx-address", "192.0.2.2", *(flag for name in transports for flag in ("--transport", name))]
+
+
+@pytest.fixture
+def ip_peers(tmp_path, monkeypatch):
+    launcher = tmp_path / "peer.py"
+    launcher.touch()
+    calls = []
+
+    def inspect(endpoint, peer):
+        sender = endpoint["namespace"] == "sender"
+        return endpoint | {"mtu": 1500, "bdf": f"0000:01:00.{int(sender)}",
+                           "namespace_id": endpoint["namespace"], "route": {"dev": "eth0", "dst": peer}}
+
+    def route(endpoint, peer, *selectors):
+        return {"dev": "eth0", "dst": peer}
+
+    def run(commands, directory, prefix, timeout):
+        codes = dict.fromkeys(commands, 0)
+        calls.append(commands)
+        for role, argv in commands.items():
+            assert argv[:4] == ["ip", "netns", "exec", "sender" if role == "client" else "receiver"]
+            role_dir = directory / role
+            transport, = option_values(argv, "--transport")
+            size = int(option_values(argv, "--message-size")[0])
+            if prefix == "validation":
+                (role_dir / "validation.stderr.log").touch()
+                local_role, remote_role = ("client", "server") if role == "client" else ("server", "client")
+                queues = int(option_values(argv, "--queues")[0])
+                interfaces = [{"socket_config": {
+                    f"{direction}_addr": f"{transport}://{option_values(argv, f'--{peer}-address')[0]}:"
+                    f"{int(option_values(argv, f'--{peer}-port')[0]) + queue}"
+                    for direction, peer in (("local", local_role), ("remote", remote_role))}}
+                    for queue in range(queues)]
+                (role_dir / "validation.stdout.log").write_text(
+                    f"daqiri: {json.dumps({'cfg': {'interfaces': interfaces}})}\nperftest:\n  role: {role}\n")
+                continue
+            if size == 65:
+                codes[role] = 7 if role == "client" else -15
+                continue
+            measurements = [
+                {"kind": kind, "queue": 0, "direction": "client->server", "seconds": seconds,
+                 "packets": packets, "bytes": packets * size, "errors": 0,
+                 "gbps": packets * size * 8 / (seconds * 1e9), "messages_per_second": packets / seconds,
+                 "drain_packets": 0, "drain_bytes": 0}
+                for kind, packets, seconds in (("submitted", 100, 3), ("received", 90, 2.5))
+            ]
+            if size == 67 and role == "client":
+                measurements[0]["errors"] = 1
+            counters = [{"endpoint_roles": [peer], "phy_packet_delta": {f"{direction}_packets_phy": 3},
+                         "stable_gbps_samples": {f"{direction}_bytes_phy": [10, 12]} if size != 68 else {}}
+                        for peer, direction in (("server", "rx"), ("client", "tx"))]
+            participants = [{"role": peer, "daqiri_version": "test-2026", "interfaces": {peer: "eth0"}}
+                            for peer in ("server", "client")]
+            if role == "client":
+                measurements.reverse()
+                counters.reverse()
+                participants.reverse()
+            report = {"role": role, "engine": "ibverbs" if transport == "roce" else "socket",
+                      "settings": {"transport": transport},
+                      "cases": [{"size": size, "size_kind": "message", "measurements": measurements,
+                                 "path": "physical path verified by directional PHY counters",
+                                 "counters": counters, "participants": participants}]}
+            (role_dir / "perftest.json").write_text(json.dumps(report))
+        return harness.PeerStatuses(codes, "perftest failed" if any(codes.values()) else None, False)
+
+    monkeypatch.setattr(harness, "inspect_ip_port", inspect)
+    monkeypatch.setattr(harness, "read_ip_route", route)
+    monkeypatch.setattr(harness, "run_ip_commands", run)
+    return launcher, calls
+
+
+@pytest.mark.parametrize("memory", ["host_pinned", "device"])
+def test_ip_dry_run_uses_transport_memory_and_role_controls(ip_peers, tmp_path, monkeypatch, capsys, memory):
+    launcher, calls = ip_peers
+    output = tmp_path / "results"
+    monkeypatch.setattr(harness, "detect_memory", lambda: harness.MemoryChoice(memory, 1, "test"))
+    args = ip_args(launcher, output, "roce", "tcp", "udp") + [
+        "--message-size", "1200", "--dry-run", "--tx-app-cores", "4", "--rx-app-cores", "5",
+        "--tx-cores", "6", "--rx-cores", "7", "--rx-depth", "64", "--tx-depth", "256",
+        "--control-port", "22222", "--client-port", "21000", "--server-port", "22000", "--peer-timeout", "8",
+    ]
+    assert harness.main(args) == 0
+    assert not output.exists()
+    assert [next(iter(call)) for call in calls] == ["server", "client"] * 3
+    for call in calls:
+        (role, argv), = call.items()
+        assert "--dry-run" in argv and "--json" not in argv
+        assert option_values(argv, "--message-size") == ["1200"]
+        assert option_values(argv, "--control") == ["192.0.2.2:22222"]
+        assert option_values(argv, "--client-port") == ["21000"]
+        assert option_values(argv, "--server-port") == ["22000"]
+        assert option_values(argv, "--peer-timeout") == ["8"]
+        assert option_values(argv, "--app-cores") == ["4" if role == "client" else "5"]
+        if option_values(argv, "--transport") == ["roce"]:
+            assert option_values(argv, "--tx-mr") == [f"{memory}:1200:4096:1"]
+            assert option_values(argv, "--rx-mr") == [f"{memory}:1200:4096:1"]
+            assert option_values(argv, "--rx-depth") == ["64"]
+            assert option_values(argv, "--tx-depth") == ["256"]
+            assert option_values(argv, "--tx-cores") == (["6"] if role == "client" else [])
+            assert option_values(argv, "--rx-poll") == (["indirect"] if role == "server" else [])
+        else:
+            assert all(flag not in argv for flag in ("--tx-mr", "--rx-mr", "--rx-depth", "--tx-depth", "--tx-cores"))
+        assert option_values(argv, "--rx-cores") == (["7"] if role == "server" else [])
+    assert "server validated YAML" in capsys.readouterr().out
+
+
+def test_ip_reports_preserve_roles_status_and_wire_evidence(ip_peers, tmp_path, monkeypatch):
+    launcher, calls = ip_peers
+    output = tmp_path / "results"
+    monkeypatch.setattr(harness, "detect_memory", lambda: pytest.fail("TCP/UDP should skip CUDA detection"))
+    args = ip_args(launcher, output, "tcp", "udp")
+    for size in (65, 67, 68, 4096):
+        args += ["--message-size", str(size)]
+    assert harness.main(args) == 1
+    with (output / "summary.csv").open(newline="") as stream:
+        rows = {(row["transport"], int(row["message_size"])): row for row in csv.DictReader(stream)}
+    failure_row = rows["tcp", 65]
+    assert failure_row["status"] == "run_failed"
+    assert failure_row["server_perftest_exit_code"] == "-15"
+    assert failure_row["client_perftest_exit_code"] == "7"
+    assert rows["tcp", 67]["status"] == "report_invalid"
+    assert "disagree on measurements" in rows["tcp", 67]["error"]
+    assert rows["tcp", 68]["status"] == "completed"
+    assert rows["tcp", 68]["tx_phy_packets_delta"] == "3"
+    assert rows["tcp", 68]["wire_evidence"] == "unverified"
+    assert rows["tcp", 68]["path"] == "wire path unverified"
+    assert rows["udp", 4096]["status"] == "preflight_failed"
+    assert "1472 bytes" in rows["udp", 4096]["error"]
+    assert rows["udp", 4096]["client_validation_exit_code"] == "0"
+    assert not (output / "udp-4096B-r001/client/perftest.json").exists()
+    assert len([call for call in calls if len(call) == 2]) == 7
+    assert all(list(call) == ["server", "client"] for call in calls if len(call) == 2)
+    result = rows["tcp", 4096]
+    assert result["status"] == "completed"
+    assert result["wire_evidence"] == "directional_phy_samples"
+    assert result["packet_size"] == result["measurement_seconds"] == ""
+    assert result["tx_packets"] == "100" and result["rx_packets"] == "90"
+    assert result["tx_measurement_seconds"] == "3" and result["rx_measurement_seconds"] == "2.5"
+    attempt = output / "tcp-4096B-r001"
+    for role in ("server", "client"):
+        assert f"role: {role}" in (attempt / role / "configuration.yaml").read_text()
+        assert json.loads((attempt / role / "perftest.json").read_text())["role"] == role
+    assert json.loads((attempt / "attempt.json").read_text())["ports"]["tx"]["bdf"] == "0000:01:00.1"
+
+
+@pytest.mark.parametrize("route", [{"dev": "lo", "type": "local"}, {"dev": "eth1", "gateway": "192.0.2.12"}])
+def test_ip_inspection_rejects_loopback_and_gateway_route(monkeypatch, route):
+    replies = ["net:[123]", "/sys/bus/pci/devices/0000:01:00.1",
+               json.dumps([{"link_type": "ether", "flags": ["UP", "LOWER_UP"], "mtu": 9000,
+                            "addr_info": [{"local": "192.0.2.1"}]}]), json.dumps([route])]
+
+    def run(argv, **kwargs):
+        assert argv[:4] == ["ip", "netns", "exec", "sender"]
+        return subprocess.CompletedProcess(argv, 0, replies.pop(0), "")
+
+    monkeypatch.setattr(harness.subprocess, "run", run)
+    with pytest.raises(ValueError, match="expected a direct route"):
+        harness.inspect_ip_port({"namespace": "sender", "netdev": "eth1", "address": "192.0.2.1"}, "192.0.2.2")
+
+
+def test_ip_preflight_rejects_two_functions_on_the_same_physical_port():
+    ports = {direction: {"namespace": direction, "namespace_id": direction, "netdev": "eth0",
+                         "bdf": f"0000:01:00.{index}", "phys_switch_id": "abc", "phys_port_name": "p0"}
+             for index, direction in enumerate(("tx", "rx"))}
+    with pytest.raises(ValueError, match="same physical port"):
+        harness.require_prepared_ip_ports(ports, {"transport": "tcp"})
+
+
+def test_ip_policy_routing_checks_each_native_tcp_tuple(ip_peers, tmp_path, monkeypatch):
+    launcher, calls = ip_peers
+    output = tmp_path / "results"
+    route_queries = []
+
+    def policy_route(argv, **kwargs):
+        assert argv[:3] == ["ip", "netns", "exec"]
+        namespace = argv[3]
+        *_, peer, _, local, protocol_key, transport, sport_key, sport, dport_key, dport = argv
+        assert (protocol_key, transport, sport_key, dport_key) == ("ipproto", "tcp", "sport", "dport")
+        route_queries.append((namespace, local, peer, sport, dport))
+        route = {"dev": "lo" if sport == "21001" else "eth0", "dst": peer}
+        return subprocess.CompletedProcess(argv, 0, json.dumps([route]), "")
+
+    monkeypatch.setattr(harness, "read_ip_route", ORIGINAL_READ_IP_ROUTE)
+    monkeypatch.setattr(harness.subprocess, "run", policy_route)
+    assert harness.main(ip_args(launcher, output, "tcp") + [
+        "--queues", "2", "--client-port", "21000", "--server-port", "22000",
+    ]) == 1
+    assert route_queries == [
+        ("receiver", "192.0.2.2", "192.0.2.1", "22000", "21000"),
+        ("receiver", "192.0.2.2", "192.0.2.1", "22001", "21001"),
+        ("sender", "192.0.2.1", "192.0.2.2", "21000", "22000"),
+        ("sender", "192.0.2.1", "192.0.2.2", "21001", "22001"),
+    ]
+    assert len(calls) == 2  # Only server and client native validation.
+    record = json.loads((output / "tcp-1024B-r001/attempt.json").read_text())
+    assert record["status"] == "preflight_failed"
+    assert "client queue 1 (192.0.2.1:21001 to 192.0.2.2:22001)" in record["error"]
+    assert record["ports"]["tx"]["route"]["dev"] == "eth0"
+    assert record["socket_routes"]["client"][1]["route"]["dev"] == "lo"
+
+
+def test_udp_route_mtu_caps_payload_with_jumbo_netdev(ip_peers, tmp_path, monkeypatch):
+    launcher, calls = ip_peers
+    output = tmp_path / "results"
+    inspect = harness.inspect_ip_port
+    monkeypatch.setattr(harness, "inspect_ip_port", lambda *args: inspect(*args) | {"mtu": 9000})
+    monkeypatch.setattr(harness, "read_ip_route", lambda *args: {"dev": "eth0", "metrics": [{"mtu": 1500}]})
+    assert harness.main(ip_args(launcher, output, "udp") + ["--message-size", "4096"]) == 1
+    assert len(calls) == 2
+    record = json.loads((output / "udp-4096B-r001/attempt.json").read_text())
+    assert record["status"] == "preflight_failed"
+    assert "path MTU 1500 (netdev MTU 9000)" in record["error"]
+    assert "1472 bytes" in record["error"]
+    assert record["socket_routes"]["server"][0]["route"]["metrics"] == [{"mtu": 1500}]
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="exercises Linux process groups")
+@pytest.mark.parametrize("mode", ["complete", "failed", "timeout", "interrupt"])
+def test_ip_supervisor_cleans_up_descendants(tmp_path, mode):
+    (tmp_path / "server").mkdir()
+    (tmp_path / "client").mkdir()
+    pid_file = tmp_path / "worker.pid"
+    server = dedent(f'''\
+        import os, pathlib, signal, subprocess, sys, time
+        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+        pathlib.Path({str(pid_file)!r}).write_text(str(child.pid))
+    ''')
+    if mode == "interrupt":
+        server += "os.kill(os.getppid(), signal.SIGINT)\n"
+    if mode in ("interrupt", "timeout"):
+        server += "time.sleep(30)\n"
+    exit_code = 7 if mode == "failed" else 0
+    client = dedent(f'''\
+        import pathlib, sys, time
+        while not pathlib.Path({str(pid_file)!r}).exists(): time.sleep(0.01)
+        sys.exit({exit_code})
+    ''')
+    result = harness.run_ip_commands({"server": [sys.executable, "-c", server],
+                                      "client": [sys.executable, "-c", client]}, tmp_path, "perftest",
+                                     1 if mode == "timeout" else 3)
+    assert result.interrupted == (mode == "interrupt")
+    if mode != "interrupt":
+        assert result.codes["client"] == exit_code
+    if mode == "complete":
+        assert result.codes["server"] == 0
+        assert result.error is None
+    else:
+        assert {"failed": "client exited 7", "timeout": "timed out", "interrupt": "interrupted"}[mode] in result.error
+    pid = int(pid_file.read_text())
+    status = Path(f"/proc/{pid}/stat")
+
+    def still_live():
+        try:
+            return not status.read_text().split(") ", 1)[1].startswith("Z ")
+        except FileNotFoundError:
+            return False
+
+    try:
+        deadline = time.monotonic() + 1
+        while time.monotonic() < deadline:
+            if not still_live():
+                break
+            time.sleep(0.02)
+        else:
+            pytest.fail("worker remained live after its launcher exited")
+    finally:
+        if still_live():
+            os.kill(pid, 9)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="exercises Linux process groups")
+def test_ip_supervisor_stops_server_if_the_client_cannot_launch(tmp_path):
+    (tmp_path / "server").mkdir()
+    (tmp_path / "client").mkdir()
+    status = harness.run_ip_commands({"server": [sys.executable, "-c", "import time; time.sleep(30)"],
+                                      "client": [str(tmp_path / "missing")]}, tmp_path, "perftest", 4)
+    assert "cannot start or supervise client" in status.error
+    assert status.codes == {"server": -15, "client": None}
