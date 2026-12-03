@@ -1,4 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ */
 /* Included at the end of ether_linux.c, allowing reuse of its hardware control
  * helpers without exporting driver internals as a second kernel ABI. */
 #include "mgbe_pmd_uapi.h"

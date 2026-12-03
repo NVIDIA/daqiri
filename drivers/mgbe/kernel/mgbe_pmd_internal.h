@@ -1,4 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ */
 #ifndef MGBE_PMD_INTERNAL_H
 #define MGBE_PMD_INTERNAL_H
 struct ether_priv_data;
