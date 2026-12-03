@@ -504,10 +504,12 @@ def test_ip_reports_preserve_roles_status_and_wire_evidence(ip_peers, tmp_path, 
 def test_ip_inspection_rejects_loopback_and_gateway_route(monkeypatch, route):
     replies = ["net:[123]", "/sys/bus/pci/devices/0000:01:00.1",
                json.dumps([{"link_type": "ether", "flags": ["UP", "LOWER_UP"], "mtu": 9000,
-                            "addr_info": [{"local": "192.0.2.1"}]}]), json.dumps([route])]
+                            "addr_info": [{"family": "inet", "local": "192.0.2.1"}]}]), json.dumps([route])]
 
     def run(argv, **kwargs):
         assert argv[:4] == ["ip", "netns", "exec", "sender"]
+        if "address" in argv:
+            assert argv[4:] == ["ip", "-j", "address", "show", "dev", "eth1"]
         return subprocess.CompletedProcess(argv, 0, replies.pop(0), "")
 
     monkeypatch.setattr(harness.subprocess, "run", run)

@@ -320,12 +320,14 @@ def inspect_ip_port(endpoint: dict, peer: str) -> dict:
 
     namespace_id = read("readlink", "/proc/self/ns/net")
     bdf = Path(read("readlink", "-e", f"/sys/class/net/{name}/device")).name
-    link, = json.loads(read("ip", "-j", "-4", "address", "show", "dev", name))
+    # A family-filtered ip address dump omits link_type on some iproute2 builds.
+    link, = json.loads(read("ip", "-j", "address", "show", "dev", name))
     if not perftest.BDF.fullmatch(bdf) or link.get("link_type") != "ether":
         raise ValueError(f"{name} must be a PCI-backed Ethernet interface")
     if not {"UP", "LOWER_UP"}.issubset(link.get("flags", ())):
         raise ValueError(f"{name} must be up with carrier")
-    if not any(info.get("local") == address for info in link.get("addr_info", ())):
+    if not any(info.get("family") == "inet" and info.get("local") == address
+               for info in link.get("addr_info", ())):
         raise ValueError(f"{address} is not assigned to {name}")
     route = read_ip_route(endpoint, peer)
     require_direct_route(endpoint, peer, route)
