@@ -34,7 +34,7 @@
     },
     {
       "id": "commit-title-format",
-      "rule": "Commit titles must use imperative mood and be prefixed with the GitHub issue number, e.g. `#123 - Add X`. PRs without an associated approved issue should be flagged. See CONTRIBUTING.md 'Coding Guidelines'.",
+      "rule": "Commit titles must use imperative mood and be prefixed with a square-bracketed GitHub issue reference, e.g. `[#123] - Add X`. PRs without an associated approved issue should be flagged. See CONTRIBUTING.md 'Coding Guidelines'.",
       "severity": "medium"
     },
     {

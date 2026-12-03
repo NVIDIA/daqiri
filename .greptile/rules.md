@@ -121,7 +121,7 @@ findings. Greptile should catch them so a human reviewer doesn't have to.
   flagging this early saves a round trip.
 
 - **Commit title format.** Imperative mood, prefixed with the GitHub issue
-  number: `#<Issue Number> - <Title>` (e.g. `#42 - Add socket TCP engine`).
+  number: `[#<Issue Number>] - <Title>` (e.g. `[#42] - Add socket TCP engine`).
   An issue must exist and be approved before coding starts; PRs without a
   referenced issue should be flagged.
 
