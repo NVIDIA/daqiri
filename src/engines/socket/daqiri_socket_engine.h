@@ -143,6 +143,7 @@ class SocketEngine : public Engine {
     size_t queued_packets = 0;
     size_t reserved_packets = 0;
     std::mutex mutex;
+    bool end_of_stream = false;  // Runtime TCP only, guarded by mutex.
     std::condition_variable capacity_cv;
     std::queue<BurstParams*> bursts;
   };

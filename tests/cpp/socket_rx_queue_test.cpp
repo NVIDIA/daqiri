@@ -36,6 +36,23 @@ namespace daqiri {
 
 class SocketEngineQueueTestPeer {
  public:
+  static bool finish_runtime_tcp_send(uintptr_t id) {
+    auto& engine = static_cast<SocketEngine&>(EngineFactory::get_active_engine());
+    const auto socket = engine.find_runtime_socket(id);
+    return socket && socket->tcp && ::shutdown(socket->fd, SHUT_WR) == 0;
+  }
+
+  static bool runtime_tcp_has_queued_data_at_eof(uintptr_t id) {
+    auto& engine = static_cast<SocketEngine&>(EngineFactory::get_active_engine());
+    const auto socket = engine.find_runtime_socket(id);
+    if (!socket || !socket->tcp) {
+      return false;
+    }
+    const auto& queue = socket->tcp->rx_queue;
+    std::lock_guard<std::mutex> lock(queue->mutex);
+    return queue->end_of_stream && queue->queued_packets != 0;
+  }
+
   static bool runtime_udp_queue_full(uintptr_t id) {
     auto& engine = static_cast<SocketEngine&>(EngineFactory::get_active_engine());
     const auto socket = engine.find_runtime_socket(id);
@@ -562,6 +579,41 @@ bool runtime_tcp_lifecycle() {
          client == 0 && source_port == 0;
 }
 
+bool runtime_tcp_receive_eof() {
+  if (daqiri_init_from_yaml_string(deferred_config("tcp")) != Status::SUCCESS) {
+    return false;
+  }
+  const ShutdownOnExit cleanup;
+  uintptr_t listener = 0, client = 0, accepted = 0;
+  uint16_t listen_port = 0, client_port = 0;
+  BurstParams* burst = nullptr;
+  if (socket_listen_tcp("", 0, &listener, &listen_port) != Status::SUCCESS ||
+      socket_connect_tcp("127.0.0.1", listen_port, "", 0, &client, &client_port) !=
+          Status::SUCCESS ||
+      !wait_until([&] { return socket_accept_tcp(listener, &accepted) == Status::SUCCESS; }) ||
+      get_rx_burst(&burst, accepted, false) != Status::NULL_PTR || burst != nullptr ||
+      !send_byte(client, 'a') || !SocketEngineQueueTestPeer::finish_runtime_tcp_send(client) ||
+      !wait_until([&] {
+        return SocketEngineQueueTestPeer::runtime_tcp_has_queued_data_at_eof(accepted);
+      })) {
+    return false;
+  }
+
+  // The profile queue has no receive backlog for this runtime connection.
+  uint16_t profile_port = 0, profile_queue = 0;
+  if (socket_get_port_queue(accepted, &profile_port, &profile_queue) != Status::SUCCESS ||
+      get_rx_burst(&burst, profile_port, profile_queue) != Status::NULL_PTR || burst != nullptr ||
+      !contains_byte(receive_burst(accepted), accepted, 'a')) {
+    return false;
+  }
+
+  return get_rx_burst(&burst, accepted, false) == Status::END_OF_STREAM && burst == nullptr &&
+         get_rx_burst(&burst, accepted, false) == Status::END_OF_STREAM && burst == nullptr &&
+         send_byte(accepted, 'b') && contains_byte(receive_burst(client), client, 'b') &&
+         socket_close(accepted) == Status::SUCCESS && socket_close(client) == Status::SUCCESS &&
+         socket_close(listener) == Status::SUCCESS;
+}
+
 }  // namespace
 
 int main() {
@@ -627,6 +679,10 @@ int main() {
   }
   if (!runtime_tcp_lifecycle()) {
     std::cerr << "Runtime TCP bind, accept, traffic, or listener close failed\n";
+    return 1;
+  }
+  if (!runtime_tcp_receive_eof()) {
+    std::cerr << "Runtime TCP EOF did not follow queued data or preserve replies\n";
     return 1;
   }
   return 0;

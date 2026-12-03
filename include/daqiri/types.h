@@ -94,6 +94,7 @@ enum class Status {
   INTERNAL_ERROR,
   RESOURCE_IN_USE,
   ALREADY_EXISTS,
+  END_OF_STREAM,
 };
 
 // A timestamp request outlives the TX burst metadata consumed by send_tx_burst.

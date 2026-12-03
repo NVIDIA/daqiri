@@ -1365,7 +1365,16 @@ listener closes.
 socket only from the selected peer.
 
 Use `get_rx_burst(&burst, conn_id, false)` to receive from a runtime data
-socket. Set the destination with `set_connection_id(burst, conn_id)` before
+socket. For runtime handles, `socket_get_port_queue()` returns the deferred
+profile's port and queue IDs. Each runtime socket's receive backlog is polled
+by connection ID.
+
+When the peer closes its TCP send side, DAQIRI delivers all queued receive
+bursts and then returns `END_OF_STREAM` with a null burst. An idle connection
+returns `NULL_PTR`. Use `send_tx_burst()` to send any remaining replies after
+receive EOF, then release the handle with `socket_close()`.
+
+Set the destination with `set_connection_id(burst, conn_id)` before
 allocating TX packet buffers with `get_tx_packet_burst()` and submitting with
 `send_tx_burst()`. Without a configured peer, UDP replies go to the most
 recently received datagram's sender. Closing a socket discards bursts waiting
@@ -1420,7 +1429,7 @@ full ownership model.
 | `flush_port_queue(port, queue)` | Drain stale packets from a port queue. |
 | `socket_connect_to_server(server_addr, server_port, &conn_id)` | Connect a socket client to a server. |
 | `socket_connect_to_server(server_addr, server_port, src_addr, &conn_id)` | Connect a socket client using an explicit source address. |
-| `socket_get_port_queue(conn_id, &port, &queue)` | Resolve a socket connection to port/queue routing. |
+| `socket_get_port_queue(conn_id, &port, &queue)` | Return port and queue IDs. For runtime handles, these are profile IDs and receive polling uses `conn_id`. |
 | `socket_get_server_conn_id(server_addr, server_port, &conn_id)` | Look up a server-side socket connection ID. |
 | `socket_setsockopt(conn_id, level, optname, optval, optlen)` | Apply a Linux `setsockopt` option to an existing TCP/UDP socket connection. |
 | `rdma_connect_to_server(server_addr, server_port, &conn_id)` | Connect an RDMA client to a server. |
@@ -1447,3 +1456,4 @@ All functions that can fail return `daqiri::Status`:
 | `INTERNAL_ERROR` | Internal error in the engine |
 | `RESOURCE_IN_USE` | A queue or memory region still has a live dependency or outstanding ownership |
 | `ALREADY_EXISTS` | A runtime resource already uses the requested name or queue ID |
+| `END_OF_STREAM` | A runtime TCP peer closed its send side and queued RX bursts have been delivered |

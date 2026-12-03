@@ -317,6 +317,8 @@ const char *status_to_string(Status status) {
     return "RESOURCE_IN_USE";
   case Status::ALREADY_EXISTS:
     return "ALREADY_EXISTS";
+  case Status::END_OF_STREAM:
+    return "END_OF_STREAM";
   }
   return "UNKNOWN";
 }
@@ -501,7 +503,8 @@ void bind_enums(py::module_ &m) {
       .value("CONNECT_FAILURE", Status::CONNECT_FAILURE)
       .value("INTERNAL_ERROR", Status::INTERNAL_ERROR)
       .value("RESOURCE_IN_USE", Status::RESOURCE_IN_USE)
-      .value("ALREADY_EXISTS", Status::ALREADY_EXISTS);
+      .value("ALREADY_EXISTS", Status::ALREADY_EXISTS)
+      .value("END_OF_STREAM", Status::END_OF_STREAM);
 
   py::enum_<RDMAOpCode>(m, "RDMAOpCode")
       .value("CONNECT", RDMAOpCode::CONNECT)

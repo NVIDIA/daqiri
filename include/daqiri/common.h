@@ -1184,6 +1184,9 @@ Status get_rx_burst(BurstParams **burst);
  * connection
  * @param server True if server, false if client. Used to determine which ring
  * to dequeue from.
+ * @return Runtime TCP returns END_OF_STREAM with a null burst after the peer
+ * closes its send side and queued data has been delivered. The connection can
+ * still transmit until it is closed with socket_close().
  */
 Status get_rx_burst(BurstParams **burst, uintptr_t conn_id, bool server);
 
@@ -1288,6 +1291,8 @@ Status socket_connect_to_server(const std::string &server_addr,
                                 uint16_t server_port,
                                 const std::string &src_addr,
                                 uintptr_t *conn_id);
+// For a runtime data socket, these IDs identify its profile. Poll receive
+// bursts with get_rx_burst(burst, conn_id, false).
 Status socket_get_port_queue(uintptr_t conn_id, uint16_t *port,
                              uint16_t *queue);
 Status socket_get_server_conn_id(const std::string &server_addr,

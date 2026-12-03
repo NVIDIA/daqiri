@@ -730,7 +730,7 @@ Status SocketEngine::pop_rx_burst(const std::shared_ptr<RxQueueState>& qstate, B
   std::unique_lock<std::mutex> lock(qstate->mutex);
   if (qstate->bursts.empty()) {
     *burst = nullptr;
-    return Status::NULL_PTR;
+    return qstate->end_of_stream ? Status::END_OF_STREAM : Status::NULL_PTR;
   }
 
   *burst = qstate->bursts.front();
@@ -1579,13 +1579,17 @@ void SocketEngine::tcp_rx_loop(std::shared_ptr<ConnectionState> conn) {
     return;
   }
 
+  bool received_fin = false;
   while (running_.load() && conn->running.load()) {
     // Wait for data without consuming it or reserving shared queue capacity.
     // Otherwise an idle peer could reserve the last slot while blocked in
     // recv(), preventing active peers on the same endpoint from making progress.
     uint8_t marker = 0;
     const ssize_t ready = ::recv(conn->fd, &marker, sizeof(marker), MSG_PEEK);
-    if (ready == 0) { break; }
+    if (ready == 0) {
+      received_fin = true;
+      break;
+    }
     if (ready < 0) {
       if (errno == EINTR) { continue; }
       if (!running_.load()) { break; }
@@ -1603,6 +1607,7 @@ void SocketEngine::tcp_rx_loop(std::shared_ptr<ConnectionState> conn) {
     const ssize_t rx = ::recv(conn->fd, tmp.data(), tmp.size(), 0);
     if (rx == 0) {
       cancel_rx_packet_reservation(conn->rx_queue, reserved_packets);
+      received_fin = true;
       break;
     }
     if (rx < 0) {
@@ -1633,6 +1638,11 @@ void SocketEngine::tcp_rx_loop(std::shared_ptr<ConnectionState> conn) {
     metrics::add_rx(conn->rx_metrics, 1, static_cast<uint64_t>(rx));
   }
 
+  if (received_fin && conn->runtime_managed) {
+    std::lock_guard<std::mutex> lock(conn->rx_queue->mutex);
+    // Local teardown also wakes recv(). Publish EOF only while RX remains active.
+    conn->rx_queue->end_of_stream = running_.load() && conn->running.load();
+  }
   conn->running.store(false);
   if (!conn->runtime_managed) {
     close_fd(conn->fd);
