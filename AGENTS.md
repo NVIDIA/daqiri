@@ -218,7 +218,7 @@ The page scopes and conditional mapping live in `.claude/rules/docs-sync.md`. Th
 
 From `CONTRIBUTING.md`:
 - **DCO sign-off required** — every commit must have `Signed-off-by:` (use `git commit -s`). Unsigned commits will be rejected.
-- Commit titles in imperative mood, prefixed with the GitHub issue number: `#<Issue Number> - <Title>`.
+- Commit titles in imperative mood, prefixed with the GitHub issue number: `[#<Issue Number>] - <Title>`.
 - An issue must exist and be approved before coding.
 - Prefer toggling features via new CMake options (with backward-compatible defaults) rather than wrapping entire files in `#if` guards. Use `#if` only for minor in-file changes.
 - Keep PRs narrowly scoped — one concern per PR, dependencies noted in the description.
