@@ -113,6 +113,38 @@ def option_values(command, option):
     return [command[index + 1] for index, value in enumerate(command) if value == option]
 
 
+def fake_latency_results(argv, role, transport, size, participants):
+    samples = int(option_values(argv, "--samples")[0])
+    queues = int(option_values(argv, "--queues")[0])
+    software = {"samples": samples - 1, "min_ns": 10, "median_ns": 12.5,
+                "p95_ns": 16, "p99_ns": 18, "max_ns": 20}
+    hardware = {"samples": samples - 1, "min_ns": -9, "median_ns": -3.5,
+                "p95_ns": -2, "p99_ns": 0, "max_ns": 3}
+    measurements = [{"direction": "client->server", "queue": queue, "timeouts": 1,
+                     "software_method": "tx_submit_to_rx_delivery" if transport == "raw" else "application_rtt",
+                     "software": software, "hardware_method": "rx_hw_minus_tx_cqe" if queue == 0 else None,
+                     "hardware": hardware if queue == 0 else {"samples": 0}} for queue in range(queues)]
+    if size == 67 and role == "client":
+        measurements[0]["software"] = software | {"max_ns": 21}
+    if size == 67 and role == "local":
+        measurements[0]["timeouts"] = 0
+    settings = {"test": "lat", "transport": transport, "queues": queues, "samples": samples,
+                "warmup_samples": int(option_values(argv, "--warmup-samples")[0]), "bidirectional": False}
+    case = {"size": size, "size_kind": "packet" if transport == "raw" else "message", "path": None,
+            "measurements": measurements, "counters": [], "participants": participants}
+    if transport == "raw":
+        case["frame_size"] = size
+    if role == "client":
+        measurements.reverse()
+        participants.reverse()
+    engine = option_values(argv, "--engine") or ["ibverbs" if transport == "roce" else "socket"]
+    Path(option_values(argv, "--json")[0]).write_text(json.dumps({
+        "settings": settings, "role": role, "engine": engine[0], "cases": [case],
+    }))
+    Path(option_values(argv, "--samples-csv")[0]).write_text("size,direction,queue,software_ns\n"
+                                                            f"{size},client->server,0,10\n")
+
+
 def test_dry_run_validates_each_matrix_cell_without_creating_output(launcher, tmp_path, monkeypatch, capsys):
     fake, trace = launcher
     output = tmp_path / "results with spaces"
@@ -133,6 +165,7 @@ def test_dry_run_validates_each_matrix_cell_without_creating_output(launcher, tm
     for call in calls:
         assert call[:7] == ["bw", "--transport", "raw", "--topology", "same-host", "--role", "local"]
         assert "--dry-run" in call and "--json" not in call
+        assert "--samples" not in call and "--samples-csv" not in call
         assert option_values(call, "--client-interface") == ["enp1s0f0"]
         assert option_values(call, "--server-interface") == ["0000:01:00.1"]
         assert option_values(call, "--master-core") == ["0"]
@@ -234,6 +267,7 @@ def test_attempts_preserve_validation_traffic_failures_and_results(launcher, tmp
     for size in (64, 65, 66, 67, 68, 70, 71, 69):
         args += ["--packet-size", str(size)]
     assert harness.main(args) == 1
+    assert not (output / "latency.csv").exists()
     with (output / "summary.csv").open(newline="") as stream:
         rows = list(csv.DictReader(stream))
     assert [row["status"] for row in rows] == [
@@ -280,6 +314,78 @@ def test_attempts_preserve_validation_traffic_failures_and_results(launcher, tmp
     assert len(calls.splitlines()) == 15
     assert harness.main(args) == 1
     assert trace.read_text() == calls
+
+
+def test_latency_raw_matrix_validates_each_size_and_repetition(launcher, tmp_path, monkeypatch, capsys):
+    fake, trace = launcher
+    output = tmp_path / "results"
+    monkeypatch.setattr(harness, "detect_memory", lambda: harness.MemoryChoice("host_pinned", 0, "Spark"))
+    assert harness.main(harness_args(fake, output) + [
+        "--test", "lat", "--engine", "dpdk", "--packet-size", "64", "--packet-size", "1024", "--repeats", "2",
+        "--tx-poll", "indirect", "--rx-cores", "4", "--realtime-priority", "80", "--dry-run",
+    ]) == 0
+    assert not output.exists()
+    plan, _ = json.JSONDecoder().raw_decode(capsys.readouterr().out)
+    assert plan["test"] == "latency"
+    assert plan["timeout"] == 5
+    assert "seconds" not in plan
+    calls = [json.loads(line) for line in trace.read_text().splitlines()]
+    assert len(calls) == 8
+    assert [entry["attempt"] for entry in plan["attempts"]] == [
+        f"{engine}-{size}B-r{repeat:03}" for engine in ("ibverbs", "dpdk")
+        for size in (64, 1024) for repeat in (1, 2)
+    ]
+    for call, attempt in zip(calls, plan["attempts"]):
+        assert call[0] == "lat"
+        assert option_values(call, "--batch-size") == ["1"]
+        assert option_values(call, "--samples") == ["10000"]
+        assert option_values(call, "--warmup-samples") == ["1000"]
+        assert option_values(call, "--realtime-priority") == ["80"]
+        assert option_values(call, "--tx-poll") == option_values(call, "--rx-poll") == ["indirect"]
+        assert "--seconds" not in call and "--samples-csv" not in call
+        assert option_values(attempt["perftest_argv"], "--samples-csv") == [
+            str(output / attempt["attempt"] / "samples.csv")
+        ]
+
+
+def test_latency_raw_attempts_preserve_methods_and_status(launcher, tmp_path, monkeypatch):
+    fake, _ = launcher
+    output = tmp_path / "results"
+    original = harness.run_logged
+    monkeypatch.setattr(harness, "detect_memory", lambda: harness.MemoryChoice(None, 0, "unknown GPU"))
+
+    def run(argv, stdout, stderr):
+        if "--dry-run" in argv:
+            return original(argv, stdout, stderr)
+        size = int(option_values(argv, "--packet-size")[0])
+        assert "--tx-poll" not in argv and "--rx-poll" not in argv
+        stdout.touch()
+        stderr.touch()
+        if size == 66:
+            return 6
+        fake_latency_results(argv, "local", "raw", size, [{"daqiri_version": "test-2026"}])
+        return 0
+
+    monkeypatch.setattr(harness, "run_logged", run)
+    args = harness_args(fake, output) + ["--test", "lat", "--samples", "5", "--warmup-samples", "0", "--queues", "2"]
+    for size in (64, 65, 66, 67):
+        args += ["--packet-size", str(size)]
+    assert harness.main(args) == 1
+    with (output / "summary.csv").open(newline="") as stream:
+        rows = list(csv.DictReader(stream))
+    assert [row["status"] for row in rows] == ["completed", "validation_failed", "run_failed", "report_invalid"]
+    assert rows[0]["wire_evidence"] == "unverified" and rows[0]["path"] == "wire path unverified"
+    assert rows[0]["tx_phy_packets_delta"] == rows[0]["measurement_seconds"] == ""
+    assert "samples and timeouts" in rows[3]["error"]
+    with (output / "latency.csv").open(newline="") as stream:
+        first, second = csv.DictReader(stream)
+    assert first["queue"] == "0" and second["queue"] == "1"
+    assert first["software_method"] == "tx_submit_to_rx_delivery"
+    assert first["hardware_method"] == "rx_hw_minus_tx_cqe"
+    assert first["hardware_min_ns"] == "-9" and first["hardware_median_ns"] == "-3.5"
+    assert second["hardware_samples"] == "0" and second["hardware_method"] == second["hardware_min_ns"] == ""
+    assert first["timeouts"] == "1" and first["software_samples"] == "4"
+    assert (output / "ibverbs-64B-r001" / "samples.csv").is_file()
 
 
 def test_failed_dry_run_continues_other_validations(launcher, tmp_path, capsys):
@@ -394,6 +500,11 @@ def ip_peers(tmp_path, monkeypatch):
             if size == 65:
                 codes[role] = 7 if role == "client" else -15
                 continue
+            participants = [{"role": peer, "daqiri_version": "test-2026", "interfaces": {peer: "eth0"}}
+                            for peer in ("server", "client")]
+            if "lat" in argv:
+                fake_latency_results(argv, role, transport, size, participants)
+                continue
             measurements = [
                 {"kind": kind, "queue": 0, "direction": "client->server", "seconds": seconds,
                  "packets": packets, "bytes": packets * size, "errors": 0,
@@ -406,8 +517,6 @@ def ip_peers(tmp_path, monkeypatch):
             counters = [{"endpoint_roles": [peer], "phy_packet_delta": {f"{direction}_packets_phy": 3},
                          "stable_gbps_samples": {f"{direction}_bytes_phy": [10, 12]} if size != 68 else {}}
                         for peer, direction in (("server", "rx"), ("client", "tx"))]
-            participants = [{"role": peer, "daqiri_version": "test-2026", "interfaces": {peer: "eth0"}}
-                            for peer in ("server", "client")]
             if role == "client":
                 measurements.reverse()
                 counters.reverse()
@@ -498,6 +607,69 @@ def test_ip_reports_preserve_roles_status_and_wire_evidence(ip_peers, tmp_path, 
         assert f"role: {role}" in (attempt / role / "configuration.yaml").read_text()
         assert json.loads((attempt / role / "perftest.json").read_text())["role"] == role
     assert json.loads((attempt / "attempt.json").read_text())["ports"]["tx"]["bdf"] == "0000:01:00.1"
+
+
+def test_paired_latency_keeps_each_queue_once_per_attempt(ip_peers, tmp_path, monkeypatch):
+    launcher, calls = ip_peers
+    output = tmp_path / "results"
+    monkeypatch.setattr(harness, "detect_memory", lambda: harness.MemoryChoice("host_pinned", 0, "Spark"))
+    args = ip_args(launcher, output, "roce", "tcp", "udp") + [
+        "--test", "lat", "--samples", "5", "--warmup-samples", "0", "--timeout", "3", "--peer-timeout", "8",
+        "--queues", "2", "--repeats", "2", "--rx-cores", "7", "--tx-app-cores", "4", "--rx-app-cores", "5",
+    ]
+    for size in (64, 65, 67):
+        args += ["--message-size", str(size)]
+    assert harness.main(args) == 1
+    for call in calls:
+        for role, argv in call.items():
+            assert argv[6] == "lat"
+            assert option_values(argv, "--batch-size") == ["1"]
+            assert option_values(argv, "--samples") == ["5"]
+            assert option_values(argv, "--warmup-samples") == ["0"]
+            assert option_values(argv, "--timeout") == ["3"]
+            assert option_values(argv, "--app-cores") == ["4" if role == "client" else "5"]
+            assert option_values(argv, "--rx-cores") == (["7"] if role == "server" else [])
+            assert option_values(argv, "--rx-poll") == (["indirect"] if role == "server" else [])
+            assert "--tx-poll" not in argv
+            assert ("--samples-csv" in argv) == ("--dry-run" not in argv)
+    with (output / "summary.csv").open(newline="") as stream:
+        summary = list(csv.DictReader(stream))
+    assert len(summary) == 18
+    for row in summary:
+        assert row["status"] == {"64": "completed", "65": "run_failed", "67": "report_invalid"}[row["message_size"]]
+        if row["status"] == "report_invalid":
+            assert "disagree on measurements" in row["error"]
+    with (output / "latency.csv").open(newline="") as stream:
+        results = list(csv.DictReader(stream))
+    assert [(row["attempt"], row["queue"]) for row in results] == [
+        (f"{transport}-64B-r{repeat:03}", str(queue)) for transport in ("roce", "tcp", "udp")
+        for repeat in (1, 2) for queue in (0, 1)
+    ]
+    assert {row["software_method"] for row in results} == {"application_rtt"}
+    plan = json.loads((output / "plan.json").read_text())
+    for attempt in plan["attempts"]:
+        assert attempt["timeout_seconds"] == 2 * 60 + 180 + 3 * 8
+    for role in ("server", "client"):
+        assert (output / "roce-64B-r001" / role / "samples.csv").is_file()
+    parsed = harness.parse_args(args + ["--attempt-timeout", "17"])
+    assert parsed.attempt_timeout == 17
+
+
+@pytest.mark.parametrize("options,diagnostic", [
+    (["--samples", "0"], "--samples must be in"),
+    (["--warmup-samples", "-1"], "--warmup-samples must be in"),
+    (["--timeout", "301"], "--timeout must be in 1..300"),
+    (["--realtime-priority", "99"], "--realtime-priority must be in 1..98"),
+    (["--seconds", "1"], "require --test bw"),
+    (["--batch-size", "2"], "latency requires --batch-size 1"),
+    (["--engine", "dpdk", "--tx-poll", "direct"], "direct polling requires raw ibverbs or RoCE"),
+    (["--rx-cores", "3", "--rx-poll", "direct"], "--rx-cores requires indirect polling"),
+])
+def test_latency_validates_parameters_before_running(options, diagnostic, capsys):
+    with pytest.raises(SystemExit) as exc:
+        harness.parse_args(harness_args("perftest", "results") + ["--test", "lat", *options])
+    assert exc.value.code == 2
+    assert diagnostic in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("route", [{"dev": "lo", "type": "local"}, {"dev": "eth1", "gateway": "192.0.2.12"}])

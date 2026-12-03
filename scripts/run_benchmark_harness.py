@@ -3,7 +3,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Run unpaced bandwidth sweeps across two cabled local ports."""
+"""Run bandwidth or latency sweeps across two cabled local ports."""
 
 from __future__ import annotations
 
@@ -59,6 +59,16 @@ SUMMARY_COLUMNS = (
     "transport", "message_size", "tx_measurement_seconds", "rx_measurement_seconds",
     "server_validation_exit_code", "client_validation_exit_code",
     "server_perftest_exit_code", "client_perftest_exit_code", "wire_evidence",
+)
+LATENCY_OPTIONS = ("samples", "warmup_samples", "timeout", "realtime_priority")
+BANDWIDTH_OPTIONS = ("seconds", "warmup_seconds")
+LATENCY_STATISTICS = ("min_ns", "median_ns", "p95_ns", "p99_ns", "max_ns")
+LATENCY_ATTEMPT_COLUMNS = ("attempt", "engine", "transport", "packet_size", "message_size",
+                           "repetition", "queues", "status")
+LATENCY_COLUMNS = (
+    *LATENCY_ATTEMPT_COLUMNS, "direction", "queue", "timeouts",
+    *(f"{clock}_{metric}" for clock in ("software", "hardware")
+      for metric in ("method", "samples", *LATENCY_STATISTICS)),
 )
 
 
@@ -148,6 +158,7 @@ def detect_memory() -> MemoryChoice:
 
 def parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("--test", choices=("bw", "lat"), default="bw", help="default: bw")
     parser.add_argument("--tx-port", required=True, help="sender netdev (or PCI BDF for raw)")
     parser.add_argument("--rx-port", required=True, help="receiver netdev (or PCI BDF for raw)")
     mode = parser.add_mutually_exclusive_group(required=True)
@@ -156,10 +167,10 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     mode.add_argument("--transport", choices=("roce", "tcp", "udp"), action="append",
                       help="IP transport; repeat to compare transports")
     parser.add_argument("--packet-size", type=int, action="append", metavar="BYTES",
-                        help="L2 frame bytes excluding FCS; repeat for a sweep (default: 1024)")
+                        help="L2 frame bytes excluding FCS; repeat for a sweep (default: 1024 bw, 64 lat)")
     ip = parser.add_argument_group("IP transport settings")
     ip.add_argument("--message-size", type=int, action="append", metavar="BYTES",
-                    help="application message bytes; repeat for a sweep (default: 1024)")
+                    help="application message bytes; repeat for a sweep (default: 1024 bw, 64 lat)")
     for direction in ("tx", "rx"):
         ip.add_argument(f"--{direction}-netns", help="existing network namespace")
         ip.add_argument(f"--{direction}-address", type=ipaddress.IPv4Address, metavar="IP")
@@ -169,12 +180,20 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
         ip.add_argument(f"--{port}-port", type=int, metavar="PORT", help=f"default: {default}")
     ip.add_argument("--peer-timeout", type=int, help="native peer connection deadline in seconds (default: 60)")
     ip.add_argument("--attempt-timeout", type=int, help="override the paired-run deadline in seconds")
-    parser.add_argument("--seconds", type=int, default=10, help="measurement seconds (default: 10)")
-    parser.add_argument("--warmup-seconds", type=int, default=2, help="warmup seconds (default: 2)")
+    parser.add_argument("--seconds", type=int, help="bandwidth measurement seconds (default: 10)")
+    parser.add_argument("--warmup-seconds", type=int, help="bandwidth warmup seconds (default: 2)")
+    latency = parser.add_argument_group("Latency settings (--test lat)")
+    latency.add_argument("--samples", type=int, help="measured probes per queue (default: 10000)")
+    latency.add_argument("--warmup-samples", type=int, help="warmup probes per queue (default: 1000)")
+    latency.add_argument("--timeout", type=int, help="native per-probe and phase timeout in seconds (default: 5)")
+    latency.add_argument("--realtime-priority", type=int, help="SCHED_FIFO priority for application threads (1–98)")
+    for direction in ("tx", "rx"):
+        latency.add_argument(f"--{direction}-poll", choices=("direct", "indirect"),
+                             help="defaults to direct for ibverbs/RoCE, indirect for DPDK/TCP/UDP")
     parser.add_argument("--repeats", type=int, default=1, help="runs per engine or transport and size (default: 1)")
     parser.add_argument("--queues", type=int, default=1, help="queue pairs per run (default: 1)")
-    parser.add_argument("--batch-size", type=int, default=perftest.BW_DEFAULT_BATCH_SIZE,
-                        help="indirect poller batch size (default: %(default)s)")
+    parser.add_argument("--batch-size", type=int,
+                        help=f"indirect poller batch size (default: {perftest.BW_DEFAULT_BATCH_SIZE} bw, 1 lat)")
     parser.add_argument("--master-core", type=int)
     for scope in ("app", "tx", "rx"):
         parser.add_argument(f"--{scope}-cores", metavar="CPU[,CPU...]")
@@ -188,8 +207,42 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     args = parser.parse_args(argv)
     if args.repeats < 1:
         parser.error("--repeats must be positive")
+    if args.test == "lat":
+        if any(getattr(args, option) is not None for option in BANDWIDTH_OPTIONS):
+            parser.error("--seconds and --warmup-seconds require --test bw")
+        for option, default, minimum, maximum in (
+            ("samples", 10_000, 1, 2**31 - 1), ("warmup_samples", 1_000, 0, 2**31 - 1),
+            ("timeout", 5, 1, 300), ("realtime_priority", None, 1, 98),
+        ):
+            value = getattr(args, option)
+            if value is None:
+                setattr(args, option, default)
+            elif not minimum <= value <= maximum:
+                parser.error(f"--{option.replace('_', '-')} must be in {minimum}..{maximum}")
+        if not 1 <= args.queues <= 512:
+            parser.error("--queues must be in 1..512")
+        if args.batch_size is None:
+            args.batch_size = 1
+        elif args.batch_size != 1:
+            parser.error("latency requires --batch-size 1")
+        for direction in ("tx", "rx"):
+            if getattr(args, f"{direction}_poll") == "direct":
+                if (args.engine and "dpdk" in args.engine) or (set(args.transport or ()) - {"roce"}):
+                    parser.error("direct polling requires raw ibverbs or RoCE")
+                if getattr(args, f"{direction}_cores") is not None:
+                    parser.error(f"--{direction}-cores requires indirect polling")
+    else:
+        if any(getattr(args, option) is not None for option in (*LATENCY_OPTIONS, "tx_poll", "rx_poll")):
+            parser.error("probe and poll settings require --test lat")
+        if args.seconds is None:
+            args.seconds = 10
+        if args.warmup_seconds is None:
+            args.warmup_seconds = 2
+        if args.batch_size is None:
+            args.batch_size = perftest.BW_DEFAULT_BATCH_SIZE
     if not 1 <= args.batch_size <= 65535:
         parser.error("--batch-size must be in 1..65535")
+    default_size = 64 if args.test == "lat" else 1024
     if args.engine:
         if args.tx_port == args.rx_port:
             parser.error("--tx-port and --rx-port must identify distinct PCI ports")
@@ -199,7 +252,7 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
             "peer_timeout", "attempt_timeout",
         )):
             parser.error("IP transport settings require --transport")
-        args.packet_size = args.packet_size or [1024]
+        args.packet_size = args.packet_size or [default_size]
         if len(set(args.engine)) != len(args.engine) or len(set(args.packet_size)) != len(args.packet_size):
             parser.error("engine and packet size selections must be distinct")
         if not all(64 <= size <= perftest.RAW_MAX_FRAME_SIZE for size in args.packet_size):
@@ -208,11 +261,12 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
 
     if args.packet_size:
         parser.error("--packet-size requires --engine")
-    args.message_size = args.message_size or [1024]
+    args.message_size = args.message_size or [default_size]
     if len(set(args.transport)) != len(args.transport) or len(set(args.message_size)) != len(args.message_size):
         parser.error("transport and message size selections must be distinct")
-    if not all(1 <= size <= 65535 for size in args.message_size):
-        parser.error("--message-size must be in 1..65535")
+    minimum_size = 8 if args.test == "lat" else 1
+    if not all(minimum_size <= size <= 65535 for size in args.message_size):
+        parser.error(f"--message-size must be in {minimum_size}..65535")
     if not (args.tx_netns and args.rx_netns and args.tx_netns != args.rx_netns):
         parser.error("IP transports require distinct --tx-netns and --rx-netns")
     for direction in ROLE_DIRECTIONS.values():
@@ -234,13 +288,20 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
             setattr(args, name, default)
     if not all(1 <= p <= 65535 for p in (args.client_port, args.server_port, args.control_port)):
         parser.error("IP ports must be in 1..65535")
-    if (not 1 <= args.queues <= 512 or not 1 <= args.seconds < 2**31
-            or not 0 <= args.warmup_seconds < 2**31):
+    if args.test == "bw" and (not 1 <= args.queues <= 512 or not 1 <= args.seconds < 2**31
+                              or not 0 <= args.warmup_seconds < 2**31):
         parser.error("invalid queue count or measurement duration")
     if not 1 <= args.peer_timeout < 2**31 or (args.attempt_timeout is not None and args.attempt_timeout < 1):
         parser.error("IP timeouts must be positive")
-    args.attempt_timeout = args.attempt_timeout or (args.seconds + args.warmup_seconds
-                                                   + 180 + 3 * args.peer_timeout)
+    if args.attempt_timeout is None:
+        if args.test == "lat":
+            # Match the native per-case deadline and allow a second case for a timestamp fallback.
+            probes = (args.samples + args.warmup_samples) * args.queues
+            case_timeout = max(60, 4 * args.timeout + (probes + 99) // 100)
+            run_timeout = 2 * case_timeout
+        else:
+            run_timeout = args.seconds + args.warmup_seconds
+        args.attempt_timeout = run_timeout + 180 + 3 * args.peer_timeout
     if args.tx_depth is not None or args.rx_depth is not None:
         if "roce" not in args.transport:
             parser.error("work-request depths require --transport roce")
@@ -446,16 +507,42 @@ def option_argv(args, options: tuple[str, ...]) -> list[str]:
             for field in ("--" + name.replace("_", "-"), str(value))]
 
 
+def latency_poll_argv(args, core_directions: tuple[str, ...]) -> list[str]:
+    if args.test != "lat":
+        return []
+    options = []
+    for direction in ("tx", "rx"):
+        poll = getattr(args, f"{direction}_poll")
+        if poll is None and direction in core_directions and getattr(args, f"{direction}_cores"):
+            poll = "indirect"
+        if poll is not None:
+            options.extend((f"--{direction}-poll", poll))
+    return options
+
+
+def result_argv(args, command: list[str], directory: Path) -> list[str]:
+    argv = command + ["--json", str(directory / "perftest.json")]
+    if args.test == "lat":
+        argv += ["--samples-csv", str(directory / "samples.csv")]
+    return argv
+
+
+def build_latency_attempt(args) -> dict:
+    return {"test": "latency", "samples": args.samples, "warmup_samples": args.warmup_samples}
+
+
 def build_ip_plan(args, launcher: list[str], output: Path, memory: MemoryChoice) -> dict:
     endpoints = {direction: {"netdev": getattr(args, f"{direction}_port"),
                              "namespace": getattr(args, f"{direction}_netns"),
                              "address": str(getattr(args, f"{direction}_address"))}
                  for direction in ROLE_DIRECTIONS.values()}
     ports = discover_ip_ports(endpoints)
-    common = launcher + ["bw", "--topology", "same-host", "--client-address", endpoints["tx"]["address"],
+    latency = args.test == "lat"
+    timing = LATENCY_OPTIONS if latency else BANDWIDTH_OPTIONS
+    common = launcher + [args.test, "--topology", "same-host", "--client-address", endpoints["tx"]["address"],
                          "--server-address", endpoints["rx"]["address"],
                          "--control", f"{endpoints['rx']['address']}:{args.control_port}"]
-    common += option_argv(args, ("queues", "seconds", "warmup_seconds", "batch_size", "master_core",
+    common += option_argv(args, ("queues", *timing, "batch_size", "master_core",
                                 "client_port", "server_port", "peer_timeout"))
     if args.build_dir:
         common += ["--build-dir", str(args.build_dir.resolve())]
@@ -488,23 +575,28 @@ def build_ip_plan(args, launcher: list[str], output: Path, memory: MemoryChoice)
             ]
             if cores := getattr(args, f"{direction}_app_cores") or args.app_cores:
                 role_command += ["--app-cores", cores]
-            if (cores := getattr(args, f"{direction}_cores")) and (transport == "roce" or direction == "rx"):
+            core_directions = (direction,) if transport == "roce" or direction == "rx" else ()
+            if core_directions and (cores := getattr(args, f"{direction}_cores")):
                 role_command += [f"--{direction}-cores", cores]
-                if transport == "roce":
+                if not latency and transport == "roce":
                     role_command += [f"--{direction}-poll", "indirect"]
+            role_command += latency_poll_argv(args, core_directions)
             roles[role] = {
                 "validation_argv": role_command + ["--dry-run"],
-                "perftest_argv": role_command + ["--json", str(output / name / role / "perftest.json")],
+                "perftest_argv": result_argv(args, role_command, output / name / role),
             }
-        attempts.append({
+        attempt = {
             "attempt": name, "transport": transport, "engine": "ibverbs" if transport == "roce" else "socket",
             "message_size": size, "repetition": repeat, "queues": args.queues,
             "memory_regions": regions, "roles": roles, "timeout_seconds": args.attempt_timeout,
-        })
+        }
+        if latency:
+            attempt.update(build_latency_attempt(args))
+        attempts.append(attempt)
     return {
-        "schema": 1, "test": "bandwidth", "transport": "ip", "transports": args.transport,
+        "schema": 1, "test": "latency" if latency else "bandwidth", "transport": "ip", "transports": args.transport,
         "topology": "same-host", "offered_load": "unpaced", "tx_port": args.tx_port, "rx_port": args.rx_port,
-        "seconds": args.seconds, "warmup_seconds": args.warmup_seconds, "queues": args.queues,
+        **{name: getattr(args, name) for name in timing}, "queues": args.queues,
         "memory": asdict(memory), "endpoints": endpoints, "ports": ports, "attempts": attempts,
     }
 
@@ -513,10 +605,13 @@ def build_plan(args, launcher: list[str], output: Path, memory: MemoryChoice) ->
     if args.transport:
         return build_ip_plan(args, launcher, output, memory)
     ports = discover_port_mtus(args)
-    common = launcher + ["bw", "--transport", "raw", "--topology", "same-host", "--role", "local",
+    latency = args.test == "lat"
+    timing = LATENCY_OPTIONS if latency else BANDWIDTH_OPTIONS
+    common = launcher + [args.test, "--transport", "raw", "--topology", "same-host", "--role", "local",
                          "--client-interface", args.tx_port, "--server-interface", args.rx_port]
-    common += option_argv(args, ("queues", "seconds", "warmup_seconds", "batch_size", "master_core",
+    common += option_argv(args, ("queues", *timing, "batch_size", "master_core",
                                 "app_cores", "tx_cores", "rx_cores"))
+    common += latency_poll_argv(args, ("tx", "rx"))
     if args.build_dir:
         common += ["--build-dir", str(args.build_dir.resolve())]
 
@@ -529,16 +624,19 @@ def build_plan(args, launcher: list[str], output: Path, memory: MemoryChoice) ->
         for direction, segments in regions.items():
             for segment in segments:
                 command += [f"--{direction}-mr", segment]
-        attempts.append({
+        attempt = {
             "attempt": name, "transport": "raw", "engine": engine, "packet_size": size, "repetition": repeat,
             "queues": args.queues, "memory_regions": regions,
             "validation_argv": command + ["--dry-run"],
-            "perftest_argv": command + ["--json", str(output / name / "perftest.json")],
-        })
+            "perftest_argv": result_argv(args, command, output / name),
+        }
+        if latency:
+            attempt.update(build_latency_attempt(args))
+        attempts.append(attempt)
     return {
-        "schema": 1, "test": "bandwidth", "transport": "raw", "topology": "same-host",
+        "schema": 1, "test": "latency" if latency else "bandwidth", "transport": "raw", "topology": "same-host",
         "offered_load": "unpaced", "tx_port": args.tx_port, "rx_port": args.rx_port,
-        "seconds": args.seconds, "warmup_seconds": args.warmup_seconds, "queues": args.queues,
+        **{name: getattr(args, name) for name in timing}, "queues": args.queues,
         "memory": asdict(memory), "ports": ports, "attempts": attempts,
     }
 
@@ -603,12 +701,64 @@ def summarize_report(report_path: Path, attempt: dict) -> dict:
     if (report["engine"] != attempt["engine"] or report["role"] != "local"
             or case["size_kind"] != "packet" or case["frame_size"] != attempt["packet_size"]):
         raise ValueError("perftest JSON does not match this engine, role and packet size")
+    if attempt.get("test") == "latency":
+        require_latency_settings(report["settings"], attempt)
+        return summarize_latency(case, attempt)
     return summarize_measurements(case, attempt)
 
 
+def report_versions(case: dict) -> str:
+    return ", ".join(dict.fromkeys(peer["daqiri_version"] for peer in case["participants"]))
+
+
+def require_latency_settings(settings: dict, attempt: dict) -> None:
+    if (settings["test"] != "lat" or settings["bidirectional"] is not False
+            or any(settings[key] != attempt[key] for key in ("transport", "queues", "samples", "warmup_samples"))):
+        raise ValueError("perftest JSON does not match this attempt's latency settings")
+
+
+def latency_distribution(lane: dict, clock: str, maximum: int) -> dict:
+    distribution = lane[clock]
+    count = distribution["samples"]
+    minimum = 1 if clock == "software" else 0
+    if type(count) is not int or not minimum <= count <= maximum:
+        raise ValueError(f"perftest JSON has an invalid {clock} sample count")
+    method = lane[f"{clock}_method"]
+    if (count and (not isinstance(method, str) or not method.strip())) or (not count and method is not None):
+        raise ValueError(f"perftest JSON has an invalid {clock} latency method")
+    row = {f"{clock}_method": method, f"{clock}_samples": count}
+    if count:
+        values = [distribution[key] for key in LATENCY_STATISTICS]
+        if (not all(type(value) in (int, float) and math.isfinite(value) for value in values)
+                or values != sorted(values) or (clock == "software" and values[0] < 0)):
+            raise ValueError(f"perftest JSON has invalid {clock} latency statistics")
+        row.update({f"{clock}_{metric}": value for metric, value in zip(LATENCY_STATISTICS, values)})
+    return row
+
+
+def summarize_latency(case: dict, attempt: dict) -> dict:
+    lanes = case["measurements"]
+    if (any(type(lane["queue"]) is not int or lane["direction"] != "client->server" for lane in lanes)
+            or sorted(lane["queue"] for lane in lanes) != list(range(attempt["queues"]))):
+        raise ValueError("perftest JSON has unexpected directions or missing or duplicate latency queues")
+    rows = []
+    for lane in sorted(lanes, key=lambda entry: entry["queue"]):
+        timeouts = lane["timeouts"]
+        if type(timeouts) is not int or not 0 <= timeouts < attempt["samples"]:
+            raise ValueError("perftest JSON has an invalid latency timeout count")
+        received = attempt["samples"] - timeouts
+        software = latency_distribution(lane, "software", received)
+        if software["software_samples"] != received:
+            raise ValueError("perftest JSON latency samples and timeouts do not account for all measured probes")
+        hardware = latency_distribution(lane, "hardware", received)
+        rows.append({"direction": lane["direction"], "queue": lane["queue"], "timeouts": timeouts,
+                     **software, **hardware})
+    return {"daqiri_version": report_versions(case), "path": "wire path unverified",
+            "wire_evidence": "unverified", "latency": rows}
+
+
 def summarize_measurements(case: dict, attempt: dict) -> dict:
-    version = ", ".join(dict.fromkeys(peer["daqiri_version"] for peer in case["participants"]))
-    row = {"path": case["path"], "daqiri_version": version}
+    row = {"path": case["path"], "daqiri_version": report_versions(case)}
     intervals = {}
     for direction, role, kind in (("tx", "client", "submitted"), ("rx", "server", "received")):
         lanes = [lane for lane in case["measurements"] if lane["kind"] == kind
@@ -655,6 +805,8 @@ def summarize_ip_reports(directory: Path, attempt: dict, ports: dict) -> dict:
                 or report["settings"]["transport"] != attempt["transport"]
                 or case["size_kind"] != "message" or case["size"] != attempt["message_size"]):
             raise ValueError(f"{role} perftest JSON does not match this engine, role, transport and message size")
+        if attempt.get("test") == "latency":
+            require_latency_settings(report["settings"], attempt)
         if sorted(peer["role"] for peer in case["participants"]) != ["client", "server"]:
             raise ValueError(f"{role} perftest JSON has missing or duplicate participants")
         if not any(peer["role"] == role and peer["interfaces"][role] == ports[direction]["netdev"]
@@ -670,6 +822,8 @@ def summarize_ip_reports(directory: Path, attempt: dict, ports: dict) -> dict:
         if sorted(json.dumps(item, sort_keys=True) for item in server[key]) != sorted(
                 json.dumps(item, sort_keys=True) for item in client[key]):
             raise ValueError(f"perftest reports disagree on {key}")
+    if attempt.get("test") == "latency":
+        return summarize_latency(server, attempt)
     row = summarize_measurements(server, attempt)
     deltas = [row[f"{direction}_phy_packets_delta"] for direction in ROLE_DIRECTIONS.values()]
     rates = [row.get(f"{direction}_phy_median_gbps") for direction in ROLE_DIRECTIONS.values()]
@@ -956,9 +1110,14 @@ def run_plan(plan: dict, output: Path) -> int:
         raise ValueError(f"results directory already exists: {output}; choose a new --output-dir") from exc
     (output / "plan.json").write_text(json_text(plan), encoding="utf-8")
     failed = False
-    with (output / "summary.csv").open("w", encoding="utf-8", newline="") as csv_out:
+    with contextlib.ExitStack() as files:
+        csv_out = files.enter_context((output / "summary.csv").open("w", encoding="utf-8", newline=""))
         writer = csv.DictWriter(csv_out, fieldnames=SUMMARY_COLUMNS)
         writer.writeheader()
+        if plan["test"] == "latency":
+            latency_out = files.enter_context((output / "latency.csv").open("w", encoding="utf-8", newline=""))
+            latency_writer = csv.DictWriter(latency_out, fieldnames=LATENCY_COLUMNS)
+            latency_writer.writeheader()
         for attempt in plan["attempts"]:
             directory = output / attempt["attempt"]
             print(f"Running {attempt['attempt']}", file=sys.stderr, flush=True)
@@ -966,6 +1125,11 @@ def run_plan(plan: dict, output: Path) -> int:
                 row = run_ip_attempt(attempt, directory, plan["endpoints"])
             else:
                 row = run_attempt(attempt, directory, plan["tx_port"], plan["rx_port"])
+            if plan["test"] == "latency":
+                measurements = row.pop("latency", ())
+                metadata = {key: row.get(key) for key in LATENCY_ATTEMPT_COLUMNS}
+                latency_writer.writerows(metadata | lane for lane in measurements)
+                latency_out.flush()
             writer.writerow(row)
             csv_out.flush()
             if row["status"] != "completed":

@@ -177,6 +177,46 @@ stable sender TX and receiver RX PHY byte-rate samples. A TCP control handshake
 can increment PHY packet counters by itself, so check `wire_evidence` before
 using a completed attempt as a cabled result.
 
+## Sweep cabled latency
+
+Add `--test lat` to either cabled harness command and use `--samples` and
+`--warmup-samples` in place of the bandwidth durations. Each queue measures
+10,000 probes after 1,000 warmup probes by default. Latency uses a batch size
+of 1 and defaults to 64 bytes. Raw sizes are L2 frame bytes excluding FCS.
+RoCE, TCP, and UDP sizes are application payload bytes with an 8-byte minimum.
+`--timeout` sets the native per-probe and phase timeout, which defaults to
+5 seconds. For paired IP runs, `--attempt-timeout` overrides the harness
+deadline, which accounts for peer setup, probe count, and a possible retry
+with CPU timing. `--realtime-priority` requests `SCHED_FIFO` for the application
+threads where permitted.
+
+```bash
+sudo python3 scripts/run_benchmark_harness.py --perftest ./build/daqiri_perftest \
+  --test lat --tx-port enp1s0f0 --rx-port enp1s0f1 --engine ibverbs \
+  --packet-size 64 --packet-size 1024 --repeats 2 --output-dir results/raw-lat-direct
+```
+
+Raw ibverbs and RoCE default to direct polling. DPDK, TCP, and UDP use
+indirect polling. To compare raw ibverbs polling modes, repeat the command
+with `--tx-poll indirect --rx-poll indirect` and a fresh results directory.
+Explicit poller cores select indirect polling for that direction. For paired
+RoCE, `--tx-cores` applies to the client TX poller and `--rx-cores` applies
+to the server RX poller. `--tx-app-cores` and `--rx-app-cores` pin the two
+peers' application threads independently.
+
+`summary.csv` records attempt status. `latency.csv` records one row per
+queue and direction per attempt with software and hardware sample counts,
+minimum, median, p95, p99, maximum, timing methods, and timeouts. Each attempt
+retains the native `perftest.json`, `samples.csv`, validated YAML, and logs,
+with separate artifacts for each IP peer. The participant configuration in
+`perftest.json` records the settings used at runtime, including any fallback.
+Both peers report the same measurements, so the
+harness checks agreement and writes each queue once. Software values use
+same-host one-way timing or application RTT according to the method column.
+Hardware values are signed nanoseconds and hardware statistics are blank when
+timestamps are unavailable. Native latency collects no PHY counters, so the
+harness marks the wire path unverified.
+
 Use the [example benchmark runner](https://github.com/nvidia/daqiri/blob/main/examples/run_cabled_loopback_bench.sh)
 to reproduce the published large-message and platform profiles or run their
 latency, pacing, and GPU workload experiments.
