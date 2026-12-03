@@ -26,6 +26,7 @@ MIN_ETHERNET_FRAME_SIZE = 60  # L2 bytes excluding FCS.
 IBVERBS_DEFAULT_RX_BUFFER_MIN = 1024
 SOCKET_PAYLOAD_FIELD_MAX = 65535
 WORKER_LENGTH_MAX = 2**31 - 1
+BW_DEFAULT_BATCH_SIZE = 32
 ROCE_MAX_WR = 1024
 # One RX/TX ring pair per local connection (RdmaEngine::MAX_RDMA_CONNECTIONS).
 ROCE_MAX_CONNECTIONS = 128
@@ -62,6 +63,12 @@ def region_arg(value: str) -> Region:
             and 0 <= result.affinity <= 65535):
         raise ConfigError("invalid memory region size, buffer count or affinity")
     return result
+
+
+def default_region_buffer_count(engine: str | None, batch: int, depth: int = 0) -> int:
+    if engine == "dpdk":
+        return max(24576, 8192 + 4 * batch)
+    return max(4096, 2 * batch, depth)
 
 
 def run_ip(*args: str) -> list[dict]:
@@ -465,7 +472,7 @@ def resolve(args) -> list[str]:
 
     largest_size = max(args.sizes)
     roce_buffers = max(1, ROCE_DEFAULT_REGION_BYTES // largest_size)
-    default_batch = 1 if args.test == "lat" else 32
+    default_batch = 1 if args.test == "lat" else BW_DEFAULT_BATCH_SIZE
     if args.roce and ((args.tx_poll == "indirect" and not args.tx_mr)
                       or (args.rx_poll == "indirect" and not args.rx_mr)):
         default_batch = min(default_batch, roce_buffers)
@@ -534,8 +541,7 @@ def resolve(args) -> list[str]:
         if args.roce:
             default_count = max(min(4096, roce_buffers), batch, depth)
         else:
-            default_count = (max(24576, 8192 + 4 * batch) if args.engine == "dpdk"
-                             else max(4096, 2 * batch))
+            default_count = default_region_buffer_count(args.engine, batch)
         attr = f"{direction}_mr"
         minimum_size = largest_size
         if args.raw:

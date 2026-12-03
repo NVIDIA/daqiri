@@ -92,6 +92,46 @@ physical port. Include each PCI-backed test interface exactly once. Group
 interfaces together only when they expose counters for the same physical port.
 Application bandwidth remains available when physical counters cannot be grouped.
 
+## Sweep cabled raw Ethernet bandwidth
+
+With two PCI-backed Ethernet ports on the same host connected by a cable, run
+the standalone harness from the source tree. It sends unpaced traffic from
+`--tx-port` to `--rx-port`. Each port can be a netdev or PCI BDF. Prepare the
+links and MTU for the sizes you plan to test. Before each live attempt the
+harness reads both MTUs and requires enough room for the requested frame and,
+for ibverbs, any jumbo queue memory layout that would trigger an MTU increase.
+For DPDK, the harness records each port's MTU and sizes default queue buffers
+to preserve it while sending the requested frame size. It rejects any DPDK
+queue layout that would change the port MTU, including explicit overrides.
+
+```bash
+sudo python3 scripts/run_benchmark_harness.py --perftest ./build/daqiri_perftest \
+  --tx-port enp1s0f0 --rx-port enp1s0f1 --engine ibverbs --engine dpdk \
+  --packet-size 64 --packet-size 4096 --queues 1 --repeats 2 \
+  --warmup-seconds 2 --seconds 10 --output-dir results/cabled-baseline
+```
+
+Append `--dry-run` to print the exact commands and have perftest generate and
+natively validate the YAML for each attempt without sending traffic or
+creating the results directory. The harness uses `host_pinned` payloads on
+DGX Spark and CUDA-visible integrated-only systems. On detected IGX systems
+it uses `device` when a CUDA-visible discrete GPU reports CUDA DMA-BUF support.
+DPDK puts the first 42 TX bytes in CPU-accessible memory. When detection
+cannot establish placement, the harness reports the uncertainty and uses
+perftest's engine defaults. Ordered `--tx-mr` and `--rx-mr` overrides take
+precedence for their respective direction.
+
+Use a fresh results directory for each invocation. It contains the command
+plan and a `summary.csv` with interval TX/RX counts and rates, drain and error
+counts, and the sender-TX and receiver-RX PHY evidence that perftest could
+collect. PHY packet deltas span the case and PHY rates use the stable samples
+from the measurement interval. Each attempt keeps commands, exit status, validated YAML,
+logs, and any perftest JSON with per-queue measurements. The harness continues
+after failed attempts and exits nonzero if any attempt failed. Use the
+[example benchmark runner](https://github.com/nvidia/daqiri/blob/main/examples/run_cabled_loopback_bench.sh)
+for the published platform profiles and their latency, socket, RoCE, and GPU
+workload experiments.
+
 ## Control the workload
 
 - `--packet-size` and comma-separated `--packet-sizes` select raw Ethernet L2 frame bytes excluding FCS. `--message-size` and `--message-sizes` select application message bytes. Use one size selector per run. The original `--size` and `--sizes` keep their transport-dependent units.

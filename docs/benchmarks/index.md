@@ -6,7 +6,9 @@ hide:
 # Benchmarking
 
 Use [DAQIRI perftest](perftest.md) for CLI-driven bandwidth and latency baselines
-across raw Ethernet, RoCE, TCP, and UDP.
+across raw Ethernet, RoCE, TCP, and UDP. Use the
+[standalone cabled benchmark harness](perftest.md#sweep-cabled-raw-ethernet-bandwidth)
+for repeatable raw Ethernet bandwidth sweeps across two ports on one host.
 
 DAQIRI ships with several stream types to handle different types of incoming and outgoing streams. Choosing the stream type depends on the type of sensor being used and its capabilities. The `stream_type` is decided from the decision tree below:
 
