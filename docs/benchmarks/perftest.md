@@ -92,6 +92,184 @@ physical port. Include each PCI-backed test interface exactly once. Group
 interfaces together only when they expose counters for the same physical port.
 Application bandwidth remains available when physical counters cannot be grouped.
 
+## Sweep cabled raw Ethernet bandwidth
+
+With two PCI-backed Ethernet ports on the same host connected by a cable, run
+the standalone harness from the source tree. It sends unpaced traffic from
+`--tx-port` to `--rx-port`. Each port can be a netdev or PCI BDF. Prepare the
+links and MTU for the sizes you plan to test. Before each live attempt the
+harness reads both MTUs and requires enough room for the requested frame and,
+for ibverbs, any jumbo queue memory layout that would trigger an MTU increase.
+For DPDK, the harness records each port's MTU and sizes default queue buffers
+to preserve it while sending the requested frame size. It rejects any DPDK
+queue layout that would change the port MTU, including explicit overrides.
+
+```bash
+sudo python3 scripts/run_benchmark_harness.py --perftest ./build/daqiri_perftest \
+  --tx-port enp1s0f0 --rx-port enp1s0f1 --engine ibverbs --engine dpdk \
+  --packet-size 64 --packet-size 4096 --queues 1 --repeats 2 \
+  --warmup-seconds 2 --seconds 10 --output-dir results/cabled-baseline
+```
+
+Append `--dry-run` to print the exact commands and have perftest generate and
+natively validate the YAML for each attempt without sending traffic or
+creating the results directory. The harness uses `host_pinned` payloads on
+DGX Spark and CUDA-visible integrated-only systems. On detected IGX systems
+it uses `device` when a CUDA-visible discrete GPU reports CUDA DMA-BUF support.
+DPDK puts the first 42 TX bytes in CPU-accessible memory. When detection
+cannot establish placement, the harness reports the uncertainty and uses
+perftest's engine defaults. Ordered `--tx-mr` and `--rx-mr` overrides take
+precedence for their respective direction.
+
+Use a fresh results directory for each invocation. It contains the command
+plan and a `summary.csv` with interval TX/RX counts and rates, drain and error
+counts, and the sender-TX and receiver-RX PHY evidence that perftest could
+collect. PHY packet deltas span the case and PHY rates use the stable samples
+from the measurement interval. Each attempt keeps commands, exit status, validated YAML,
+logs, and any perftest JSON with per-queue measurements. The harness continues
+after failed attempts and exits nonzero if any attempt failed.
+
+### Run FFT or GEMM on received payloads
+
+Add `--workload fft`, `--workload gemm`, or `--workload gemm_fp16` to a
+raw ibverbs bandwidth run. The cabled harness takes the same options as
+`daqiri_perftest`. Use a single full-frame `host_pinned` or `device` RX
+memory region per queue. Its affinity selects the CUDA device.
+
+```bash
+sudo python3 scripts/run_benchmark_harness.py --perftest ./build/daqiri_perftest \
+  --tx-port enp1s0f0 --rx-port enp1s0f1 --engine ibverbs --packet-size 8192 \
+  --workload fft --workload-window-packets 1024 --workload-fft-len 1024 \
+  --seconds 10 --output-dir results/cabled-fft
+```
+
+Each receiving queue gathers a window of 1,024 packets by default. Set
+`--workload-window-packets` to change the window independently of the polling
+batch size. The GPU gathers the UDP payload of each received packet in arrival
+order, skipping the 42-byte Ethernet/IPv4/UDP header and any Ethernet padding.
+Windows may span several bursts. The older example runner's raw workload
+uses sequence-number reorder. For paired native runs, pass the same workload
+settings on both roles.
+
+FFT runs as many complete single-precision complex transforms as fit in a
+window. `--workload-fft-len` sets the transform length, which defaults to
+1,024. GEMM reads a square matrix from the start of each window.
+`--workload-gemm-dim` defaults to 1,024 and accepts multiples of 8 starting at 64.
+Choose a window with enough payload for one FFT or one GEMM input matrix.
+For smaller frames, reduce the compute shape or increase the window.
+
+Application bandwidth includes the time spent gathering and executing the
+GPU workload. The worker counts a full window after CUDA completes the
+operation. A burst dequeued before the measurement deadline can finish its
+GPU work after the deadline. Warmup executes the same workload. Incomplete
+windows are discarded at phase boundaries, and drain traffic is counted separately.
+`perftest.json` reports completed windows, payload bytes in those windows,
+the bytes read by the chosen FFT or GEMM, and partial-window
+packets for each measured RX queue. The harness aggregates those counters in
+`summary.csv`. The attempt fails if any receiving queue completes zero windows.
+
+## Sweep cabled RoCE, TCP, and UDP bandwidth
+
+Prepare two cabled PCI Ethernet ports in separate network namespaces, each
+with its own IPv4 address and a direct route to the peer. Configure the MTUs
+and, for RoCE, make the RDMA devices and GIDs usable inside the namespaces.
+The harness uses the existing namespaces, link configuration, and routes.
+Use a separate invocation for raw Ethernet, which uses ports in the calling
+network namespace.
+
+```bash
+sudo python3 scripts/run_benchmark_harness.py --perftest ./build/daqiri_perftest \
+  --tx-port enp1s0f0 --rx-port enp1s0f1 \
+  --tx-netns "$CLIENT_NS" --rx-netns "$SERVER_NS" \
+  --tx-address "$CLIENT_IP" --rx-address "$SERVER_IP" \
+  --transport roce --transport tcp --transport udp \
+  --message-size 1024 --message-size 4096 --queues 1 \
+  --warmup-seconds 2 --seconds 10 --output-dir results/cabled-ip
+```
+
+`--message-size` is application payload in bytes. TCP and RoCE accept up to
+2,147,483,647 bytes, subject to available memory and RoCE adapter limits.
+UDP supports up to 65,507 bytes and must fit the smallest link or route MTU
+after 28 bytes of IPv4 and UDP headers. Each selected size applies to every
+selected transport, so use a separate sweep for TCP or RoCE messages that
+exceed the UDP limit.
+To match the legacy 1 MiB TCP cell's message and batch sizes, use
+`--transport tcp --message-size 1048576 --batch-size 1`.
+
+TCP and UDP use host memory. RoCE uses the platform memory detection described
+above and defaults to `host_pinned` when placement is unknown. Use a
+`daqiri_perftest` launcher built from the same checkout as the harness so it
+can accept the detected placement. The native RoCE defaults use a nominal
+256 MiB budget per generated region to size buffers,
+queue depths, and the indirect batch for each attempt. Explicit `--batch-size`,
+`--tx-depth`, `--rx-depth`, `--tx-mr`, and `--rx-mr` settings take precedence.
+Run a separate RoCE matrix when using device-memory overrides.
+
+Use `--tx-app-cores` and `--rx-app-cores` to pin the sender and receiver
+application threads. `--rx-cores` assigns indirect receive pollers, including
+when supplied for RoCE. `--tx-cores` assigns RoCE send pollers. The native
+client retries its startup connection for `--peer-timeout` seconds. Override
+the harness deadline with `--attempt-timeout` if needed. Set `--control-port`,
+`--server-port`, and `--client-port` to select a different control port and
+starting data ports as applicable to the transport.
+
+Append `--dry-run` to check the namespace bindings and routes, validate both
+role configurations, and print each YAML without sending traffic. The harness
+checks each TCP or UDP queue's actual source and destination ports in both
+namespaces. Each live
+attempt saves separate `server` and `client` YAML, logs, and native JSON. The
+summary checks that the two reports agree and counts each endpoint once.
+It records application rates, measurement durations, drain and error counts,
+and the directional physical-port samples. `wire_evidence` records path
+evidence separately from attempt status. A verified path requires positive
+stable sender TX and receiver RX PHY byte-rate samples. A TCP control handshake
+can increment PHY packet counters by itself, so check `wire_evidence` before
+using a completed attempt as a cabled result.
+
+## Sweep cabled latency
+
+Add `--test lat` to either cabled harness command and use `--samples` and
+`--warmup-samples` in place of the bandwidth durations. Each queue measures
+10,000 probes after 1,000 warmup probes by default. Latency uses a batch size
+of 1 and defaults to 64 bytes. Raw sizes are L2 frame bytes excluding FCS.
+RoCE, TCP, and UDP sizes are application payload bytes with an 8-byte minimum.
+`--timeout` sets the native per-probe and phase timeout, which defaults to
+5 seconds. For paired IP runs, `--attempt-timeout` overrides the harness
+deadline, which accounts for peer setup, probe count, and a possible retry
+with CPU timing. `--realtime-priority` requests `SCHED_FIFO` for the application
+threads where permitted.
+
+```bash
+sudo python3 scripts/run_benchmark_harness.py --perftest ./build/daqiri_perftest \
+  --test lat --tx-port enp1s0f0 --rx-port enp1s0f1 --engine ibverbs \
+  --packet-size 64 --packet-size 1024 --repeats 2 --output-dir results/raw-lat-direct
+```
+
+Raw ibverbs and RoCE default to direct polling. DPDK, TCP, and UDP use
+indirect polling. To compare raw ibverbs polling modes, repeat the command
+with `--tx-poll indirect --rx-poll indirect` and a fresh results directory.
+Explicit poller cores select indirect polling for that direction. For paired
+RoCE, `--tx-cores` applies to the client TX poller and `--rx-cores` applies
+to the server RX poller. `--tx-app-cores` and `--rx-app-cores` pin the two
+peers' application threads independently.
+
+`summary.csv` records attempt status. `latency.csv` records one row per
+queue and direction per attempt with software and hardware sample counts,
+minimum, median, p95, p99, maximum, timing methods, and timeouts. Each attempt
+retains the native `perftest.json`, `samples.csv`, validated YAML, and logs,
+with separate artifacts for each IP peer. The participant configuration in
+`perftest.json` records the settings used at runtime, including any fallback.
+Both peers report the same measurements, so the
+harness checks agreement and writes each queue once. Software values use
+same-host one-way timing or application RTT according to the method column.
+Hardware values are signed nanoseconds and hardware statistics are blank when
+timestamps are unavailable. Native latency collects no PHY counters, so the
+harness marks the wire path unverified.
+
+Use the [example benchmark runner](https://github.com/nvidia/daqiri/blob/main/examples/run_cabled_loopback_bench.sh)
+to reproduce its published platform profiles, including its specific latency
+settings, pacing controls, and RoCE/TCP/UDP and raw GPU workloads.
+
 ## Control the workload
 
 - `--packet-size` and comma-separated `--packet-sizes` select raw Ethernet L2 frame bytes excluding FCS. `--message-size` and `--message-sizes` select application message bytes. Use one size selector per run. The original `--size` and `--sizes` keep their transport-dependent units.

@@ -5,9 +5,12 @@
  */
 
 #include <daqiri/daqiri.h>
+#include <cuda_runtime_api.h>
 #include <yaml-cpp/yaml.h>
 
 #include "tcp_record.h"
+#include "../bench_pipeline.h"
+#include "../bench_workload.h"
 #include "../rdma_receive_batch.h"
 #include "../rdma_pingpong.h"
 
@@ -44,6 +47,7 @@ namespace {
 using daqiri::BurstParams;
 using daqiri::RDMAOpCode;
 using daqiri::Status;
+using daqiri::bench::BenchWorkload;
 using namespace std::chrono_literals;
 
 constexpr int kTimestampUnavailable = 3;
@@ -69,6 +73,12 @@ void check(Status status, const char* action) {
   if (status != Status::SUCCESS) {
     throw std::runtime_error(std::string(action) + " failed with status " +
                              std::to_string(static_cast<int>(status)));
+  }
+}
+
+void check_cuda(cudaError_t status, const char* action) {
+  if (status != cudaSuccess) {
+    throw std::runtime_error(std::string(action) + ": " + cudaGetErrorString(status));
   }
 }
 
@@ -147,14 +157,62 @@ class Control {
   uint64_t timeout_;
 };
 
+struct WorkloadSettings {
+  BenchWorkload kind = BenchWorkload::None;
+  uint32_t window_packets = 0;
+  int fft_len = 0;
+  int gemm_dim = 0;
+  int payload_bytes = 0;
+  uint64_t window_bytes = 0;
+  uint64_t input_bytes = 0;
+
+  WorkloadSettings(const YAML::Node& node, bool supported, int frame_bytes, int message_size) {
+    if (!node) return;
+    const auto name = node["kind"].as<std::string>();
+    if (!supported) throw std::runtime_error("GPU workload requires raw ibverbs bandwidth");
+    if (name == "fft") {
+      kind = BenchWorkload::Fft;
+      fft_len = node["fft_len"].as<int>();
+    } else if (name == "gemm" || name == "gemm_fp16") {
+      kind = name == "gemm" ? BenchWorkload::Gemm : BenchWorkload::GemmFp16;
+      gemm_dim = node["gemm_dim"].as<int>();
+    } else {
+      throw std::runtime_error("unknown GPU workload: " + name);
+    }
+    window_packets = node["window_packets"].as<uint32_t>();
+    payload_bytes = message_size ? message_size : frame_bytes - kRawHeader;
+    if (!window_packets || window_packets > 65535 || frame_bytes <= kRawHeader ||
+        payload_bytes <= 0 || payload_bytes > frame_bytes - kRawHeader) {
+      throw std::runtime_error("invalid GPU workload window or frame layout");
+    }
+    window_bytes = static_cast<uint64_t>(window_packets) * payload_bytes;
+    if (kind == BenchWorkload::Fft) {
+      if (fft_len < 2) throw std::runtime_error("GPU workload FFT length must be at least 2");
+      const auto transform_bytes = static_cast<uint64_t>(fft_len) * 8;  // two FP32 components
+      input_bytes = (window_bytes / transform_bytes) * transform_bytes;
+    } else {
+      if (gemm_dim < 64 || gemm_dim % 8) {
+        throw std::runtime_error(
+            "GPU workload GEMM dimension must be a multiple of 8 and at least 64");
+      }
+      input_bytes =
+          static_cast<uint64_t>(gemm_dim) * gemm_dim * (kind == BenchWorkload::GemmFp16 ? 2 : 4);
+    }
+    if (!input_bytes || input_bytes > window_bytes) {
+      throw std::runtime_error("GPU workload input does not fit in the receive window");
+    }
+  }
+};
+
 struct Settings {
   std::string transport, role, client_ip, server_ip;
   bool raw, roce, tcp, latency, hardware, rtt, hardware_rtt, bidirectional, tx_direct, rx_direct;
   bool direct_roce_rtt, named_sender, prepared_device_frames, opaque_payload;
   int bytes, message_size, batch, rx_depth, tx_depth, samples, warmup_samples, realtime_priority;
   uint64_t duration, warmup, timeout;
+  WorkloadSettings workload;
 
-  explicit Settings(const YAML::Node& cfg)
+  Settings(const YAML::Node& cfg, const std::string& engine)
       : transport(cfg["transport"].as<std::string>()),
         role(cfg["role"].as<std::string>()),
         client_ip(cfg["client_ip"].as<std::string>()),
@@ -183,7 +241,8 @@ struct Settings {
         realtime_priority(cfg["realtime_priority"].as<int>(0)),
         duration(ns(std::chrono::seconds(cfg["seconds"].as<int>()))),
         warmup(ns(std::chrono::seconds(cfg["warmup_seconds"].as<int>()))),
-        timeout(ns(std::chrono::seconds(cfg["timeout"].as<int>()))) {}
+        timeout(ns(std::chrono::seconds(cfg["timeout"].as<int>()))),
+        workload(cfg["workload"], raw && !latency && engine == "ibverbs", bytes, message_size) {}
 
   int application_bytes() const {
     return message_size ? message_size : bytes;
@@ -197,13 +256,136 @@ struct Settings {
 
 struct Segment {
   std::string name;
-  int capacity;
-  bool device;
+  int capacity, affinity;
+  bool device, pinned;
 
   explicit Segment(const YAML::Node& node)
       : name(node["name"].as<std::string>()),
         capacity(node["buf_size"].as<int>()),
-        device(node["kind"].as<std::string>() == "device") {}
+        affinity(node["affinity"].as<int>(0)),
+        device(node["kind"].as<std::string>() == "device"),
+        pinned(node["kind"].as<std::string>() == "host_pinned") {}
+};
+
+struct FreeRx {
+  bool roce;
+  void operator()(BurstParams* burst) const {
+    if (roce)
+      daqiri::free_tx_burst(burst);
+    else
+      daqiri::free_all_packets_and_burst_rx(burst);
+  }
+};
+using RxBurst = std::unique_ptr<BurstParams, FreeRx>;
+
+struct WorkloadCounts {
+  uint64_t windows = 0;
+  uint64_t partial_packets = 0;
+};
+
+class GpuReceiver {
+ public:
+  GpuReceiver(const WorkloadSettings& settings, const Segment& region) : cfg_(settings) {
+    check_cuda(cudaSetDevice(region.affinity), "select RX workload GPU");
+    if (region.pinned) {
+      int uva = 0, map_host = 0;
+      check_cuda(cudaDeviceGetAttribute(&uva, cudaDevAttrUnifiedAddressing, region.affinity),
+                 "query RX workload GPU unified addressing");
+      check_cuda(cudaDeviceGetAttribute(&map_host, cudaDevAttrCanMapHostMemory, region.affinity),
+                 "query RX workload GPU host memory mapping");
+      // DAQIRI uses cudaHostAlloc with default flags, for which CUDA's unified
+      // virtual address is both the host and device pointer.
+      if (!uva || !map_host)
+        throw std::runtime_error("RX workload requires GPU-mapped host_pinned memory");
+    } else {
+#if CUDART_VERSION >= 11030
+      int ordering = 0;
+      check_cuda(cudaDeviceGetAttribute(&ordering, cudaDevAttrGPUDirectRDMAWritesOrdering,
+                                        region.affinity),
+                 "query RX workload GPUDirect write ordering");
+      flush_device_writes_ = ordering < cudaGPUDirectRDMAWritesOrderingOwner;
+      flush_device_writes();
+#else
+      throw std::runtime_error("device RX workload requires CUDA 11.3+ GPUDirect visibility APIs");
+#endif
+    }
+    if (!workload_.init(cfg_.kind, cfg_.window_bytes, 1, cfg_.gemm_dim, cfg_.fft_len) ||
+        !pipeline_.init(daqiri::bench::ReorderMode::GatherOnly, cfg_.window_packets,
+                        cfg_.payload_bytes, kRawHeader, 0, 0, false, workload_.stream())) {
+      throw std::runtime_error("initialize RX GPU workload");
+    }
+    retained_.reserve(kMaxRetainedBursts);
+  }
+
+  // Return whether this burst still owns one or more pending gather pointers.
+  bool add_packet(BurstParams* burst, int index) {
+    const auto length = daqiri::get_segment_packet_length(burst, 0, index);
+    const auto* ptr = daqiri::get_segment_packet_ptr(burst, 0, index);
+    if (!ptr || length < kRawHeader + cfg_.payload_bytes) {
+      throw std::runtime_error("RX packet segment does not cover the GPU workload payload");
+    }
+    pipeline_.add_device_packet(ptr);
+    if (gathered_ + pipeline_.collected() == cfg_.window_packets) flush();
+    return pipeline_.collected() != 0;
+  }
+
+  void retain(RxBurst burst) {
+    retained_.push_back(std::move(burst));
+    if (retained_.size() == kMaxRetainedBursts) flush();
+  }
+
+  void flush() {
+    const auto pending = pipeline_.collected();
+    if (!pending) return;
+    flush_device_writes();
+    const auto* input = pipeline_.gather_batch(gathered_);
+    if (!input) {
+      workload_.sync_checked();
+      throw std::runtime_error("enqueue RX GPU payload gather");
+    }
+    gathered_ += pending;
+    if (gathered_ == cfg_.window_packets) {
+      if (!workload_.run_synchronized(input)) throw std::runtime_error("execute RX GPU workload");
+      ++counts_.windows;
+      gathered_ = 0;
+    } else if (!workload_.sync_checked()) {
+      throw std::runtime_error("complete RX GPU payload gather");
+    }
+    pipeline_.reset_batch();
+    retained_.clear();
+  }
+
+  WorkloadCounts finish_phase() {
+    // Discard a partial window. A phase never supplies bytes to a later phase.
+    counts_.partial_packets = gathered_ + pipeline_.collected();
+    gathered_ = 0;
+    pipeline_.reset_batch();
+    retained_.clear();
+    return std::exchange(counts_, {});
+  }
+
+ private:
+  void flush_device_writes() {
+#if CUDART_VERSION >= 11030
+    if (flush_device_writes_) {
+      check_cuda(cudaDeviceFlushGPUDirectRDMAWrites(cudaFlushGPUDirectRDMAWritesTargetCurrentDevice,
+                                                    cudaFlushGPUDirectRDMAWritesToOwner),
+                 "make device RX writes visible to the workload GPU");
+    }
+#endif
+  }
+
+  // Limit the number of leased metadata objects, independently of the window
+  // size and normal burst size. Also flush on RX idle to repost an MPRQ WQE
+  // even if its remaining receive credits are blocked by these leases.
+  static constexpr size_t kMaxRetainedBursts = 8;
+  const WorkloadSettings& cfg_;
+  daqiri::bench::GpuWorkload workload_;
+  daqiri::bench::ReorderPipeline pipeline_;
+  uint32_t gathered_ = 0;
+  bool flush_device_writes_ = false;
+  WorkloadCounts counts_;
+  std::vector<RxBurst> retained_;
 };
 
 struct Counts {
@@ -248,6 +430,11 @@ class Lane {
       if (rx_.back().device && !cfg_.opaque_payload) {
         throw std::runtime_error("device RX requires opaque payload buffers");
       }
+    }
+    if (settings.workload.kind != BenchWorkload::None && (server || cfg_.bidirectional) &&
+        (rx_.size() != 1 || (!rx_[0].device && !rx_[0].pinned) || rx_[0].capacity < cfg_.bytes)) {
+      throw std::runtime_error(
+          "GPU workload requires a single full-frame host_pinned or device RX region");
     }
     if (cfg_.prepared_device_frames && !tx_.empty() &&
         (!cfg_.raw || cfg_.latency || cfg_.named_sender || cfg_.tx_direct || cfg_.batch < 2 ||
@@ -393,7 +580,12 @@ class Lane {
     return true;
   }
 
-  bool poll_bandwidth(Counts& counts, bool receive) {
+  std::unique_ptr<GpuReceiver> make_gpu_receiver() const {
+    if (cfg_.workload.kind == BenchWorkload::None) return {};
+    return std::make_unique<GpuReceiver>(cfg_.workload, rx_.front());
+  }
+
+  bool poll_bandwidth(Counts& counts, bool receive, GpuReceiver* gpu = nullptr) {
     if (cfg_.roce && cfg_.rx_direct && cfg_.tx_direct && server && !cfg_.bidirectional &&
         bulk_receive_) {
       daqiri::bench::RdmaReceiveBatch batch;
@@ -413,8 +605,12 @@ class Lane {
       bulk_receive_ = false;
     }
     auto burst = poll(false, nullptr);
-    if (!burst) return false;
+    if (!burst) {
+      if (gpu) gpu->flush();
+      return false;
+    }
     if (completion_is_send(burst.get())) return true;
+    bool retain = false;
     if (receive) {
       for (int i = 0; i < packet_count(burst.get()); ++i) {
         const auto length = daqiri::get_packet_length(burst.get(), i);
@@ -423,12 +619,14 @@ class Lane {
         } else if (matches_frame_length(length)) {
           counts.bytes += cfg_.application_bytes();
           ++counts.packets;
+          if (gpu) retain = gpu->add_packet(burst.get(), i);
         } else {
           ++counts.errors;
         }
       }
       if (cfg_.tcp) counts.packets = counts.bytes / cfg_.bytes;
     }
+    if (retain) gpu->retain(std::move(burst));
     if (cfg_.roce) {
       // A completed single receive still owns its registered buffer. Post it again as
       // soon as it has been counted, including during the phase's unmeasured drain.
@@ -525,17 +723,6 @@ class Lane {
   const bool tcp_rx_shares_app_cpu;
 
  private:
-  struct FreeRx {
-    bool roce;
-    void operator()(BurstParams* burst) const {
-      if (roce)
-        daqiri::free_tx_burst(burst);
-      else
-        daqiri::free_all_packets_and_burst_rx(burst);
-    }
-  };
-  using RxBurst = std::unique_ptr<BurstParams, FreeRx>;
-
   RxBurst poll(bool timed, uint64_t* stamp) {
     BurstParams* burst = nullptr;
     const auto status = cfg_.raw ? daqiri::get_rx_burst(&burst, port_id_, qid_)
@@ -769,6 +956,7 @@ struct Phase {
 
 struct BandwidthResult {
   Counts tx, rx, rx_drain;
+  WorkloadCounts workload;
 };
 
 // App threads live across warmup, measurement and draining. Direct queues keep
@@ -825,7 +1013,17 @@ class Bandwidth {
       const auto& lane = lanes_[i];
       const auto& result = results_[i];
       if (has_tx(lane)) rows.push_back(row(lane, true, result.tx, {}));
-      if (has_rx(lane)) rows.push_back(row(lane, false, result.rx, result.rx_drain));
+      if (has_rx(lane)) {
+        auto received = row(lane, false, result.rx, result.rx_drain);
+        if (cfg_.workload.kind != BenchWorkload::None) {
+          auto stats = received["workload"];
+          stats["windows"] = result.workload.windows;
+          stats["payload_bytes"] = result.workload.windows * cfg_.workload.window_bytes;
+          stats["input_bytes"] = result.workload.windows * cfg_.workload.input_bytes;
+          stats["partial_packets"] = result.workload.partial_packets;
+        }
+        rows.push_back(received);
+      }
     }
     return rows;
   }
@@ -861,6 +1059,7 @@ class Bandwidth {
     try {
       lane.bind_thread(cfg_.tcp && rx && cfg_.bidirectional);
       if (rx) lane.prime();
+      auto gpu = rx ? lane.make_gpu_receiver() : nullptr;
       unsigned generation = 0;
       while (true) {
         Phase phase;
@@ -875,11 +1074,17 @@ class Bandwidth {
           phase = phase_;
           measure = measure_;
         }
-        auto result = measure_lane(lane, phase, tx, rx);
+        auto result = measure_lane(lane, phase, tx, rx, gpu.get());
         if (measure && tx) results_[index].tx = result.tx;
         if (measure && rx) {
           results_[index].rx = result.rx;
           results_[index].rx_drain = result.rx_drain;
+          results_[index].workload = result.workload;
+          if (gpu && !result.workload.windows) {
+            throw std::runtime_error(std::string("GPU workload completed no receive windows on ") +
+                                     (lane.server ? "server" : "client") + " queue " +
+                                     std::to_string(lane.queue));
+          }
         }
       }
     } catch (...) {
@@ -890,7 +1095,7 @@ class Bandwidth {
     }
   }
 
-  BandwidthResult measure_lane(Lane& lane, Phase phase, bool tx, bool rx) const {
+  BandwidthResult measure_lane(Lane& lane, Phase phase, bool tx, bool rx, GpuReceiver* gpu) const {
     BandwidthResult result;
     Counts before;
     while (!stopping_ && now_ns() < phase.start) {
@@ -903,7 +1108,7 @@ class Bandwidth {
         cfg_.tcp && !cfg_.bidirectional && rx && !tx && lane.tcp_rx_shares_app_cpu;
     while (!stopping_ && now_ns() < end) {
       bool active = false;
-      if (rx || cfg_.roce) active = lane.poll_bandwidth(result.rx, rx);
+      if (rx || cfg_.roce) active = lane.poll_bandwidth(result.rx, rx, gpu);
       if (rx) lane.refill();
       if (tx) active = lane.send_bandwidth(result.tx) || active;
       if (!active && wait_for_tcp_rx) {
@@ -913,6 +1118,7 @@ class Bandwidth {
         std::this_thread::yield();
       }
     }
+    if (gpu) result.workload = gpu->finish_phase();
     while (!stopping_ && (rx || cfg_.roce) && now_ns() < end + ns(kDrainTime)) {
       const bool active = lane.poll_bandwidth(result.rx_drain, rx);
       if (rx) lane.refill();
@@ -1203,7 +1409,8 @@ int main(int argc, char** argv) {
   std::signal(SIGPIPE, SIG_IGN);
   try {
     const auto document = YAML::LoadFile(argv[1]);
-    const Settings cfg(document["perftest"]);
+    const Settings cfg(document["perftest"],
+                       document["daqiri"]["cfg"]["engine"].as<std::string>(""));
     const Control control(fd, cfg.timeout * 2);
     // Stop-and-wait RoCE needs a completion for every probe.
     if (cfg.latency && cfg.roce) setenv("DAQIRI_RDMA_SEND_SIGNAL_EVERY", "1", 1);

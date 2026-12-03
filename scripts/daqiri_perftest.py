@@ -35,7 +35,9 @@ for hint in ("@DAQIRI_CONFIG_GENERATOR_MODULE_HINT@", "@CMAKE_CURRENT_SOURCE_DIR
         break
 
 from daqiri_config.core import ConfigError, render_document
-from daqiri_config.perftest import build_config, frame_size, physical_port_groups, region_arg, resolve
+from daqiri_config.perftest import (
+    add_workload_arguments, build_config, frame_size, physical_port_groups, region_arg, resolve,
+)
 
 MAX_CONTROL_BYTES = 64 * 1024 * 1024
 MAX_PACING_GBPS = (2**32 - 1) // 1_000_000
@@ -126,6 +128,13 @@ def interface_pair(value: str) -> tuple[str, str]:
     return first, second
 
 
+def roce_memory_placement(value: str) -> tuple[str, int]:
+    kind, _, affinity = value.partition(":")
+    if kind not in ("host_pinned", "device") or not affinity:
+        raise argparse.ArgumentTypeError("expected host_pinned:affinity or device:affinity")
+    return kind, region(f"{kind}:1:1:{affinity}").affinity
+
+
 def parse_args(argv: list[str] | None = None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("test", choices=("bw", "lat"))
@@ -161,6 +170,7 @@ def parse_args(argv: list[str] | None = None):
     parser.add_argument("--app-cores", type=lambda s: [integer(v) for v in s.split(",")])
     parser.add_argument("--rx-app-cores", type=lambda s: [integer(v) for v in s.split(",")],
                         help="dedicated application readers for bidirectional TCP bandwidth")
+    parser.add_argument("--default-roce-memory", type=roce_memory_placement, help=argparse.SUPPRESS)
     for direction in ("rx", "tx"):
         parser.add_argument(f"--{direction}-mr", action="append", type=region,
                             metavar="KIND:BYTES:COUNT[:AFFINITY]")
@@ -184,6 +194,7 @@ def parse_args(argv: list[str] | None = None):
                        help="comma-separated message payload sizes")
     parser.add_argument("--seconds", type=positive, default=10)
     parser.add_argument("--warmup-seconds", type=integer, default=2)
+    add_workload_arguments(parser)
     parser.add_argument("--samples", type=positive, default=10_000)
     parser.add_argument("--warmup-samples", type=integer, default=1_000)
     parser.add_argument("--hardware-rtt", action="store_true",
@@ -208,6 +219,8 @@ def parse_args(argv: list[str] | None = None):
         parser.error("--realtime-priority requires lat and a priority from 1 to 98")
     if args.transport != "roce" and (args.rx_depth or args.tx_depth):
         parser.error("RX and TX depth options require RoCE")
+    if args.transport != "roce" and args.default_roce_memory is not None:
+        parser.error("--default-roce-memory requires RoCE")
     if args.timeout > 300:
         parser.error("--timeout must be at most 300 seconds")
     return args
@@ -471,6 +484,8 @@ def settings(args, *, for_peer: bool = False) -> dict:
     # Older peers can still match the settings of an unpaced run.
     if args.pacing_gbps or not for_peer:
         result["requested_pacing_gbps"] = args.pacing_gbps
+    if args.gpu_workload:
+        result["workload"] = args.gpu_workload
     return result
 
 
@@ -808,6 +823,18 @@ def print_report(report):
                 "Direction", "Q", "Side",
                 "Frames" if packets else "Messages", "Mpps" if packets else "Mmsg/s", "Gb/s", "Errors", "Drain"),
                 results, left=("Interface", "Direction", "Side"))
+    if workload := report["settings"].get("workload"):
+        shape = (f"length {workload['fft_len']}" if workload["kind"] == "fft"
+                 else f"dimension {workload['gemm_dim']}")
+        work_rows = [(size, *((row["pair_id"], row["netdev"]) if paired else ()),
+                      row["direction"], row["queue"], f"{stats['windows']:,}",
+                      f"{stats['payload_bytes']:,}", f"{stats['input_bytes']:,}",
+                      f"{stats['partial_packets']:,}")
+                     for size, row in rows if (stats := row.get("workload"))]
+        print_table(f"GPU receive workload ({workload['kind']}, {shape}, "
+                    f"{workload['window_packets']:,} packets per window)",
+                    (size_column, "Direction", "Q", "Windows", "Payload B", "Compute input B",
+                     "Partial packets"), work_rows, left=("Direction",))
     counters = []
     for case in cases:
         for counter in case["counters"]:

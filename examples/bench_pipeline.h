@@ -89,6 +89,12 @@ class ReorderPipeline {
   // disabled or nothing was collected.
   const void* finish_batch();
 
+  // Append the collected GatherOnly pointers to the given slot in the owned
+  // output. Always copies into the output, including a single unaligned packet.
+  // Returns the start of the output, or nullptr on invalid input or enqueue
+  // failure. The caller must synchronize before reusing pointers or packet data.
+  const void* gather_batch(uint32_t first_slot);
+
   size_t batch_bytes() const {
     return batch_bytes_;
   }
