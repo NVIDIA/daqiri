@@ -916,6 +916,36 @@ writes raw or pcap output with the synchronous API, the asynchronous API, or bot
 to send real Ethernet/IPv4/UDP frames out of a NIC and receive them back through a
 hardware RX port.
 
+### Replaying UDP from a PCAP file
+
+Include `<daqiri/pcap_replay.h>` after initializing the raw engine. Select a static,
+single-region host-backed TX queue and give the replay call exclusive use of it.
+Use the queue's owning thread for direct TX. The result reports submissions and
+any skipped records or TX failures. Before engine shutdown, wait for the TX
+queue to drain to give the final submissions time to complete.
+
+```cpp
+#include <daqiri/daqiri.h>
+#include <daqiri/pcap_replay.h>
+
+// After a successful daqiri_init() with the raw ibverbs or DPDK engine:
+daqiri::PcapReplayOptions options;
+options.capture_path = "udp-capture.pcap";
+options.interface_name = "tx_port";
+options.queue_id = 0;
+options.timing = daqiri::PcapReplayTiming::CAPTURE;
+options.speed = 2;
+options.overrides.dst_ip = {{192, 0, 2, 20}};
+options.overrides.dst_port = 5000;
+
+const auto result = daqiri::replay_pcap(options);
+const auto drain = daqiri::wait_for_tx_idle(5000);
+// Check result.status, result.error, and drain before shutting down.
+```
+
+See [Capture and Replay UDP Traffic](../tutorials/pcap-replay.md) for the CLI,
+supported packet types, and timing behavior.
+
 ### Writing Raw Packets to S3
 
 Build with `DAQIRI_ENABLE_S3=ON` to upload raw packet objects through AWS SDK

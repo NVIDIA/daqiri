@@ -45,6 +45,9 @@ bool validate_network_config(const NetworkConfig& config);
 bool validate_queue_memory_regions(const NetworkConfig& config, const CommonQueueConfig& queue,
                                    bool rx);
 
+class Engine;
+Engine* get_active_engine();
+
 struct AllocRegion {
   enum class Deallocator {
     NONE,
@@ -141,6 +144,7 @@ class Engine {
 
   virtual void initialize() = 0;
   virtual bool is_initialized() const { return initialized_; }
+  const NetworkConfig& config() const { return cfg_; }
   virtual bool set_config_and_initialize(const NetworkConfig& cfg) = 0;
   Status set_external_memory_regions(const NetworkConfig& cfg,
                                      const MemoryRegionBindings& bindings);

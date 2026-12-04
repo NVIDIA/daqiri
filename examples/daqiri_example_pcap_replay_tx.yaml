@@ -1,0 +1,30 @@
+%YAML 1.2
+---
+# Replace the PCI address and CPU placeholders before running.
+# The raw DPDK engine can also use this layout with engine: "dpdk".
+daqiri:
+  cfg:
+    version: 1
+    stream_type: "raw"
+    engine: "ibverbs"
+    master_core: <3>
+    log_level: "info"
+
+    memory_regions:
+    - name: "replay_tx"
+      kind: "host_pinned"
+      affinity: 0
+      num_bufs: 8192
+      buf_size: 2048
+
+    interfaces:
+    - name: "tx_port"
+      address: <TX_PCIe_ADDR>
+      tx:
+        queues:
+        - name: "tx_q_0"
+          id: 0
+          cpu_core: <11>
+          batch_size: 256
+          memory_regions:
+            - "replay_tx"

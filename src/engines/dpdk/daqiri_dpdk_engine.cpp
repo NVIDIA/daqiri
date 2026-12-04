@@ -7187,6 +7187,7 @@ void DpdkEngine::free_tx_metadata(BurstParams* burst) {
 }
 
 Status DpdkEngine::wait_for_tx_idle(uint32_t timeout_ms) {
+  const bool software_loopback = loopback_ == LoopbackType::LOOPBACK_TYPE_SW;
   const auto pool_is_full = [](const rte_mempool *pool) {
     return pool == nullptr || rte_mempool_full(pool) != 0;
   };
@@ -7208,6 +7209,11 @@ Status DpdkEngine::wait_for_tx_idle(uint32_t timeout_ms) {
       if (!pool_is_full(pool)) {
         return false;
       }
+    }
+    if (software_loopback) {
+      // The loopback RX worker returns the TX metadata and pointer arrays at
+      // handoff. The RX application still owns the mbufs until it frees them.
+      return true;
     }
     // PMDs commonly reclaim TX descriptors from a later tx_burst call. At
     // end-of-run there is no later burst, so explicitly reap the final
@@ -7273,15 +7279,17 @@ Status DpdkEngine::wait_for_tx_idle(uint32_t timeout_ms) {
     DAQIRI_LOG_WARN("TX idle timeout: metadata pool available={}/{}",
                     rte_mempool_avail_count(tx_metadata), tx_metadata->size);
   }
-  for (const auto &intf : cfg_.ifs_) {
-    for (const auto &queue : intf.tx_.queues_) {
-      DAQIRI_LOG_WARN(
-          "TX idle timeout: descriptor status port={} queue={} tail={} next={} previous={}",
-          intf.port_id_, queue.common_.id_,
-          rte_eth_tx_descriptor_status(intf.port_id_, queue.common_.id_, 0),
-          rte_eth_tx_descriptor_status(intf.port_id_, queue.common_.id_, 1),
-          rte_eth_tx_descriptor_status(intf.port_id_, queue.common_.id_,
-                                       default_num_tx_desc - 1));
+  if (!software_loopback) {
+    for (const auto &intf : cfg_.ifs_) {
+      for (const auto &queue : intf.tx_.queues_) {
+        DAQIRI_LOG_WARN(
+            "TX idle timeout: descriptor status port={} queue={} tail={} next={} previous={}",
+            intf.port_id_, queue.common_.id_,
+            rte_eth_tx_descriptor_status(intf.port_id_, queue.common_.id_, 0),
+            rte_eth_tx_descriptor_status(intf.port_id_, queue.common_.id_, 1),
+            rte_eth_tx_descriptor_status(intf.port_id_, queue.common_.id_,
+                                         default_num_tx_desc - 1));
+      }
     }
   }
   for (const auto &[key, ring] : tx_rings) {
