@@ -23,7 +23,10 @@ BDF = re.compile(r"(?:[0-9a-fA-F]{4}:)?[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-7]")
 MEMORY_KINDS = ("host", "host_pinned", "device", "huge")
 MIN_ETHERNET_FRAME_SIZE = 60  # L2 bytes excluding FCS.
 IBVERBS_DEFAULT_RX_BUFFER_MIN = 1024
+SOCKET_PAYLOAD_FIELD_MAX = 65535
+WORKER_LENGTH_MAX = 2**31 - 1
 ROCE_MAX_WR = 1024
+ROCE_DEFAULT_REGION_BYTES = 256 * 1024**2  # 4096 buffers of 64 KiB.
 # A single receive occupies one of the engine's shared TX burst slots.
 # Keep this capacity in sync with RdmaEngine::setup_pools_and_rings().
 ROCE_BURST_SLOTS = 2047
@@ -52,7 +55,7 @@ def region_arg(value: str) -> Region:
         result = Region(parts[0], *(int(part) for part in parts[1:]))
     except ValueError as exc:
         raise ConfigError("memory region dimensions must be integers") from exc
-    if not (0 < result.buf_size <= 65535 and 0 < result.num_bufs < 2**31
+    if not (0 < result.buf_size <= WORKER_LENGTH_MAX and 0 < result.num_bufs < 2**31
             and 0 <= result.affinity <= 65535):
         raise ConfigError("invalid memory region size, buffer count or affinity")
     return result
@@ -142,7 +145,7 @@ def resolve_sizes(args) -> None:
     else:
         minimum = 8 if args.test == "lat" else 1
         maximum = (RAW_MAX_FRAME_SIZE - UDP_IPV4_HEADER_SIZE if args.raw
-                   else 65507 if args.transport == "udp" else 65535)
+                   else 65507 if args.transport == "udp" else WORKER_LENGTH_MAX)
     if len(set(args.sizes)) != len(args.sizes) or not all(minimum <= n <= maximum for n in args.sizes):
         raise ConfigError(f"{args.size_kind} sizes must be distinct and between "
                           f"{minimum} and {maximum} bytes")
@@ -332,14 +335,24 @@ def resolve(args) -> list[str]:
                 raise ConfigError(f"{role} route to {peer} uses {route.get('dev')}, "
                                   f"expected {args.interfaces[role].name}")
 
-    args.batch_size = args.batch_size or (1 if args.test == "lat" else 32)
+    largest_size = max(args.sizes)
+    roce_buffers = max(1, ROCE_DEFAULT_REGION_BYTES // largest_size)
+    default_batch = 1 if args.test == "lat" else 32
+    if args.roce and ((args.tx_poll == "indirect" and not args.tx_mr)
+                      or (args.rx_poll == "indirect" and not args.rx_mr)):
+        default_batch = min(default_batch, roce_buffers)
+    args.batch_size = args.batch_size or default_batch
     if args.batch_size > 65535:
         raise ConfigError("--batch-size must not exceed 65535")
     if args.test == "lat" and args.batch_size != 1:
         raise ConfigError("latency requires --batch-size 1")
     if args.transport == "udp" and args.batch_size > 32:
         raise ConfigError("UDP supports batch sizes up to 32")
-    args.tx_depth = args.tx_depth or 128
+    tx_batch = 1 if args.tx_poll == "direct" else args.batch_size
+    default_tx_depth = 128
+    if args.roce and not args.tx_mr:
+        default_tx_depth = min(default_tx_depth, max(roce_buffers, tx_batch))
+    args.tx_depth = args.tx_depth or default_tx_depth
     if args.roce and max(args.tx_depth, args.rx_depth or 0, args.batch_size) > ROCE_MAX_WR:
         raise ConfigError("RoCE queue depths and batch size must not exceed 1024")
     if args.roce and args.tx_poll == "indirect" and args.batch_size > args.tx_depth:
@@ -347,13 +360,13 @@ def resolve(args) -> list[str]:
     if args.roce and args.test == "bw":
         rx_lanes = args.queues * sum(role == "server" or args.bidirectional for role in args.roles)
         tx_lanes = args.queues * sum(role == "client" or args.bidirectional for role in args.roles)
-        tx_batch = 1 if args.tx_poll == "direct" else args.batch_size
         tx_slots = tx_lanes * (args.tx_depth // tx_batch)
         rx_limit = min(ROCE_MAX_WR, (ROCE_BURST_SLOTS - tx_slots) // rx_lanes) if rx_lanes else ROCE_MAX_WR
         if rx_limit < 1 or (args.rx_depth and args.rx_depth > rx_limit):
             raise ConfigError("RoCE receive depth exceeds the shared burst pool budget "
                               f"({max(0, rx_limit)} receives per queue with this layout)")
-        args.rx_depth = args.rx_depth or min([rx_limit] + [r.num_bufs for r in args.rx_mr or ()])
+        rx_buffers = min(r.num_bufs for r in args.rx_mr) if args.rx_mr else roce_buffers
+        args.rx_depth = args.rx_depth or min(rx_limit, rx_buffers)
     else:
         args.rx_depth = args.rx_depth or 1
         if args.roce and len(args.roles) * args.queues * (args.rx_depth + 1) > ROCE_BURST_SLOTS:
@@ -366,7 +379,7 @@ def resolve(args) -> list[str]:
                                    and not args.named_sender and args.tx_poll == "indirect"
                                    and args.batch_size > 1 and len(tx_regions) == 1
                                    and tx_regions[0].kind == "device"
-                                   and tx_regions[0].buf_size >= max(args.sizes))
+                                   and tx_regions[0].buf_size >= largest_size)
     if args.raw and not (args.named_sender or args.prepared_device_frames):
         header_bytes = 0
         for region in args.tx_mr or ():
@@ -383,10 +396,13 @@ def resolve(args) -> list[str]:
         depth = getattr(args, f"{direction}_depth") if args.roce else 0
         mode = getattr(args, f"{direction}_poll")
         batch = args.batch_size if mode == "indirect" else 1
-        default_count = (max(24576, 8192 + 4 * batch) if args.engine == "dpdk"
-                         else max(4096, 2 * batch, depth))
+        if args.roce:
+            default_count = max(min(4096, roce_buffers), batch, depth)
+        else:
+            default_count = (max(24576, 8192 + 4 * batch) if args.engine == "dpdk"
+                             else max(4096, 2 * batch))
         attr = f"{direction}_mr"
-        minimum_size = max(args.sizes)
+        minimum_size = largest_size
         if args.raw:
             frame = frame_size(args, minimum_size)
             minimum_size = (frame - UDP_IPV4_HEADER_SIZE if direction == "tx" and args.named_sender
@@ -400,6 +416,8 @@ def resolve(args) -> list[str]:
             raise ConfigError(f"too many {direction.upper()} segments for {args.transport}")
         if not args.raw and not args.roce and regions[0].kind != "host":
             raise ConfigError("TCP/UDP packet storage uses host memory")
+        if args.transport == "udp" and regions[0].buf_size > SOCKET_PAYLOAD_FIELD_MAX:
+            raise ConfigError(f"{direction.upper()} UDP buffer size must not exceed 65535 bytes")
         minimum_buffers = max(depth, batch * (2 if args.engine == "dpdk" else 1))
         if sum(region.buf_size for region in regions) < minimum_size:
             raise ConfigError(f"{direction.upper()} memory must cover {minimum_size} bytes "
@@ -440,6 +458,8 @@ def resolve(args) -> list[str]:
 def build_config(args, case: int, *, hardware: bool, rtt: bool,
                  peer_direct_polling: bool = False) -> dict:
     size = args.sizes[case]
+    # TCP gets the full buffer capacity from the queue's memory regions.
+    socket_payload = min(SOCKET_PAYLOAD_FIELD_MAX, max(args.sizes))
     if args.hardware_rtt and args.role == "server" and not args.bidirectional:
         hardware = False
     config = {"version": 1, "stream_type": "raw" if args.raw else "socket",
@@ -503,7 +523,7 @@ def build_config(args, case: int, *, hardware: bool, rtt: bool,
                     else:
                         intf["socket_config"].update(
                             remote_addr=f"{args.transport}://{peer}:{peer_port}",
-                            max_payload_size=max(args.sizes), retry_connect_s=1,
+                            max_payload_size=socket_payload, retry_connect_s=1,
                         )
                 interfaces[name] = intf
             intf = interfaces[name]
