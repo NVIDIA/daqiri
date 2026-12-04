@@ -1184,6 +1184,9 @@ Status get_rx_burst(BurstParams **burst);
  * connection
  * @param server True if server, false if client. Used to determine which ring
  * to dequeue from.
+ * @return Runtime TCP returns END_OF_STREAM with a null burst after the peer
+ * closes its send side and queued data has been delivered. The connection can
+ * still transmit until it is closed with socket_close().
  */
 Status get_rx_burst(BurstParams **burst, uintptr_t conn_id, bool server);
 
@@ -1288,12 +1291,32 @@ Status socket_connect_to_server(const std::string &server_addr,
                                 uint16_t server_port,
                                 const std::string &src_addr,
                                 uintptr_t *conn_id);
+// For a runtime data socket, these IDs identify its profile. Poll receive
+// bursts with get_rx_burst(burst, conn_id, false).
 Status socket_get_port_queue(uintptr_t conn_id, uint16_t *port,
                              uint16_t *queue);
 Status socket_get_server_conn_id(const std::string &server_addr,
                                  uint16_t server_port, uintptr_t *conn_id);
 Status socket_setsockopt(uintptr_t conn_id, int level, int optname,
                          const void *optval, size_t optlen);
+
+// Runtime IPv4 sockets use the deferred socket profile. An empty local address
+// uses the profile address, and port 0 requests a kernel-assigned port.
+Status socket_bind_udp(const std::string& local_addr, uint16_t local_port, uintptr_t* conn_id,
+                       uint16_t* bound_port);
+// Bind a runtime UDP socket and set its send destination and receive peer.
+Status socket_connect_udp(const std::string& remote_addr, uint16_t remote_port,
+                          const std::string& local_addr, uint16_t local_port, uintptr_t* conn_id,
+                          uint16_t* bound_port);
+Status socket_listen_tcp(const std::string& local_addr, uint16_t local_port, uintptr_t* listener_id,
+                         uint16_t* bound_port);
+// Poll the listener for one connection. Returns NOT_READY if none is pending.
+Status socket_accept_tcp(uintptr_t listener_id, uintptr_t* conn_id);
+Status socket_connect_tcp(const std::string& remote_addr, uint16_t remote_port,
+                          const std::string& local_addr, uint16_t local_port, uintptr_t* conn_id,
+                          uint16_t* bound_port);
+// Close a runtime socket or listener. Accepted connections have their own handles.
+Status socket_close(uintptr_t socket_id);
 
 // RDMA functions
 Status rdma_connect_to_server(const std::string &server_addr,

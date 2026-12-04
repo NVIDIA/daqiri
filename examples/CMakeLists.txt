@@ -59,6 +59,7 @@ set(DAQIRI_BENCH_CONFIGS
   daqiri_example_gds_write_tx_rx.yaml
   daqiri_example_pcap_writer_sw_loopback.yaml
   daqiri_example_pcap_writer_tx_rx.yaml
+  daqiri_example_runtime_udp.yaml
   daqiri_bench_rdma_tx_rx.yaml
   daqiri_bench_socket_udp_tx_rx.yaml
   daqiri_bench_socket_tcp_tx_rx.yaml
@@ -207,6 +208,13 @@ install(FILES ${DAQIRI_PYTHON_EXAMPLES}
 add_executable(daqiri_example_rdma_read_write rdma_read_write_example.cpp)
 link_daqiri_bench(daqiri_example_rdma_read_write)
 install(TARGETS daqiri_example_rdma_read_write RUNTIME DESTINATION bin)
+
+add_executable(daqiri_example_runtime_udp runtime_udp_example.cpp)
+link_daqiri_bench(daqiri_example_runtime_udp)
+target_link_libraries(daqiri_example_runtime_udp PRIVATE Threads::Threads)
+set_target_properties(daqiri_example_runtime_udp PROPERTIES
+  INSTALL_RPATH "$ORIGIN/../${CMAKE_INSTALL_LIBDIR}")
+install(TARGETS daqiri_example_runtime_udp RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 
 add_executable(daqiri_bench_rdma_latency rdma_latency_bench.cpp)
 link_daqiri_bench(daqiri_bench_rdma_latency)

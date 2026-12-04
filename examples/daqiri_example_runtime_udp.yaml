@@ -1,0 +1,26 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+daqiri:
+  cfg:
+    version: 1
+    stream_type: socket
+    master_core: -1
+    memory_regions:
+    - name: data
+      kind: host
+      affinity: 0
+      num_bufs: 8
+      buf_size: 2048
+    interfaces:
+    - name: runtime_udp
+      address: 127.0.0.1
+      socket_config:
+        mode: deferred
+        local_addr: udp://127.0.0.1
+      rx:
+        queues:
+        - name: rx
+          id: 0
+          cpu_core: -1
+          batch_size: 1
+          memory_regions: [data]

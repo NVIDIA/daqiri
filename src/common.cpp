@@ -1159,6 +1159,54 @@ Status socket_get_port_queue(uintptr_t conn_id, uint16_t* port, uint16_t* queue)
   return g_daqiri_engine->socket_get_port_queue(conn_id, port, queue);
 }
 
+Status socket_bind_udp(const std::string& local_addr, uint16_t local_port, uintptr_t* conn_id,
+                       uint16_t* bound_port) {
+  if (conn_id) *conn_id = 0;
+  if (bound_port) *bound_port = 0;
+  return g_daqiri_engine
+             ? g_daqiri_engine->socket_bind_udp(local_addr, local_port, conn_id, bound_port)
+             : Status::NOT_READY;
+}
+
+Status socket_connect_udp(const std::string& remote_addr, uint16_t remote_port,
+                          const std::string& local_addr, uint16_t local_port, uintptr_t* conn_id,
+                          uint16_t* bound_port) {
+  if (conn_id) *conn_id = 0;
+  if (bound_port) *bound_port = 0;
+  return g_daqiri_engine ? g_daqiri_engine->socket_connect_udp(remote_addr, remote_port, local_addr,
+                                                               local_port, conn_id, bound_port)
+                         : Status::NOT_READY;
+}
+
+Status socket_listen_tcp(const std::string& local_addr, uint16_t local_port, uintptr_t* listener_id,
+                         uint16_t* bound_port) {
+  if (listener_id) *listener_id = 0;
+  if (bound_port) *bound_port = 0;
+  return g_daqiri_engine
+             ? g_daqiri_engine->socket_listen_tcp(local_addr, local_port, listener_id, bound_port)
+             : Status::NOT_READY;
+}
+
+Status socket_accept_tcp(uintptr_t listener_id, uintptr_t* conn_id) {
+  if (conn_id) *conn_id = 0;
+  return g_daqiri_engine ? g_daqiri_engine->socket_accept_tcp(listener_id, conn_id)
+                         : Status::NOT_READY;
+}
+
+Status socket_connect_tcp(const std::string& remote_addr, uint16_t remote_port,
+                          const std::string& local_addr, uint16_t local_port, uintptr_t* conn_id,
+                          uint16_t* bound_port) {
+  if (conn_id) *conn_id = 0;
+  if (bound_port) *bound_port = 0;
+  return g_daqiri_engine ? g_daqiri_engine->socket_connect_tcp(remote_addr, remote_port, local_addr,
+                                                               local_port, conn_id, bound_port)
+                         : Status::NOT_READY;
+}
+
+Status socket_close(uintptr_t socket_id) {
+  return g_daqiri_engine ? g_daqiri_engine->socket_close(socket_id) : Status::NOT_READY;
+}
+
 Status socket_get_server_conn_id(const std::string& server_addr, uint16_t server_port,
                                  uintptr_t* conn_id) {
   ASSERT_DAQIRI_ENGINE_INITIALIZED();
@@ -2025,10 +2073,9 @@ bool parse_endpoint_query(const std::string& query,
   return true;
 }
 
-bool parse_endpoint_addr(const std::string& value,
-                         const char* field_name,
-                         bool allow_missing_roce_port,
-                         ParsedEndpointAddress& parsed) {
+bool parse_endpoint_addr(const std::string& value, const char* field_name,
+                         bool allow_missing_roce_port, ParsedEndpointAddress& parsed,
+                         bool allow_deferred_port) {
   const auto scheme_end = value.find("://");
   if (scheme_end == std::string::npos || scheme_end == 0) {
     DAQIRI_LOG_ERROR("{} must use '<scheme>://<ipv4>[:<port>]'", field_name);
@@ -2058,8 +2105,8 @@ bool parse_endpoint_addr(const std::string& value,
 
   const auto port_sep = authority.rfind(':');
   if (port_sep == std::string::npos) {
-    if (allow_missing_roce_port &&
-        parsed.protocol == daqiri::SocketProtocol::ROCE) {
+    if (allow_deferred_port ||
+        (allow_missing_roce_port && parsed.protocol == daqiri::SocketProtocol::ROCE)) {
       parsed.host = authority;
     } else {
       DAQIRI_LOG_ERROR("{} must include an IPv4 address and port", field_name);
@@ -2081,9 +2128,8 @@ bool parse_endpoint_addr(const std::string& value,
       return false;
     }
     if (port > std::numeric_limits<uint16_t>::max() ||
-        (port == 0 &&
-         !(allow_missing_roce_port &&
-           parsed.protocol == daqiri::SocketProtocol::ROCE))) {
+        (port == 0 && !allow_deferred_port &&
+         !(allow_missing_roce_port && parsed.protocol == daqiri::SocketProtocol::ROCE))) {
       DAQIRI_LOG_ERROR("{} port '{}' is out of range", field_name, port_str);
       return false;
     }
@@ -2099,14 +2145,12 @@ bool parse_endpoint_addr(const std::string& value,
   return true;
 }
 
-bool apply_endpoint_addr(const std::string& value,
-                         const char* field_name,
-                         bool allow_missing_roce_port,
-                         daqiri::SocketProtocol& protocol,
-                         std::string& ip,
-                         uint16_t& port) {
+bool apply_endpoint_addr(const std::string& value, const char* field_name,
+                         bool allow_missing_roce_port, daqiri::SocketProtocol& protocol,
+                         std::string& ip, uint16_t& port, bool allow_deferred_port = false) {
   ParsedEndpointAddress parsed;
-  if (!parse_endpoint_addr(value, field_name, allow_missing_roce_port, parsed)) {
+  if (!parse_endpoint_addr(value, field_name, allow_missing_roce_port, parsed,
+                           allow_deferred_port)) {
     return false;
   }
 
@@ -2154,7 +2198,7 @@ bool YAML::convert<daqiri::NetworkConfig>::parse_socket_config(
     socket_cfg.mode_ = daqiri::GetSocketModeFromString(
         socket_item["mode"].template as<std::string>());
     if (socket_cfg.mode_ == daqiri::SocketMode::INVALID) {
-      DAQIRI_LOG_ERROR("Invalid socket mode '{}'. Valid values: client, server",
+      DAQIRI_LOG_ERROR("Invalid socket mode '{}'. Valid values: client, server, deferred",
                        socket_item["mode"].template as<std::string>());
       return false;
     }
@@ -2166,6 +2210,11 @@ bool YAML::convert<daqiri::NetworkConfig>::parse_socket_config(
       return false;
     }
     const bool has_local_addr = !socket_cfg.local_addr_.empty();
+    const bool deferred = socket_cfg.mode_ == daqiri::SocketMode::DEFERRED;
+    if (deferred && !has_local_addr) {
+      DAQIRI_LOG_ERROR("Deferred sockets require socket_config.local_addr with a TCP or UDP URI");
+      return false;
+    }
     const bool has_remote_addr = !socket_cfg.remote_addr_.empty();
     const bool has_legacy_local = socket_item["local_ip"].IsDefined() ||
                                   socket_item["local_port"].IsDefined();
@@ -2197,12 +2246,9 @@ bool YAML::convert<daqiri::NetworkConfig>::parse_socket_config(
     }
 
     if (has_local_addr &&
-        !apply_endpoint_addr(socket_cfg.local_addr_,
-                             "socket_config.local_addr",
-                             socket_cfg.mode_ == daqiri::SocketMode::CLIENT,
-                             protocol,
-                             socket_cfg.local_ip_,
-                             socket_cfg.local_port_)) {
+        !apply_endpoint_addr(socket_cfg.local_addr_, "socket_config.local_addr",
+                             socket_cfg.mode_ == daqiri::SocketMode::CLIENT, protocol,
+                             socket_cfg.local_ip_, socket_cfg.local_port_, deferred)) {
       return false;
     }
     if (has_remote_addr &&
@@ -2261,7 +2307,16 @@ bool YAML::convert<daqiri::NetworkConfig>::parse_socket_config(
       return false;
     }
 
-    if (socket_cfg.mode_ == daqiri::SocketMode::SERVER) {
+    if (deferred) {
+      if ((protocol != daqiri::SocketProtocol::UDP && protocol != daqiri::SocketProtocol::TCP) ||
+          socket_cfg.local_port_ != 0 ||
+          (protocol == daqiri::SocketProtocol::TCP && (has_remote_addr || has_legacy_remote))) {
+        DAQIRI_LOG_ERROR(
+            "Deferred socket profiles require a portless TCP or UDP local address; "
+            "only UDP supports a configured remote peer");
+        return false;
+      }
+    } else if (socket_cfg.mode_ == daqiri::SocketMode::SERVER) {
       if (socket_cfg.local_ip_.empty()) {
         DAQIRI_LOG_ERROR("socket_config.local_addr is required for server mode");
         return false;

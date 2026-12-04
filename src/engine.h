@@ -408,6 +408,28 @@ class Engine {
   // call multiple times and on partial-init failures. Resets
   // eal_initialized_ to false on the way out.
   void cleanup_eal();
+
+ public:
+  virtual Status socket_bind_udp(const std::string&, uint16_t, uintptr_t*, uint16_t*) {
+    return Status::NOT_SUPPORTED;
+  }
+  virtual Status socket_listen_tcp(const std::string&, uint16_t, uintptr_t*, uint16_t*) {
+    return Status::NOT_SUPPORTED;
+  }
+  virtual Status socket_accept_tcp(uintptr_t, uintptr_t*) {
+    return Status::NOT_SUPPORTED;
+  }
+  virtual Status socket_connect_tcp(const std::string&, uint16_t, const std::string&, uint16_t,
+                                    uintptr_t*, uint16_t*) {
+    return Status::NOT_SUPPORTED;
+  }
+  virtual Status socket_close(uintptr_t) {
+    return Status::NOT_SUPPORTED;
+  }
+  virtual Status socket_connect_udp(const std::string&, uint16_t, const std::string&, uint16_t,
+                                    uintptr_t*, uint16_t*) {
+    return Status::NOT_SUPPORTED;
+  }
 };
 
 class EngineFactory {

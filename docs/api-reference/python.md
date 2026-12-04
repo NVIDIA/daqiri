@@ -587,8 +587,27 @@ this time.
 
 ## Socket and RDMA
 
-Socket helpers return connection IDs and queue routing information. The
-returned port and queue can then be used with the normal burst APIs:
+For [runtime TCP and UDP sockets](cpp.md#runtime-tcp-and-udp-sockets), initialize
+DAQIRI with a deferred socket profile. Use the connection handle with
+`get_rx_burst_for_connection(conn_id, False)` and `set_connection_id(burst, conn_id)`.
+For runtime handles, `socket_get_port_queue()` returns the profile's port and queue IDs.
+Poll that socket's receive backlog by connection handle.
+
+After a runtime TCP peer closes its send side, receive calls deliver queued
+bursts and then return `(Status.END_OF_STREAM, None)`. The connection can still
+send replies until `socket_close()` releases it.
+
+| Function | Result |
+| --- | --- |
+| `socket_bind_udp(local_addr="", local_port=0)` | `(status, conn_id, bound_port)` |
+| `socket_connect_udp(remote_addr, remote_port, local_addr="", local_port=0)` | `(status, conn_id, bound_port)` |
+| `socket_listen_tcp(local_addr="", local_port=0)` | `(status, listener_id, bound_port)` |
+| `socket_accept_tcp(listener_id)` | `(status, conn_id)` |
+| `socket_connect_tcp(remote_addr, remote_port, local_addr="", local_port=0)` | `(status, conn_id, bound_port)` |
+| `socket_close(socket_id)` | `status` |
+
+For sockets configured at startup, the returned port and queue can be used
+with the normal burst APIs.
 
 ```python
 import socket
@@ -899,7 +918,7 @@ A TX-only interface with no `rx.queues` needs no `rx` section. See
 | `delete_rx_queue_async(port, queue_id)` / `delete_tx_queue_async(port, queue_id)` | Begin drain-based queue removal and return `(Status, op_id)`. |
 | `poll_resource_op()` | Return `(Status, ResourceOpResult)`, or `NOT_READY` while no operation has completed. |
 | `socket_connect_to_server(server_addr, server_port[, src_addr])` | Return `(Status, conn_id)`. |
-| `socket_get_port_queue(conn_id)` | Return `(Status, port, queue)`. |
+| `socket_get_port_queue(conn_id)` | Return `(Status, port, queue)`. For runtime handles, the port and queue identify the profile. |
 | `socket_get_server_conn_id(server_addr, server_port)` | Return `(Status, conn_id)`. |
 | `socket_setsockopt(conn_id, level, optname, value)` | Apply a Linux socket option to an existing TCP/UDP socket connection. |
 | `rdma_connect_to_server(server_addr, server_port[, src_addr])` | Return `(Status, conn_id)`. |
@@ -942,7 +961,7 @@ encapsulation/push rules are configured in YAML under `tx.flows`.
 
 | Enum | Values |
 | --- | --- |
-| `Status` | `SUCCESS`, `NULL_PTR`, `NO_FREE_BURST_BUFFERS`, `NO_FREE_PACKET_BUFFERS`, `NOT_READY`, `INVALID_PARAMETER`, `NO_SPACE_AVAILABLE`, `NOT_SUPPORTED`, `GENERIC_FAILURE`, `CONNECT_FAILURE`, `INTERNAL_ERROR`, `RESOURCE_IN_USE`, `ALREADY_EXISTS` |
+| `Status` | `SUCCESS`, `NULL_PTR`, `NO_FREE_BURST_BUFFERS`, `NO_FREE_PACKET_BUFFERS`, `NOT_READY`, `INVALID_PARAMETER`, `NO_SPACE_AVAILABLE`, `NOT_SUPPORTED`, `GENERIC_FAILURE`, `CONNECT_FAILURE`, `INTERNAL_ERROR`, `RESOURCE_IN_USE`, `ALREADY_EXISTS`, `END_OF_STREAM` |
 | `RDMAOpCode` | `CONNECT`, `SEND`, `RECEIVE`, `RDMA_WRITE`, `RDMA_WRITE_IMM`, `RDMA_READ`, `RDMA_READ_IMM`, `INVALID` |
 | `RDMACompletionType` | `RX`, `TX`, `INVALID` |
 | `EngineType` | `UNKNOWN`, `DEFAULT`, `DPDK`, `SOCKET`, `RDMA`, `IBVERBS` |

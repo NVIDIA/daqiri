@@ -94,6 +94,7 @@ enum class Status {
   INTERNAL_ERROR,
   RESOURCE_IN_USE,
   ALREADY_EXISTS,
+  END_OF_STREAM,
 };
 
 // A timestamp request outlives the TX burst metadata consumed by send_tx_burst.
@@ -1094,11 +1095,15 @@ enum class SocketMode {
   CLIENT,
   SERVER,
   INVALID,
+  DEFERRED,
 };
 
 inline SocketMode GetSocketModeFromString(const std::string& mode_str) {
   if (mode_str == "client") { return SocketMode::CLIENT; }
   if (mode_str == "server") { return SocketMode::SERVER; }
+  if (mode_str == "deferred") {
+    return SocketMode::DEFERRED;
+  }
   return SocketMode::INVALID;
 }
 
