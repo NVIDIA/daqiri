@@ -314,7 +314,8 @@ queue list. A list with one entry is direct steering, while two or more entries
 automatically enable flow-affine IPv4/UDP five-tuple RSS. Use ordered
 `FlowRuleConfig::actions_` for hardware tunnel decapsulation before queue
 delivery. DPDK also supports hardware VLAN pop. Raw ibverbs reports
-`Status::NOT_SUPPORTED` in the completion for a submitted VLAN action.
+`Status::NOT_SUPPORTED` in the completion for a valid single-rule submission
+with a VLAN action.
 Dynamic TX transform flows are not part of v1; configure TX encapsulation/push
 rules statically under `tx.flows`.
 
@@ -434,7 +435,9 @@ while (flow_ids.empty()) {
 
 For batch completions, `flow_ids_` is in the same order as the input rules. If
 the completion status is not `SUCCESS`, nonzero entries were installed and zero
-entries were not installed.
+entries were not installed. On raw ibverbs, each failed rule, including a VLAN
+rule, has a zero entry. The batch status reports the last rule failure in input
+order.
 
 ```cpp
 daqiri::FlowOpId delete_op = 0;

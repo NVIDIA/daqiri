@@ -29,12 +29,10 @@
 #include <limits>
 
 #include "src/engine.h"
+#include "src/engine_init_status.h"
 #include "src/metrics.h"
 #include <daqiri/daqiri.h>
 #include <daqiri/logging.hpp>
-#if DAQIRI_ENGINE_IBVERBS
-#include "src/engines/ibverbs/flow_support.h"
-#endif
 #if DAQIRI_ENGINE_DPDK
 #include <rte_mbuf.h>
 #include <rte_memcpy.h>
@@ -890,21 +888,11 @@ static Status daqiri_init_impl(NetworkConfig& config, const MemoryRegionBindings
     return Status::INVALID_PARAMETER;
   }
 
-#if DAQIRI_ENGINE_IBVERBS
-  if (EngineFactory::get_engine_type() == EngineType::IBVERBS) {
-    const Status status = detail::validate_ibverbs_flow_config(config);
-    if (status != Status::SUCCESS) {
-      reset_active_engine();
-      metrics::shutdown();
-      return status;
-    }
-  }
-#endif
-
-  if (!engine->set_config_and_initialize(config)) {
+  const Status init_status = detail::EngineInitStatus::initialize(*engine, config);
+  if (init_status != Status::SUCCESS) {
     reset_active_engine();
     metrics::shutdown();
-    return Status::INTERNAL_ERROR;
+    return init_status;
   }
 
   for (const auto& intf : config.ifs_) {
