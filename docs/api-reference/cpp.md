@@ -918,8 +918,9 @@ hardware RX port.
 
 ### Replaying UDP from a PCAP file
 
-Include `<daqiri/pcap_replay.h>` after initializing the raw engine. Select a static,
-single-region host-backed TX queue and give the replay call exclusive use of it.
+Initialize DAQIRI for raw Ethernet before calling the replay API from
+`<daqiri/pcap_replay.h>`. Select a static, single-region host-backed TX queue
+and give the replay call exclusive use of it.
 Use the queue's owning thread for direct TX. The result reports submissions and
 any skipped records or TX failures. Before engine shutdown, wait for the TX
 queue to drain to give the final submissions time to complete.
@@ -928,7 +929,7 @@ queue to drain to give the final submissions time to complete.
 #include <daqiri/daqiri.h>
 #include <daqiri/pcap_replay.h>
 
-// After a successful daqiri_init() with the raw ibverbs or DPDK engine:
+// After initializing DAQIRI for raw Ethernet:
 daqiri::PcapReplayOptions options;
 options.capture_path = "udp-capture.pcap";
 options.interface_name = "tx_port";

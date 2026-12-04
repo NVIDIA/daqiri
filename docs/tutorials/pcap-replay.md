@@ -1,9 +1,9 @@
 # Capture and Replay UDP Traffic
 
 Use `daqiri_example_pcap_writer` to record traffic and `daqiri_pcap_replay` to
-send the capture through a raw ibverbs or DPDK TX queue. Build with
-`DAQIRI_BUILD_EXAMPLES=ON` for the writer. The replay tool is installed in raw
-engine builds.
+send the capture through one raw Ethernet TX queue. Build with
+`DAQIRI_BUILD_EXAMPLES=ON` for the writer. The replay tool is installed with
+raw Ethernet builds.
 
 ## Record a capture
 
@@ -23,9 +23,9 @@ Stop capture with Ctrl+C. The writer reports the number of recorded packets.
 
 Copy [the TX-only replay YAML](https://github.com/NVIDIA/daqiri/blob/main/examples/daqiri_example_pcap_replay_tx.yaml)
 to `replay.yaml`. Set the transmit port's PCI address, CPU cores, and memory
-affinity. Set `engine: "dpdk"` for a DPDK TX port. Size `buf_size` and the link
-MTU for the frames you intend to replay. Start the receiving application and
-configure it for the destination address and UDP port you plan to use.
+affinity. Size `buf_size` and the link MTU for the frames you intend to replay.
+Start the receiving application and configure it for the destination address
+and UDP port you plan to use.
 
 ```bash
 daqiri_pcap_replay replay.yaml udp-capture.pcap --interface tx_port --queue 0 \
@@ -67,10 +67,9 @@ timestamp when writing records, so the file timing can differ from NIC arrival
 timing.
 
 For hardware timing, set `tx.accurate_send: true` on the selected interface and
-synchronize its NIC clock with the host's `CLOCK_REALTIME` using PTP. Hardware
-capture timing uses the raw ibverbs WAIT-on-time WQE or the DPDK mlx5 send-on-
-timestamp offload. Replay submits targets up to 100 ms ahead and fails if it
-misses a hardware submission deadline. NIC frame serialization, transmit queue
+synchronize its NIC clock with the host's `CLOCK_REALTIME` using PTP.
+Replay submits targets up to 100 ms ahead and fails if it misses a hardware
+submission deadline. NIC frame serialization, transmit queue
 backpressure, and clock synchronization affect actual departure times. Software
 timing is best effort and also depends on OS scheduling.
 
@@ -83,6 +82,5 @@ link types fail at open. Snaplen-truncated records, IPv6, VLAN, fragmented
 IPv4, IPv4 options, and oversized frames are skipped.
 
 The selected TX queue needs one host-backed memory region. Keep TX transforms,
-`tx_eth_src`, and hardware pacing disabled for replay. Raw ibverbs supports
-both indirect and direct polling. For C++ applications, see
+`tx_eth_src`, and hardware pacing disabled for replay. For C++ applications, see
 [Replaying UDP from a PCAP file](../api-reference/cpp.md#replaying-udp-from-a-pcap-file).
