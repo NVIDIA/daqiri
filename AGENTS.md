@@ -176,7 +176,7 @@ Vendored under `third_party/` as submodules (`.gitmodules`): `yaml-cpp` (config 
 ### Current limitations
 - TX header fill currently supports UDP only (see README).
 - Raw Ethernet RX flow scalar `action.id` or every entry in `action.ids` (including the final `actions:` queue action) must match an `rx.queues` ID, and flex-item flows must reference a valid `flex_item_id` on the same interface; `daqiri_init()` aborts if RX flow rules, RSS destinations, send-to-kernel fallbacks (`flow_isolation: true`), transform flow actions, or `tx_eth_src` offload rules cannot be programmed on the NIC.
-- Raw Ethernet tunnel/VLAN transform flows are hardware-only on the DPDK and ibverbs raw engines. TX flows may contain only push/encap transform actions and RX transform flows must use pop/decap actions ending in a queue; socket/RDMA engines reject these actions instead of adding a software fallback.
+- Raw Ethernet transforms are hardware-only. Raw DPDK and raw ibverbs support tunnel encapsulation on TX and tunnel decapsulation before a queue action on RX. Raw DPDK also supports VLAN push on TX and VLAN pop before a queue action on RX. Socket/RDMA engines reject transform actions.
 - Raw Ethernet RX flow steering: a single interface cannot mix standard (UDP/IP) and
   flex-item flows, and flex-item flows cannot combine with tunnel/VLAN transform actions; `DpdkEngine::validate_config()` rejects mixed configs at init.
 

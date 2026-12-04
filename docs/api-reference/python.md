@@ -936,8 +936,10 @@ flows, and hardware creation errors are returned rather than falling back to a
 single queue. Use ordered `actions` for hardware VXLAN/GRE/NVGRE decapsulation
 on raw DPDK and raw ibverbs before the final queue action. DPDK also supports
 hardware VLAN pop. Raw ibverbs reports `NOT_SUPPORTED` in the completion for a
-submitted VLAN action. Configure static TX encapsulation/push rules in YAML
-under `tx.flows`.
+valid single-rule submission with a VLAN action. For batch adds on raw ibverbs,
+each failed rule, including a VLAN rule, has a zero entry in `flow_ids` and the
+batch status reports the last rule failure in input order. Configure static TX
+encapsulation/push rules in YAML under `tx.flows`.
 
 ## Constants
 

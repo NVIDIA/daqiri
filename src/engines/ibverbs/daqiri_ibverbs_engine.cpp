@@ -16,6 +16,7 @@
  */
 
 #include "src/engines/ibverbs/daqiri_ibverbs_engine.h"
+#include "src/engine_init_status.h"
 #include "src/engines/ibverbs/flow_support.h"
 #include "src/engines/ibverbs/mlx5_prm_min.h"
 #include "src/kernels.h"
@@ -929,6 +930,12 @@ IbverbsEngine::~IbverbsEngine() {
 bool IbverbsEngine::set_config_and_initialize(const NetworkConfig& cfg) {
   if (initialized_) {
     DAQIRI_LOG_ERROR("ibverbs engine is already initialized; call shutdown() first");
+    return false;
+  }
+
+  const Status flow_status = detail::validate_ibverbs_flow_config(cfg);
+  if (flow_status != Status::SUCCESS) {
+    detail::EngineInitStatus::report_failure(flow_status);
     return false;
   }
 
@@ -1874,7 +1881,7 @@ bool IbverbsEngine::validate_dynamic_rx_flow_locked(int port, const FlowRuleConf
   const bool has_transform = flow_actions_have_transform(actions);
   for (const auto& action : actions) {
     if (action.type_ == FlowType::TUNNEL_ENCAP) {
-      DAQIRI_LOG_ERROR("Dynamic RX flow '{}' can only use decap/pop transform actions", flow.name_);
+      DAQIRI_LOG_ERROR("Dynamic RX flow '{}' cannot use tunnel encapsulation", flow.name_);
       return false;
     }
   }
