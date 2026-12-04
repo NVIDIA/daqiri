@@ -211,15 +211,16 @@ for lifecycle and ownership details.
 
 ### Hardware tunnel transform examples
 
-Raw DPDK and raw ibverbs builds can program hardware flow actions that push or
-encapsulate on TX and pop or decapsulate on RX. The application packet buffers
-remain pre-encap on TX and post-decap on RX; DAQIRI accounts for outer-header
-overhead when sizing MTU/wire frames.
+Raw DPDK supports hardware VLAN push on TX and pop on RX. Raw DPDK and raw
+ibverbs can use hardware VXLAN, GRE, and NVGRE encapsulation and decapsulation
+where the NIC and provider support the requested actions. Application packet
+buffers hold the original packet on TX and the transformed packet on RX.
+DAQIRI accounts for outer-header overhead when sizing MTU and wire frames.
 
-Generate each variant with the same raw-pair command and one of
-`--transform vlan`, `--transform vxlan`, `--transform gre`, or
-`--transform nvgre`; see [configuration generation](../config-generation.md#generate-a-raw-ethernet-pair).
-All four outputs run on `daqiri_bench_raw_gpudirect`.
+Generate variants for `daqiri_bench_raw_gpudirect` with the raw-pair command
+and one of `--transform vlan`, `--transform vxlan`, `--transform gre`, or
+`--transform nvgre`. Select `--engine dpdk` for a runnable VLAN benchmark.
+See [configuration generation](../config-generation.md#generate-a-raw-ethernet-pair).
 
 ##### Identify your NIC's PCIe addresses
 

@@ -29,6 +29,7 @@
 #include <limits>
 
 #include "src/engine.h"
+#include "src/engine_init_status.h"
 #include "src/metrics.h"
 #include <daqiri/daqiri.h>
 #include <daqiri/logging.hpp>
@@ -877,10 +878,11 @@ static Status daqiri_init_impl(NetworkConfig& config, const MemoryRegionBindings
     return Status::INVALID_PARAMETER;
   }
 
-  if (!engine->set_config_and_initialize(config)) {
+  const Status init_status = detail::EngineInitStatus::initialize(*engine, config);
+  if (init_status != Status::SUCCESS) {
     reset_active_engine();
     metrics::shutdown();
-    return Status::INTERNAL_ERROR;
+    return init_status;
   }
 
   for (const auto& intf : config.ifs_) {

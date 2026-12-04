@@ -4,7 +4,9 @@
 #include <array>
 #include <iostream>
 #include <stdexcept>
+#include "src/engine_init_status.h"
 #include "src/engines/ibverbs/daqiri_ibverbs_engine.h"
+#include "src/engines/ibverbs/flow_support.h"
 #include "src/rdma/raw_api.h"
 
 namespace daqiri {
@@ -84,6 +86,91 @@ class IbverbsEngineRxTestPeer {
     require(
         engine.cfg_.ifs_[0].rx_.queues_.size() == 1 && engine.cfg_.ifs_[0].tx_.queues_.size() == 1,
         "failed add cleanup erased interface 0 queue 0");
+  }
+
+  static void engine_vlan_preflight() {
+    IbverbsEngine engine;
+    NetworkConfig config;
+    auto& flow = config.ifs_.emplace_back().rx_.flows_.emplace_back();
+    flow.name_ = "preflight_vlan_pop";
+    flow.action_.type_ = FlowType::VLAN_POP;
+    require(detail::EngineInitStatus::initialize(engine, config) == Status::NOT_SUPPORTED,
+            "ibverbs initialization must report unsupported VLAN without common dispatch");
+  }
+
+  static void dynamic_vlan_pop() {
+    static int provider_calls = 0;
+    provider_calls = 0;
+    detail::RawVerbsApi verbs{};
+    verbs.dv_dr_matcher_create = [](auto*, auto, auto, auto*) -> mlx5dv_dr_matcher* {
+      ++provider_calls;
+      return nullptr;
+    };
+    verbs.dv_dr_action_create_packet_reformat = [](auto*, auto, auto, auto,
+                                                   auto*) -> mlx5dv_dr_action* {
+      ++provider_calls;
+      return nullptr;
+    };
+    verbs.dv_dr_table_destroy = [](mlx5dv_dr_table*) { return 0; };
+    verbs.dv_dr_action_destroy = [](mlx5dv_dr_action*) { return 0; };
+
+    IbverbsEngine engine;
+    engine.verbs_ = &verbs;
+    engine.initialized_ = true;
+    engine.cfg_.ifs_.emplace_back().port_id_ = 0;
+    auto queue = std::make_unique<IbvRxQueue>();
+    queue->port_id = queue->queue_id = 0;
+    queue->state.store(ResourceState::ACTIVE);
+    // The mocked provider never dereferences these handles.
+    auto& steering = engine.port_steering_[0];
+    steering.table = reinterpret_cast<mlx5dv_dr_table*>(&steering);
+    queue->dr_action = reinterpret_cast<mlx5dv_dr_action*>(queue.get());
+    engine.rx_queues_.push_back(std::move(queue));
+
+    FlowRuleConfig queue_flow;
+    queue_flow.name_ = "queue";
+    queue_flow.match_.udp_dst_ = 5000;
+    FlowRuleConfig vlan_flow = queue_flow;
+    vlan_flow.name_ = "vlan_pop";
+    FlowAction vlan_pop;
+    vlan_pop.type_ = FlowType::VLAN_POP;
+    vlan_flow.actions_ = {vlan_pop, queue_flow.action_};
+
+    FlowOpId op_id = 0;
+    FlowOpResult result;
+    require(engine.add_rx_flow_async(0, vlan_flow, &op_id) == Status::SUCCESS && op_id != 0,
+            "valid VLAN pop must reach async completion");
+    require(engine.poll_flow_op(&result) == Status::SUCCESS && result.op_id_ == op_id &&
+                result.type_ == FlowOpType::ADD_RX && result.status_ == Status::NOT_SUPPORTED &&
+                result.flow_id_ == 0 && result.flow_ids_ == std::vector<FlowId>{0},
+            "VLAN pop completion must report NOT_SUPPORTED with no flow ID");
+    require(provider_calls == 0, "VLAN pop reached the provider");
+
+    require(engine.add_rx_flows_async(0, {vlan_flow, queue_flow}, &op_id) == Status::SUCCESS &&
+                op_id != 0,
+            "valid mixed batch must reach async completion");
+    require(engine.poll_flow_op(&result) == Status::SUCCESS && result.op_id_ == op_id &&
+                result.type_ == FlowOpType::ADD_RX_BATCH &&
+                result.status_ == Status::GENERIC_FAILURE &&
+                result.flow_ids_ == std::vector<FlowId>{0, 0},
+            "batch completion must report the later provider failure");
+    require(provider_calls == 1, "only the ordinary queue rule should reach the provider");
+
+    FlowAction decap;
+    decap.type_ = FlowType::TUNNEL_DECAP;
+    decap.tunnel_.type_ = TunnelType::VXLAN;
+    decap.tunnel_.outer_eth_src_ = "02:00:00:00:00:01";
+    decap.tunnel_.outer_eth_dst_ = "02:00:00:00:00:02";
+    decap.tunnel_.outer_ipv4_src_ = "192.0.2.1";
+    decap.tunnel_.outer_ipv4_dst_ = "192.0.2.2";
+    decap.tunnel_.vni_ = 42;
+    FlowRuleConfig tunnel_flow = queue_flow;
+    tunnel_flow.name_ = "vxlan_decap";
+    tunnel_flow.actions_ = {decap, queue_flow.action_};
+    require(engine.validate_dynamic_rx_flow_locked(0, tunnel_flow) &&
+                detail::validate_ibverbs_flow_actions(tunnel_flow.actions_, tunnel_flow.name_,
+                                                      "RX") == Status::SUCCESS,
+            "VLAN guard rejected valid VXLAN decapsulation");
   }
 
   static void error_credits(bool direct, bool error_first) {
@@ -168,12 +255,14 @@ int main() {
   try {
     daqiri::IbverbsEngineRxTestPeer::geometry();
     daqiri::IbverbsEngineRxTestPeer::failed_add_cleanup();
+    daqiri::IbverbsEngineRxTestPeer::engine_vlan_preflight();
+    daqiri::IbverbsEngineRxTestPeer::dynamic_vlan_pop();
     for (bool direct : {false, true}) {
       for (bool error_first : {false, true}) {
         daqiri::IbverbsEngineRxTestPeer::error_credits(direct, error_first);
       }
     }
-    std::cout << "PASS: RX capacity, failed-add cleanup, and error credit recovery\n";
+    std::cout << "PASS: RX capacity, failed-add cleanup, VLAN guard, and error credit recovery\n";
     return 0;
   } catch (const std::exception& error) {
     std::cerr << "FAIL: " << error.what() << '\n';

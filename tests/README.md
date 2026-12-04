@@ -43,7 +43,10 @@ added by the feature that needs them.
 C++ unit and build-backed integration tests live under `tests/cpp/` and are registered
 with CTest when `BUILD_TESTING=ON` (the default). The current
 `daqiri_init_validation_test` exercises common semantic validation through the production
-socket initialization path and verifies rejection before socket resources are initialized.
+socket initialization path and checks that static VLAN rules return `NOT_SUPPORTED`
+from public initialization in ibverbs-enabled builds. The hardware-free
+`daqiri_ibverbs_rx_test` also checks async VLAN rejection, the completion's
+flow IDs, and provider isolation using mocked verbs calls.
 The ibverbs-enabled `daqiri_ibverbs_tx_segments_test` checks gathered SEND encoding,
 SQ wraparound, completion reclamation, and endpoint validation using host memory
 for the SQ/CQ and doorbells; it does not initialize a NIC or CUDA context.

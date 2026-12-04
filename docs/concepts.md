@@ -424,8 +424,9 @@ returned in the add completion, and used as the packet marks returned by
 flow IDs are in input order. Only dynamic flows can be deleted dynamically. TX
 dynamic flows are not part of v1.
 
-Raw DPDK and raw ibverbs flows can also use ordered `actions:` for hardware VLAN
-pop/push and VXLAN, GRE, or NVGRE decap/encap. RX decap/pop actions deliver
+Raw DPDK and raw ibverbs flows can also use ordered `actions:` for hardware
+VXLAN, GRE, or NVGRE decap/encap. Raw DPDK also supports hardware VLAN pop/push.
+RX decap/pop actions deliver
 post-decap packets to application buffers, while TX encap/push actions leave
 application buffers as pre-encap packets and change only the wire frame.
 Dynamic RX flows use the same ordered action model for runtime decap/pop rules,
