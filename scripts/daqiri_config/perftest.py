@@ -25,6 +25,7 @@ MEMORY_KINDS = ("host", "host_pinned", "device", "huge")
 MIN_ETHERNET_FRAME_SIZE = 60  # L2 bytes excluding FCS.
 IBVERBS_DEFAULT_RX_BUFFER_MIN = 1024
 SOCKET_PAYLOAD_FIELD_MAX = 65535
+UDP_IPV4_PAYLOAD_MAX = 65507
 WORKER_LENGTH_MAX = 2**31 - 1
 BW_DEFAULT_BATCH_SIZE = 32
 WORKLOAD_OPTIONS = ("workload_window_packets", "workload_fft_len", "workload_gemm_dim")
@@ -68,10 +69,10 @@ def region_arg(value: str) -> Region:
     return result
 
 
-def default_region_buffer_count(engine: str | None, batch: int, depth: int = 0) -> int:
+def default_region_buffer_count(engine: str | None, batch: int) -> int:
     if engine == "dpdk":
         return max(24576, 8192 + 4 * batch)
-    return max(4096, 2 * batch, depth)
+    return max(4096, 2 * batch)
 
 
 def add_workload_arguments(parser) -> None:
@@ -308,7 +309,7 @@ def resolve_sizes(args) -> None:
     else:
         minimum = 8 if args.test == "lat" else 1
         maximum = (RAW_MAX_FRAME_SIZE - UDP_IPV4_HEADER_SIZE if args.raw
-                   else 65507 if args.transport == "udp" else WORKER_LENGTH_MAX)
+                   else UDP_IPV4_PAYLOAD_MAX if args.transport == "udp" else WORKER_LENGTH_MAX)
     if len(set(args.sizes)) != len(args.sizes) or not all(minimum <= n <= maximum for n in args.sizes):
         raise ConfigError(f"{args.size_kind} sizes must be distinct and between "
                           f"{minimum} and {maximum} bytes")
@@ -584,6 +585,9 @@ def resolve(args) -> list[str]:
 
     default_kind = ("huge" if args.engine == "dpdk" else
                     "host_pinned" if (args.raw or args.roce) else "host")
+    default_affinity = 0
+    if args.default_roce_memory is not None:
+        default_kind, default_affinity = args.default_roce_memory
     tx_regions = args.tx_mr or ()
     args.prepared_device_frames = (args.raw and args.engine == "ibverbs" and args.test == "bw"
                                    and not args.named_sender and args.tx_poll == "indirect"
@@ -620,7 +624,7 @@ def resolve(args) -> list[str]:
         if args.engine == "ibverbs" and direction == "rx":
             # Some mlx5 firmware rejects very small strides when creating the RX queue.
             default_size = max(default_size, IBVERBS_DEFAULT_RX_BUFFER_MIN)
-        regions = getattr(args, attr) or [Region(default_kind, default_size, default_count)]
+        regions = getattr(args, attr) or [Region(default_kind, default_size, default_count, default_affinity)]
         if len(regions) > (4 if args.raw else 1):
             raise ConfigError(f"too many {direction.upper()} segments for {args.transport}")
         if not args.raw and not args.roce and regions[0].kind != "host":

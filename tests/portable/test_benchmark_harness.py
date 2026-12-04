@@ -1,7 +1,9 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import contextlib
 import csv
+import importlib
 import json
 import os
 import subprocess
@@ -625,16 +627,92 @@ def test_ip_dry_run_uses_transport_memory_and_role_controls(ip_peers, tmp_path, 
         assert option_values(argv, "--peer-timeout") == ["8"]
         assert option_values(argv, "--app-cores") == ["4" if role == "client" else "5"]
         if option_values(argv, "--transport") == ["roce"]:
-            assert option_values(argv, "--tx-mr") == [f"{memory}:1200:4096:1"]
-            assert option_values(argv, "--rx-mr") == [f"{memory}:1200:4096:1"]
+            assert option_values(argv, "--default-roce-memory") == [f"{memory}:1"]
+            assert all(flag not in argv for flag in ("--tx-mr", "--rx-mr", "--batch-size"))
             assert option_values(argv, "--rx-depth") == ["64"]
             assert option_values(argv, "--tx-depth") == ["256"]
             assert option_values(argv, "--tx-cores") == (["6"] if role == "client" else [])
             assert option_values(argv, "--rx-poll") == (["indirect"] if role == "server" else [])
         else:
-            assert all(flag not in argv for flag in ("--tx-mr", "--rx-mr", "--rx-depth", "--tx-depth", "--tx-cores"))
+            assert all(flag not in argv for flag in ("--tx-mr", "--rx-mr", "--rx-depth", "--tx-depth", "--tx-cores",
+                                                     "--default-roce-memory"))
         assert option_values(argv, "--rx-cores") == (["7"] if role == "server" else [])
     assert "server validated YAML" in capsys.readouterr().out
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="uses the Linux perftest frontend")
+@pytest.mark.parametrize(("transport", "size", "memory", "extra", "expected"), [
+    ("tcp", 1_048_576, ("host", 0), [], (32, 128, 1, 4096, 4096)),
+    ("roce", 8_000_000, ("host_pinned", 0), [], (32, 33, 33, 33, 33)),
+    ("roce", 8_000_000, ("device", 1), [], (32, 33, 33, 33, 33)),
+    ("roce", 16_777_216, ("device", 1), [], (16, 16, 16, 16, 16)),
+    ("roce", 16_777_216, ("device", 1),
+     ["--batch-size", "24", "--tx-depth", "32", "--rx-depth", "48", "--tx-mr", "host_pinned:16777216:64"],
+     (24, 32, 48, 64, 48)),
+])
+def test_ip_large_message_preflight_uses_native_region_sizing(ip_peers, tmp_path, monkeypatch, capsys,
+                                                            transport, size, memory, extra, expected):
+    monkeypatch.syspath_prepend(str(harness.REPO_ROOT / "scripts"))
+    native = importlib.import_module("daqiri_perftest")
+    native_config = importlib.import_module("daqiri_config.perftest")
+    monkeypatch.setattr(os, "sched_getaffinity", lambda _: set(range(64)))
+    monkeypatch.setattr(native_config, "isolated_cpus", lambda: set())
+    monkeypatch.setattr(native_config, "socket_interfaces", lambda *_: {})
+    monkeypatch.setattr(native_config, "run_ip", lambda *_: [{"dev": "eth0"}])
+    monkeypatch.setattr(native, "executable", lambda *_: Path("daqiri_config_validate"))
+    monkeypatch.setattr(native.subprocess, "check_output", lambda *_, **__: "ibverbs socket")
+    monkeypatch.setattr(native.subprocess, "run", lambda argv, **_: subprocess.CompletedProcess(argv, 0))
+    monkeypatch.setattr(harness, "detect_memory", lambda: harness.MemoryChoice(*memory, "test"))
+
+    def run(commands, directory, prefix, timeout):
+        (role, argv), = commands.items()
+        role_dir = directory / role
+        with ((role_dir / "validation.stdout.log").open("w") as stdout,
+              (role_dir / "validation.stderr.log").open("w") as stderr,
+              contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr)):
+            status = native.main(argv[6:])
+        return harness.PeerStatuses({role: status}, "native validation failed" if status else None, False)
+
+    monkeypatch.setattr(harness, "run_ip_commands", run)
+    launcher, _ = ip_peers
+    argv = ip_args(launcher, tmp_path / "results", transport)
+    assert harness.main([*argv, "--message-size", str(size), "--dry-run", *extra]) == 0
+    plan, *validated = capsys.readouterr().out.split("\n# ")
+    attempt, = json.loads(plan)["attempts"]
+    assert attempt["message_size"] == size
+    assert attempt["memory_regions"] == {"tx": option_values(extra, "--tx-mr"), "rx": []}
+    assert len(validated) == 2
+    batch, tx_depth, rx_depth, tx_count, rx_count = expected
+    for output in validated:
+        heading, yaml_text = output.split("\n", 1)
+        role = heading.split()[1]
+        doc = native.yaml.safe_load(yaml_text)
+        worker = doc["perftest"]
+        assert worker["role"] == role
+        assert worker["size"] == size
+        assert worker["batch"] == (1 if transport == "roce" and role == "server" else batch)
+        assert (worker["tx_depth"], worker["rx_depth"]) == (tx_depth, rx_depth)
+        lane, = worker["lanes"]
+        for direction, count in (("tx", tx_count), ("rx", rx_count)):
+            kind, affinity = ("host_pinned", 0) if direction == "tx" and "--tx-mr" in extra else memory
+            region, = lane[direction]
+            assert (region["kind"], region["affinity"], region["buf_size"], region["num_bufs"]) == (
+                kind, affinity, size, count)
+            if transport == "roce" and not extra:
+                assert region["buf_size"] * region["num_bufs"] <= 256 * 1024**2
+
+
+@pytest.mark.parametrize(("transports", "size", "maximum"), [
+    (("udp",), 65_508, 65_507),
+    (("roce", "tcp", "udp"), 1_048_576, 65_507),
+    (("roce", "tcp"), 2_147_483_648, 2_147_483_647),
+])
+def test_ip_message_size_must_fit_every_selected_transport(tmp_path, capsys, transports, size, maximum):
+    argv = ip_args(tmp_path / "launcher.py", tmp_path / "results", *transports)
+    with pytest.raises(SystemExit) as error:
+        harness.parse_args([*argv, "--message-size", str(size)])
+    assert error.value.code == 2
+    assert f"--message-size must be in 1..{maximum}" in capsys.readouterr().err
 
 
 def test_ip_reports_preserve_roles_status_and_wire_evidence(ip_peers, tmp_path, monkeypatch):

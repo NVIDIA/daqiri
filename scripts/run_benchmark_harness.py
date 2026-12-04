@@ -198,7 +198,8 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser.add_argument("--repeats", type=int, default=1, help="runs per engine or transport and size (default: 1)")
     parser.add_argument("--queues", type=int, default=1, help="queue pairs per run (default: 1)")
     parser.add_argument("--batch-size", type=int,
-                        help=f"indirect poller batch size (default: {perftest.BW_DEFAULT_BATCH_SIZE} bw, 1 lat)")
+                        help=f"indirect poller batch size (default: {perftest.BW_DEFAULT_BATCH_SIZE} bw, "
+                             "bounded by automatic RoCE buffer sizing, 1 lat)")
     parser.add_argument("--master-core", type=int)
     for scope in ("app", "tx", "rx"):
         parser.add_argument(f"--{scope}-cores", metavar="CPU[,CPU...]")
@@ -248,9 +249,9 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
             args.seconds = 10
         if args.warmup_seconds is None:
             args.warmup_seconds = 2
-        if args.batch_size is None:
+        if args.engine and args.batch_size is None:
             args.batch_size = perftest.BW_DEFAULT_BATCH_SIZE
-    if not 1 <= args.batch_size <= 65535:
+    if args.batch_size is not None and not 1 <= args.batch_size <= 65535:
         parser.error("--batch-size must be in 1..65535")
     default_size = 64 if args.test == "lat" else 1024
     if args.engine:
@@ -281,8 +282,9 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     if len(set(args.transport)) != len(args.transport) or len(set(args.message_size)) != len(args.message_size):
         parser.error("transport and message size selections must be distinct")
     minimum_size = 8 if args.test == "lat" else 1
-    if not all(minimum_size <= size <= 65535 for size in args.message_size):
-        parser.error(f"--message-size must be in {minimum_size}..65535")
+    maximum_size = perftest.UDP_IPV4_PAYLOAD_MAX if "udp" in args.transport else perftest.WORKER_LENGTH_MAX
+    if not all(minimum_size <= size <= maximum_size for size in args.message_size):
+        parser.error(f"--message-size must be in {minimum_size}..{maximum_size} for the selected transports")
     if not (args.tx_netns and args.rx_netns and args.tx_netns != args.rx_netns):
         parser.error("IP transports require distinct --tx-netns and --rx-netns")
     for direction in ROLE_DIRECTIONS.values():
@@ -436,7 +438,7 @@ def route_mtus(route: dict) -> list[int]:
 
 def require_udp_payload(endpoint: dict, size: int, route: dict) -> None:
     mtu = min([endpoint["mtu"], *route_mtus(route)])
-    maximum = min(65507, mtu - UDP_IPV4_OVERHEAD)
+    maximum = min(perftest.UDP_IPV4_PAYLOAD_MAX, mtu - UDP_IPV4_OVERHEAD)
     if size > maximum:
         raise ValueError(f"path MTU {mtu} (netdev MTU {endpoint['mtu']}); UDP message size {size} exceeds the "
                          f"unfragmented IPv4 payload limit of {maximum} bytes")
@@ -567,21 +569,15 @@ def build_ip_plan(args, launcher: list[str], output: Path, memory: MemoryChoice)
     for transport, size, repeat in product(args.transport, args.message_size, range(1, args.repeats + 1)):
         name = f"{transport}-{size}B-r{repeat:03}"
         command = common + ["--transport", transport, "--message-size", str(size)]
-        regions = {}
-        for direction in ("tx", "rx"):
-            override = getattr(args, f"{direction}_mr")
-            if override:
-                regions[direction] = override
-            elif transport == "roce" and memory.kind:
-                depth = getattr(args, f"{direction}_depth") or 0
-                count = perftest.default_region_buffer_count(None, args.batch_size, depth)
-                regions[direction] = [f"{memory.kind}:{size}:{count}:{memory.affinity}"]
-            else:
-                regions[direction] = []  # perftest uses host for sockets and host_pinned for RoCE.
-            for region in regions[direction]:
+        regions = {direction: getattr(args, f"{direction}_mr") or [] for direction in ("tx", "rx")}
+        for direction, segments in regions.items():
+            for region in segments:
                 command += [f"--{direction}-mr", region]
         if transport == "roce":
             command += option_argv(args, ("tx_depth", "rx_depth"))
+            # Supply placement alone so native sizing still resolves each role's batch and depths.
+            if memory.kind and (memory.kind, memory.affinity) != ("host_pinned", 0):
+                command += ["--default-roce-memory", f"{memory.kind}:{memory.affinity}"]
 
         roles = {}
         for role, direction in ROLE_DIRECTIONS.items():

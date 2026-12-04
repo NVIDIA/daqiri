@@ -128,6 +128,13 @@ def interface_pair(value: str) -> tuple[str, str]:
     return first, second
 
 
+def roce_memory_placement(value: str) -> tuple[str, int]:
+    kind, _, affinity = value.partition(":")
+    if kind not in ("host_pinned", "device") or not affinity:
+        raise argparse.ArgumentTypeError("expected host_pinned:affinity or device:affinity")
+    return kind, region(f"{kind}:1:1:{affinity}").affinity
+
+
 def parse_args(argv: list[str] | None = None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("test", choices=("bw", "lat"))
@@ -163,6 +170,7 @@ def parse_args(argv: list[str] | None = None):
     parser.add_argument("--app-cores", type=lambda s: [integer(v) for v in s.split(",")])
     parser.add_argument("--rx-app-cores", type=lambda s: [integer(v) for v in s.split(",")],
                         help="dedicated application readers for bidirectional TCP bandwidth")
+    parser.add_argument("--default-roce-memory", type=roce_memory_placement, help=argparse.SUPPRESS)
     for direction in ("rx", "tx"):
         parser.add_argument(f"--{direction}-mr", action="append", type=region,
                             metavar="KIND:BYTES:COUNT[:AFFINITY]")
@@ -211,6 +219,8 @@ def parse_args(argv: list[str] | None = None):
         parser.error("--realtime-priority requires lat and a priority from 1 to 98")
     if args.transport != "roce" and (args.rx_depth or args.tx_depth):
         parser.error("RX and TX depth options require RoCE")
+    if args.transport != "roce" and args.default_roce_memory is not None:
+        parser.error("--default-roce-memory requires RoCE")
     if args.timeout > 300:
         parser.error("--timeout must be at most 300 seconds")
     return args

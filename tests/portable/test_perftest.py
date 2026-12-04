@@ -905,6 +905,18 @@ def test_roce_large_message_buffer_defaults(frontend, size, extra, expected):
             args.tx_mr[0].num_bufs, args.rx_mr[0].num_bufs) == expected
 
 
+@pytest.mark.parametrize(("transport", "placement", "message"), [
+    ("tcp", "device:1", "--default-roce-memory requires RoCE"),
+    ("roce", "huge:1", "expected host_pinned:affinity or device:affinity"),
+    ("roce", "device:65536", "invalid memory region size, buffer count or affinity"),
+])
+def test_rejects_invalid_default_roce_memory(frontend, capsys, transport, placement, message):
+    with pytest.raises(SystemExit) as error:
+        frontend.parse_args(["bw", "--transport", transport, *LOCAL_STREAM, "--default-roce-memory", placement])
+    assert error.value.code == 2
+    assert message in capsys.readouterr().err
+
+
 @pytest.mark.parametrize(("transport_args", "size_args", "match"), [
     (LOCAL_UDP, ["--message-size", "65508"], "between 1 and 65507 bytes"),
     (LOCAL_UDP, ["--rx-mr", "host:65536:32"], "UDP buffer size must not exceed 65535"),

@@ -187,13 +187,23 @@ sudo python3 scripts/run_benchmark_harness.py --perftest ./build/daqiri_perftest
   --warmup-seconds 2 --seconds 10 --output-dir results/cabled-ip
 ```
 
-`--message-size` is application payload in bytes. Native perftest accepts up to
-65,535 bytes for TCP or RoCE, where one application message can span multiple
-frames. UDP supports up to 65,507 bytes and must fit the smallest link or route
-MTU after 28 bytes of IPv4 and UDP headers.
+`--message-size` is application payload in bytes. TCP and RoCE accept up to
+2,147,483,647 bytes, subject to available memory and RoCE adapter limits.
+UDP supports up to 65,507 bytes and must fit the smallest link or route MTU
+after 28 bytes of IPv4 and UDP headers. Each selected size applies to every
+selected transport, so use a separate sweep for TCP or RoCE messages that
+exceed the UDP limit.
+To match the legacy 1 MiB TCP cell's message and batch sizes, use
+`--transport tcp --message-size 1048576 --batch-size 1`.
+
 TCP and UDP use host memory. RoCE uses the platform memory detection described
-above and defaults to `host_pinned` when placement is unknown. Run a separate
-RoCE matrix when using `--tx-mr` or `--rx-mr` device-memory overrides.
+above and defaults to `host_pinned` when placement is unknown. Use a
+`daqiri_perftest` launcher built from the same checkout as the harness so it
+can accept the detected placement. The native RoCE defaults use a nominal
+256 MiB budget per generated region to size buffers,
+queue depths, and the indirect batch for each attempt. Explicit `--batch-size`,
+`--tx-depth`, `--rx-depth`, `--tx-mr`, and `--rx-mr` settings take precedence.
+Run a separate RoCE matrix when using device-memory overrides.
 
 Use `--tx-app-cores` and `--rx-app-cores` to pin the sender and receiver
 application threads. `--rx-cores` assigns indirect receive pollers, including
@@ -257,8 +267,8 @@ timestamps are unavailable. Native latency collects no PHY counters, so the
 harness marks the wire path unverified.
 
 Use the [example benchmark runner](https://github.com/nvidia/daqiri/blob/main/examples/run_cabled_loopback_bench.sh)
-to reproduce the published large-message and platform profiles or run their
-latency, pacing, and GPU workload experiments.
+to reproduce its published platform profiles, including its specific latency
+settings, pacing controls, and RoCE/TCP/UDP and raw GPU workloads.
 
 ## Control the workload
 
