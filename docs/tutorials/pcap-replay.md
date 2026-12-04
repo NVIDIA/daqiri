@@ -1,3 +1,8 @@
+---
+hide:
+  - navigation
+---
+
 # Capture and Replay UDP Traffic
 
 Use `daqiri_example_pcap_writer` to record traffic and `daqiri_pcap_replay` to
