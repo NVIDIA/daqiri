@@ -1,7 +1,6 @@
 %YAML 1.2
 ---
 # Replace the PCI address and CPU placeholders before running.
-# The raw DPDK engine can also use this layout with engine: "dpdk".
 daqiri:
   cfg:
     version: 1

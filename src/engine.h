@@ -48,6 +48,13 @@ bool validate_queue_memory_regions(const NetworkConfig& config, const CommonQueu
 class Engine;
 Engine* get_active_engine();
 
+struct PcapReplayOptions;
+struct PcapReplayTarget {
+  uint16_t port_id;
+  size_t max_frame_bytes;
+  size_t max_batch;
+};
+
 struct AllocRegion {
   enum class Deallocator {
     NONE,
@@ -144,7 +151,6 @@ class Engine {
 
   virtual void initialize() = 0;
   virtual bool is_initialized() const { return initialized_; }
-  const NetworkConfig& config() const { return cfg_; }
   virtual bool set_config_and_initialize(const NetworkConfig& cfg) = 0;
   Status set_external_memory_regions(const NetworkConfig& cfg,
                                      const MemoryRegionBindings& bindings);
@@ -176,6 +182,8 @@ class Engine {
   virtual Status get_tx_packet_burst(BurstParams* burst) = 0;
   // Engines with richer availability states can override this checked entrypoint.
   virtual Status get_tx_packet_burst_checked(BurstParams* burst);
+  virtual Status resolve_pcap_replay_target(const PcapReplayOptions& options,
+                                            PcapReplayTarget& target, std::string& error);
   virtual Status set_eth_header(BurstParams* burst, int idx, char* dst_addr) = 0;
   virtual Status set_ipv4_header(BurstParams* burst, int idx, int ip_len, uint8_t proto,
                                  unsigned int src_host, unsigned int dst_host) = 0;

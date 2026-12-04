@@ -947,8 +947,8 @@ const auto drain = daqiri::wait_for_tx_idle(5000);
 Use `PcapReplayTiming::CAPTURE_HARDWARE` to schedule transmission on a NIC with
 `tx.accurate_send: true` and a synchronized clock. Either capture timing mode
 can use the file's original future epoch timestamps with `use_capture_epoch`.
-See [Capture and Replay UDP Traffic](../tutorials/pcap-replay.md) for the CLI
-and timing requirements.
+See [Capture and Replay UDP Traffic](../tutorials/pcap-replay.md) for supported
+builds, CLI usage, and timing requirements.
 
 ### Writing Raw Packets to S3
 

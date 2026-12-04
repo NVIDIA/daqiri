@@ -225,9 +225,18 @@ int main(int argc, char** argv) {
     print_usage(std::cerr);
     return 2;
   }
+  daqiri::NetworkConfig config{};
+  if (daqiri::parse_network_config_from_yaml_file(argv[1], config) != Status::SUCCESS) {
+    std::cerr << "Could not read DAQIRI configuration from " << argv[1] << '\n';
+    return 1;
+  }
+  if (config.common_.engine_type != daqiri::EngineType::IBVERBS) {
+    std::cerr << "PCAP replay requires a raw ibverbs TX configuration\n";
+    return 1;
+  }
   std::signal(SIGINT, stop_handler);
   std::signal(SIGTERM, stop_handler);
-  if (daqiri::daqiri_init_from_yaml_file(argv[1]) != Status::SUCCESS) {
+  if (daqiri::daqiri_init(config) != Status::SUCCESS) {
     std::cerr << "Could not initialize DAQIRI from " << argv[1] << '\n';
     return 1;
   }

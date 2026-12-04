@@ -2,8 +2,9 @@
 
 Use `daqiri_example_pcap_writer` to record traffic and `daqiri_pcap_replay` to
 send the capture through one raw Ethernet TX queue. Build with
-`DAQIRI_BUILD_EXAMPLES=ON` for the writer. The replay tool is installed with
-raw Ethernet builds.
+`DAQIRI_BUILD_EXAMPLES=ON` for the writer. Building and using the replay tool
+requires raw Ethernet support with `ibverbs` in `DAQIRI_ENGINE`. The supplied
+replay YAML selects the supported engine.
 
 ## Record a capture
 

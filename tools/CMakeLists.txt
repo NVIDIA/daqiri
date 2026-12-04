@@ -61,7 +61,7 @@ function(install_daqiri_tool target)
 endfunction()
 
 install_daqiri_tool(daqiri_config_validate)
-if(TARGET daqiri_dpdk OR TARGET daqiri_ibverbs)
+if(TARGET daqiri_ibverbs)
   add_executable(daqiri_pcap_replay pcap_replay.cpp)
   target_compile_features(daqiri_pcap_replay PRIVATE cxx_std_17)
   target_include_directories(daqiri_pcap_replay PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/..)

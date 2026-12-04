@@ -81,7 +81,7 @@ struct PcapReplayResult {
 };
 
 /**
- * Stream a classic Ethernet PCAP into a static raw TX queue on the active engine.
+ * Stream a classic Ethernet PCAP into a static TX queue on the raw ibverbs engine.
  * The caller exclusively owns the queue for the call and keeps its configuration
  * and engine stable. For direct TX call from the queue's owning thread.
  * CAPTURE uses software timing. CAPTURE_HARDWARE requires tx.accurate_send and
