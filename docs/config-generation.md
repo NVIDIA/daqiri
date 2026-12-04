@@ -98,10 +98,13 @@ that resolve to whole Mbps: `DROP_CURVE_TARGETS_OVERRIDE=2.25` emits
 `pacing_mbps: 2250`; `0` disables pacing.
 
 Add one of `--transform vlan`, `--transform vxlan`, `--transform gre`, or
-`--transform nvgre` to generate the corresponding raw hardware encap/decap
-configuration. Transform profiles currently require one TX and one RX queue.
-They also require an explicit `--engine dpdk` or `--engine ibverbs`, because the
-two engines express the transform's RX match differently.
+`--transform nvgre` to generate a raw hardware transform configuration.
+Profiles require one TX and one RX queue and an explicit `--engine dpdk` or
+`--engine ibverbs` because the engines express the RX match differently.
+Use `--engine dpdk` to run VLAN push/pop. The generator can emit raw ibverbs
+VLAN YAML to reproduce the rejection at startup, where `daqiri_init()`
+returns `NOT_SUPPORTED`. Tunnel actions on both engines depend on NIC and
+provider support.
 
 Use `--daqiri-only` when generating a production library config rather than a
 benchmark input. This omits `bench_tx` and `bench_rx`. Raw TX queues enable the

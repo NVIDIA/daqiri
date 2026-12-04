@@ -16,6 +16,7 @@
  */
 
 #include "src/engines/ibverbs/daqiri_ibverbs_engine.h"
+#include "src/engines/ibverbs/flow_support.h"
 #include "src/engines/ibverbs/mlx5_prm_min.h"
 #include "src/kernels.h"
 #include "src/net_neighbor.h"
@@ -475,20 +476,6 @@ static bool build_reformat_buffer(const FlowAction& action, std::vector<uint8_t>
   if (type == nullptr) {
     return false;
   }
-  if (action.type_ == FlowType::VLAN_PUSH || action.type_ == FlowType::VLAN_POP) {
-    const uint16_t tci =
-        static_cast<uint16_t>(((action.vlan_.pcp_ & 0x7) << 13) |
-                              ((action.vlan_.dei_ & 0x1) << 12) | (action.vlan_.vlan_id_ & 0x0fff));
-    const uint16_t tpid = htobe16(action.vlan_.ethertype_);
-    const uint16_t be_tci = htobe16(tci);
-    append_bytes(data, &tpid, sizeof(tpid));
-    append_bytes(data, &be_tci, sizeof(be_tci));
-    *type = action.type_ == FlowType::VLAN_PUSH
-                ? MLX5DV_FLOW_ACTION_PACKET_REFORMAT_TYPE_L2_TO_L2_TUNNEL
-                : MLX5DV_FLOW_ACTION_PACKET_REFORMAT_TYPE_L2_TUNNEL_TO_L2;
-    return true;
-  }
-
   if (action.type_ != FlowType::TUNNEL_ENCAP && action.type_ != FlowType::TUNNEL_DECAP) {
     return false;
   }
@@ -1886,7 +1873,7 @@ bool IbverbsEngine::validate_dynamic_rx_flow_locked(int port, const FlowRuleConf
   }
   const bool has_transform = flow_actions_have_transform(actions);
   for (const auto& action : actions) {
-    if (action.type_ == FlowType::VLAN_PUSH || action.type_ == FlowType::TUNNEL_ENCAP) {
+    if (action.type_ == FlowType::TUNNEL_ENCAP) {
       DAQIRI_LOG_ERROR("Dynamic RX flow '{}' can only use decap/pop transform actions", flow.name_);
       return false;
     }
@@ -2141,6 +2128,13 @@ Status IbverbsEngine::install_flow_rule_locked(int port, PortSteering& st,
                                                const FlowRuleConfig& flow, FlowId flow_id,
                                                int priority, DynamicFlowEntry* dynamic_entry,
                                                struct mlx5dv_dr_action* terminal_action) {
+  const auto actions = flow_rule_actions(flow);
+  const Status action_status =
+      detail::validate_ibverbs_flow_actions(actions, flow.name_, "Dynamic RX");
+  if (action_status != Status::SUCCESS) {
+    return action_status;
+  }
+
   if (st.dropped) {
     DAQIRI_LOG_ERROR("Cannot modify dynamic RX flows while port {} is dropped", port);
     return Status::INVALID_PARAMETER;
@@ -2149,7 +2143,6 @@ Status IbverbsEngine::install_flow_rule_locked(int port, PortSteering& st,
     return Status::NOT_READY;
   }
 
-  const auto actions = flow_rule_actions(flow);
   const FlowAction queue_action = flow_queue_action(actions);
   const bool inner = std::any_of(actions.begin(), actions.end(), [](const FlowAction& action) {
     return action.type_ == FlowType::TUNNEL_DECAP;
