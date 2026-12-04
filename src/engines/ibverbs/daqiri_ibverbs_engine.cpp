@@ -5116,6 +5116,15 @@ void IbverbsEngine::rx_worker(std::vector<IbvRxQueue*> group) {
 
   while (leader->running.load(std::memory_order_relaxed) &&
          !force_quit_.load(std::memory_order_relaxed)) {
+    if (rx_paused_.load(std::memory_order_acquire)) {
+      std::unique_lock<std::mutex> lock(rx_pause_mutex_);
+      rx_pause_cv_.wait(lock, [this, leader] {
+        return !rx_paused_.load(std::memory_order_acquire) ||
+               !leader->running.load(std::memory_order_relaxed) ||
+               force_quit_.load(std::memory_order_relaxed);
+      });
+      continue;
+    }
     for (auto* q : group) {
       if (q->direct_reorder) {
         direct_poll_queue(q);
@@ -5142,9 +5151,14 @@ void IbverbsEngine::rx_worker(std::vector<IbvRxQueue*> group) {
 }
 
 void IbverbsEngine::stop_workers() {
-  for (auto& q : rx_queues_) {
-    q->running.store(false, std::memory_order_release);
+  {
+    // Publish the wait predicate under its mutex to avoid a missed stop notification.
+    std::lock_guard<std::mutex> lock(rx_pause_mutex_);
+    for (auto& q : rx_queues_) {
+      q->running.store(false, std::memory_order_release);
+    }
   }
+  rx_pause_cv_.notify_all();
   for (auto& q : tx_queues_) {
     q->running.store(false, std::memory_order_release);
   }
@@ -7934,20 +7948,27 @@ void IbverbsEngine::print_stats() {
   }
 }
 
+Status IbverbsEngine::pause_rx() {
+  if (!initialized_) return Status::NOT_READY;
+  std::lock_guard<std::mutex> lock(rx_pause_mutex_);
+  rx_paused_.store(true, std::memory_order_release);
+  return Status::SUCCESS;
+}
+
+Status IbverbsEngine::resume_rx() {
+  if (!initialized_) return Status::NOT_READY;
+  {
+    std::lock_guard<std::mutex> lock(rx_pause_mutex_);
+    rx_paused_.store(false, std::memory_order_release);
+  }
+  rx_pause_cv_.notify_all();
+  return Status::SUCCESS;
+}
+
 void IbverbsEngine::shutdown() {
   force_quit_.store(true, std::memory_order_relaxed);
-  for (auto& q : rx_queues_) {
-    q->running = false;
-    if (q->worker.joinable()) {
-      q->worker.join();
-    }
-  }
-  for (auto& q : tx_queues_) {
-    q->running = false;
-    if (q->compl_worker.joinable()) {
-      q->compl_worker.join();
-    }
-  }
+  stop_workers();
+  rx_paused_.store(false, std::memory_order_release);
   {
     std::lock_guard<std::mutex> guard(tx_timestamp_mutex_);
     tx_timestamp_requests_.clear();

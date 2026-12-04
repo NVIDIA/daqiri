@@ -6,6 +6,57 @@ test logic capability-oriented; dedicated CI/CD jobs select it according to each
 runner's declared platform profile. See the parent [testing guide](../README.md) for
 the marker, preflight, and local-reproduction policy.
 
+## RX pause/resume
+
+`test_rx_pause.py` checks shared/separate RX workers and direct polling over a
+physical cable: repeated receive intervals, payload/flow-ID integrity, paused CPU
+use while installing and deleting RX flows, receive after queue replacement,
+partial-burst and pending-packet retention, held-burst lifetime during queue deletion,
+queue reset/discard, pause cycles after a first runtime RX queue, startup
+steering, and paused shutdown.
+Build the Python bindings and set `DAQIRI_PLATFORM_IBVERBS_BDF` to the RX port.
+For a local cable, set `DAQIRI_PLATFORM_PAUSE_TX_NETDEV` to the peer netdev and run
+`python3 -m pytest -s tests/platform/test_rx_pause.py -m platform` as root in the
+project container. Use `DAQIRI_PLATFORM_PAUSE_MEMORY=device` on IGX with
+DMA-BUF support and `DAQIRI_PLATFORM_PAUSE_MEMORY=host_pinned` on Spark. Use
+`device,host_pinned` to include a host-memory comparison on IGX. For a
+cross-host cable, consume each `RX_PAUSE_READY` JSON stdout line
+and run `python3 tests/platform/test_rx_pause.py --send <peer-netdev> <destination> <series>`
+as root on the TX host. Optional sender arguments are `count queues first` from
+the marker. Set `DAQIRI_PLATFORM_PAUSE_ACK_DIR` to a shared test-control directory
+and create the marker's `ack` file after the finite peer send completes.
+Both finite packet senders run unpaced. The first-runtime-queue, startup
+steering, live-TX, and native probe cases use host-pinned buffers.
+
+The startup static-flow case verifies worker pausing across traffic drop and
+restore, then packet delivery after resume. Set `DAQIRI_PLATFORM_PAUSE_CATCH_ALL=1`
+to verify worker pausing with an implicit startup catch-all on a backend that
+supports creating one. This case is opt-in because some mlx5 setups reject
+catch-all rule creation during initialization;
+when enabled, initialization failures fail the test.
+
+The live-TX case also requires `DAQIRI_PLATFORM_PAUSE_TX_PEER_MAC`. On its
+`RX_PAUSE_TX_READY` marker, start this file's `--capture <peer-netdev> <token> <count>`
+helper on the peer, create the `ack` file once capture reports ready, then create
+`ack.done` only after capture verifies every packet. This verifies TX progress
+through multiple queue wraps while the same engine's RX workers remain paused.
+
+Build `daqiri_rx_pause_control` for native-thread concurrency and resume measurements:
+`build/tests/cpp/daqiri_rx_pause_control <isolated-two-RX-queue-config> race 10000`
+races two pause callers and a resume caller against real scalar and batch flow
+operations. It checks that steering survives a pause and that programming flows
+preserves the paused state. Hardware rule programming is bounded separately from
+the rapid control calls. Mode `resume 300` compares resume-call duration and time until
+poller CPU-clock progress is observed, for paused and already-active workers.
+These are scheduling/observation measurements, not packet latency guarantees.
+Mode `pending-packets` limits the metadata pool so one burst is available to
+the application while eight packets already received by the NIC wait for an RX
+worker to collect them. On its `RX_PAUSE_READY` marker send the specified finite
+packets, then write `sent` to its stdin. The probe reads the available burst while
+workers are paused, then resumes them to collect the remaining packets without
+reattaching flows or sending new traffic.
+The probes do not change network configuration.
+
 ## Named-endpoint raw ibverbs test
 
 `test_named_endpoints.py` materializes the checked-in
