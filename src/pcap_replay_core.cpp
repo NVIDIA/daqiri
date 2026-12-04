@@ -25,6 +25,9 @@ using TimePoint = ReplayClock::time_point;
 constexpr auto kStallTimeout = seconds(5);
 constexpr auto kRetryDelay = microseconds(100);
 constexpr auto kStopPollInterval = milliseconds(25);
+// Keep WAIT targets inside the NIC's cyclic scheduling window and bound queued
+// future work when replay stops, even for captures with long gaps.
+constexpr auto kHardwareLookahead = nanoseconds(milliseconds(100)).count();
 constexpr size_t kIpv4HeaderBytes = 20;
 constexpr size_t kUdpHeaderBytes = 8;
 constexpr size_t kUdpOffset = ETH_HLEN + kIpv4HeaderBytes;
@@ -246,6 +249,14 @@ TimePoint add_nanoseconds(TimePoint start, long double interval_ns) {
          duration_cast<ReplayClock::duration>(nanoseconds(static_cast<int64_t>(rounded_ns)));
 }
 
+uint64_t add_epoch_nanoseconds(uint64_t start, long double interval_ns) {
+  const auto rounded_ns = std::ceil(interval_ns);
+  if (rounded_ns >= static_cast<long double>(UINT64_MAX - start)) {
+    throw ReplayError(Status::INVALID_PARAMETER, "replay timing interval exceeds the epoch range");
+  }
+  return start + static_cast<uint64_t>(rounded_ns);
+}
+
 class ReplayRun {
  public:
   ReplayRun(const PcapReplayOptions& options, const ReplayIo& io, PcapReplayResult& result)
@@ -264,10 +275,19 @@ class ReplayRun {
 
   bool submit(const ReplayFrames& frames, size_t count, uint64_t bytes, uint64_t timestamp) {
     const auto timing = options_.timing;
-    const bool first_capture_packet = timing == PcapReplayTiming::CAPTURE && !first_timestamp_;
+    const bool hardware = timing == PcapReplayTiming::CAPTURE_HARDWARE;
+    const bool software_relative =
+        timing == PcapReplayTiming::CAPTURE && !options_.use_capture_epoch;
+    const bool first_capture_packet = software_relative && !first_timestamp_;
     auto release_time = io_.now();
     long double rate_interval_ns = 0;
-    if (timing == PcapReplayTiming::CAPTURE && first_timestamp_) {
+    uint64_t hardware_target = 0;
+    if (hardware || options_.use_capture_epoch) {
+      const auto now = io_.realtime_ns();
+      const auto target = epoch_target(timestamp, now);
+      if (!wait_for_epoch(target, hardware ? kHardwareLookahead : 0)) return false;
+      if (hardware) hardware_target = target;
+    } else if (software_relative && first_timestamp_) {
       last_timestamp_ = std::max(last_timestamp_, timestamp);
       release_time = add_nanoseconds(
           pass_start_,
@@ -282,11 +302,17 @@ class ReplayRun {
 
     const auto retry_deadline = io_.now() + kStallTimeout;
     while (!stopped()) {
+      if (hardware && io_.realtime_ns() >= hardware_target) {
+        result_.tx_failed_packets += count;
+        throw ReplayError(Status::NOT_READY,
+                          "missed hardware replay deadline before TX submission");
+      }
       const auto attempted_at = io_.now();
-      const auto status = io_.submit(frames, count);
+      const auto status = io_.submit(frames, count, hardware_target);
       if (status == Status::SUCCESS) {
         result_.packets_submitted += count;
         result_.bytes_submitted += bytes;
+        if (hardware) last_hardware_target_ = hardware_target;
         if (first_capture_packet) {
           first_timestamp_ = last_timestamp_ = timestamp;
           pass_start_ = attempted_at;
@@ -299,6 +325,9 @@ class ReplayRun {
       if (status != Status::NO_FREE_BURST_BUFFERS && status != Status::NO_FREE_PACKET_BUFFERS &&
           status != Status::NO_SPACE_AVAILABLE) {
         result_.tx_failed_packets += count;
+        if (hardware && status == Status::NOT_SUPPORTED) {
+          throw ReplayError(status, "the TX queue does not support hardware packet scheduling");
+        }
         throw ReplayError(status, "DAQIRI TX submission failed (status " +
                                       std::to_string(static_cast<int>(status)) + ")");
       }
@@ -313,6 +342,41 @@ class ReplayRun {
   }
 
  private:
+  uint64_t epoch_target(uint64_t timestamp, uint64_t now) {
+    if (!first_timestamp_) {
+      if (options_.use_capture_epoch && timestamp <= now) {
+        throw ReplayError(Status::INVALID_PARAMETER, "first capture timestamp is in the past");
+      }
+      first_timestamp_ = last_timestamp_ = timestamp;
+      if (!options_.use_capture_epoch) {
+        pass_epoch_ =
+            std::max(add_epoch_nanoseconds(now, kHardwareLookahead), last_hardware_target_);
+      }
+    }
+    if (options_.use_capture_epoch) {
+      if (timestamp < last_timestamp_) {
+        throw ReplayError(Status::INVALID_PARAMETER, "capture epoch timestamps must be in order");
+      }
+      last_timestamp_ = timestamp;
+      return timestamp;
+    }
+    last_timestamp_ = std::max(last_timestamp_, timestamp);
+    return add_epoch_nanoseconds(
+        pass_epoch_,
+        static_cast<long double>(last_timestamp_ - *first_timestamp_) / options_.speed);
+  }
+
+  bool wait_for_epoch(uint64_t target, uint64_t lookahead) {
+    while (!stopped()) {
+      const auto now = io_.realtime_ns();
+      if (now >= target || target - now <= lookahead) return true;
+      const auto delay = std::min(target - now - lookahead,
+                                  static_cast<uint64_t>(nanoseconds(kStopPollInterval).count()));
+      io_.sleep_until(io_.now() + nanoseconds(delay));
+    }
+    return false;
+  }
+
   bool wait_until(TimePoint deadline) {
     while (!stopped()) {
       const auto now = io_.now();
@@ -327,6 +391,8 @@ class ReplayRun {
   PcapReplayResult& result_;
   std::optional<uint64_t> first_timestamp_;
   uint64_t last_timestamp_ = 0;
+  uint64_t pass_epoch_ = 0;
+  uint64_t last_hardware_target_ = 0;
   TimePoint pass_start_{};
   TimePoint next_rate_time_ = TimePoint::min();
 };
@@ -343,6 +409,7 @@ std::string validate_pcap_replay_options(const PcapReplayOptions& options) {
   switch (options.timing) {
     case PcapReplayTiming::AS_FAST_AS_POSSIBLE:
     case PcapReplayTiming::CAPTURE:
+    case PcapReplayTiming::CAPTURE_HARDWARE:
     case PcapReplayTiming::RATE:
       break;
     default:
@@ -355,12 +422,18 @@ std::string validate_pcap_replay_options(const PcapReplayOptions& options) {
   } else if (options.rate_mbps != 0) {
     return "rate is only supported in rate timing mode";
   }
-  if (options.timing == PcapReplayTiming::CAPTURE) {
+  const bool capture_timing = options.timing == PcapReplayTiming::CAPTURE ||
+                              options.timing == PcapReplayTiming::CAPTURE_HARDWARE;
+  if (capture_timing) {
     if (!std::isfinite(options.speed) || options.speed <= 0) {
       return "capture speed must be finite and positive";
     }
   } else if (options.speed != 1) {
     return "speed is only supported in capture timing mode";
+  }
+  if (options.use_capture_epoch &&
+      (!capture_timing || options.loop || options.repetitions != 1 || options.speed != 1)) {
+    return "capture epoch timing requires software or hardware capture timing and one pass at 1x";
   }
   return {};
 }

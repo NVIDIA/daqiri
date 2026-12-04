@@ -16,7 +16,7 @@
 
 namespace daqiri {
 
-enum class PcapReplayTiming { AS_FAST_AS_POSSIBLE, RATE, CAPTURE };
+enum class PcapReplayTiming { AS_FAST_AS_POSSIBLE, RATE, CAPTURE, CAPTURE_HARDWARE };
 
 struct PcapReplayOverrides {
   // MAC and IPv4 addresses are in network byte order. Ports are in host byte order.
@@ -31,11 +31,13 @@ struct PcapReplayOptions {
   uint16_t queue_id = 0;
   PcapReplayTiming timing = PcapReplayTiming::AS_FAST_AS_POSSIBLE;
   double rate_mbps = 0;  // Ethernet frame megabits per second in RATE mode.
-  double speed = 1;      // Capture speed multiplier in CAPTURE mode.
+  double speed = 1;      // Capture speed multiplier in either capture timing mode.
   uint64_t repetitions = 1;
   bool loop = false;
   PcapReplayOverrides overrides;
   std::function<bool()> stop_requested;  // Called on the replay thread. Must not throw.
+  // Use the file's original epoch times. Requires one pass at 1x and a future start time.
+  bool use_capture_epoch = false;
 };
 
 enum class PcapReplaySkipReason {
@@ -70,6 +72,8 @@ struct PcapReplayResult {
  * Stream a classic Ethernet PCAP into a static raw TX queue on the active engine.
  * The caller exclusively owns the queue for the call and keeps its configuration
  * and engine stable. For direct TX call from the queue's owning thread.
+ * CAPTURE uses software timing. CAPTURE_HARDWARE requires tx.accurate_send and
+ * a NIC clock synchronized with CLOCK_REALTIME.
  *
  * Completion, cancellation and errors all leave previously submitted packets
  * with the engine. Call wait_for_tx_idle() before shutting down when delivery

@@ -29,7 +29,7 @@ bool rewrites_source_mac(const TxQueueConfig& queue) {
 }
 
 Status submit_frames(uint16_t port, uint16_t queue, const detail::ReplayFrames& frames,
-                     size_t count) {
+                     size_t count, uint64_t tx_time_ns) {
   auto* burst = create_tx_burst_params();
   if (burst == nullptr) return Status::NO_FREE_BURST_BUFFERS;
   set_header(burst, port, queue, count, 1);
@@ -47,6 +47,14 @@ Status submit_frames(uint16_t port, uint16_t queue, const detail::ReplayFrames& 
     }
     std::memcpy(dst, frame.data(), frame.size());
     const auto status = set_packet_lengths(burst, index, {static_cast<int>(frame.size())});
+    if (status != Status::SUCCESS) {
+      free_all_packets_and_burst_tx(burst);
+      return status;
+    }
+  }
+
+  if (tx_time_ns != 0) {
+    const auto status = set_packet_tx_time(burst, 0, tx_time_ns);
     if (status != Status::SUCCESS) {
       free_all_packets_and_burst_tx(burst);
       return status;
@@ -82,6 +90,11 @@ PcapReplayResult replay_pcap(const PcapReplayOptions& options) {
     return failure(Status::INVALID_PARAMETER, "unknown TX interface " + options.interface_name);
   }
   const auto& tx = interface->tx_;
+  if (options.timing == PcapReplayTiming::CAPTURE_HARDWARE &&
+      (!tx.accurate_send_ || config.common_.loopback_ == LoopbackType::LOOPBACK_TYPE_SW)) {
+    return failure(Status::NOT_SUPPORTED,
+                   "hardware capture timing requires tx.accurate_send: true on a physical TX port");
+  }
   const auto queue = std::find_if(tx.queues_.begin(), tx.queues_.end(), [&](const auto& item) {
     return item.common_.id_ == options.queue_id;
   });
@@ -121,8 +134,14 @@ PcapReplayResult replay_pcap(const PcapReplayOptions& options) {
   const detail::ReplayIo io{
       detail::ReplayClock::now,
       [](auto deadline) { std::this_thread::sleep_until(deadline); },
-      [&](const auto& frames, size_t count) {
-        return submit_frames(static_cast<uint16_t>(port), options.queue_id, frames, count);
+      [&](const auto& frames, size_t count, uint64_t tx_time_ns) {
+        return submit_frames(static_cast<uint16_t>(port), options.queue_id, frames, count,
+                             tx_time_ns);
+      },
+      [] {
+        using namespace std::chrono;
+        return static_cast<uint64_t>(
+            duration_cast<nanoseconds>(system_clock::now().time_since_epoch()).count());
       },
   };
   return detail::run_pcap_replay(options, region->second.buf_size_, batch_limit, io);

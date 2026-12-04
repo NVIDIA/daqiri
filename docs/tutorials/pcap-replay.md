@@ -56,14 +56,23 @@ copies of the captured UDP stream.
 | `--repeat N` | Replay `N` total passes. |
 | `--loop` | Repeat until Ctrl+C. |
 | `--rate-mbps RATE` | Cap the software submission rate in megabits per second of captured Ethernet bytes, excluding wire overhead. |
-| `--timing capture [--speed X]` | Use the file's timestamp intervals. With `--speed 2`, a recorded 100 ms interval is scheduled as 50 ms. |
+| `--timing software [--speed X]` | Use host sleeps to approximate the capture intervals. `--timing capture` is an alias. |
+| `--timing hardware [--speed X]` | Schedule packet transmission on the NIC using the capture intervals. Requires hardware timed-send support. |
+| `--capture-epoch` | With either timing mode, use the original epoch timestamps from a file with a future start time. Requires one pass at 1× and timestamps in order. |
 
-Choose either rate or capture timing. Both use a host monotonic clock for
-best-effort submission timing. OS scheduling, TX backpressure, and NIC
-queuing affect actual wire timing. Capture timing restarts at each pass and
-keeps file order if timestamps go backward. DAQIRI's writers timestamp when
-writing records, so the file timing reflects the write path and can differ
-from NIC arrival timing.
+Relative capture timing starts a new timeline on each pass. With `--speed 2`,
+a recorded 100 ms interval becomes 50 ms. Backward timestamps get the same
+target as the previous packet, preserving file order. DAQIRI's writers
+timestamp when writing records, so the file timing can differ from NIC arrival
+timing.
+
+For hardware timing, set `tx.accurate_send: true` on the selected interface and
+synchronize its NIC clock with the host's `CLOCK_REALTIME` using PTP. Hardware
+capture timing uses the raw ibverbs WAIT-on-time WQE or the DPDK mlx5 send-on-
+timestamp offload. Replay submits targets up to 100 ms ahead and fails if it
+misses a hardware submission deadline. NIC frame serialization, transmit queue
+backpressure, and clock synchronization affect actual departure times. Software
+timing is best effort and also depends on OS scheduling.
 
 The tool reads classic Ethernet PCAP 2.4 with microsecond or nanosecond
 timestamps in either byte order. It sends complete untagged IPv4 UDP frames

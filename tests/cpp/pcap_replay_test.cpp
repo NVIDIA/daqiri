@@ -114,6 +114,8 @@ struct FakeReplay {
   ReplayFrames sent;
   std::vector<ReplayClock::duration> times;
   std::vector<size_t> batches;
+  uint64_t epoch_start = 1599999999ULL * 1000000000;
+  std::vector<uint64_t> tx_targets;
   std::function<Status(const ReplayFrames&, size_t)> on_attempt;
 
   daqiri::PcapReplayResult run(const Capture& capture, PcapReplayOptions options = {},
@@ -126,14 +128,18 @@ struct FakeReplay {
         {
             [&] { return now; },
             [&](auto deadline) { now = deadline; },
-            [&](const auto& frames, size_t count) {
+            [&](const auto& frames, size_t count, uint64_t target) {
               const auto status = on_attempt ? on_attempt(frames, count) : Status::SUCCESS;
               if (status == Status::SUCCESS) {
                 sent.insert(sent.end(), frames.begin(), frames.begin() + count);
                 times.push_back(now.time_since_epoch());
                 batches.push_back(count);
+                tx_targets.push_back(target);
               }
               return status;
+            },
+            [&] {
+              return epoch_start + duration_cast<nanoseconds>(now.time_since_epoch()).count();
             },
         });
   }
@@ -353,6 +359,72 @@ void test_backpressure_and_stop() {
   CHECK((looping.sent == ReplayFrames{first, second, first, second, first}));
 }
 
+void test_hardware_and_epoch_timing() {
+  using daqiri::detail::validate_pcap_replay_options;
+  Capture capture;
+  capture.add(frame(1, 1), 10000);
+  capture.add(frame(2, 2), 510000);
+  capture.add(frame(3, 3), 500000);
+  PcapReplayOptions options;
+  options.timing = PcapReplayTiming::CAPTURE_HARDWARE;
+  options.speed = 0.1;
+  options.repetitions = 2;
+  FakeReplay hardware;
+  const auto scheduled = hardware.run(capture, options);
+  CHECK(scheduled.status == Status::SUCCESS);
+  CHECK(scheduled.completed_passes == 2 && scheduled.packets_submitted == 6);
+  CHECK(hardware.tx_targets[0] == hardware.epoch_start + 100000000);
+  constexpr uint64_t scaled_gap = 5000000000ULL;
+  CHECK(hardware.tx_targets[1] - hardware.tx_targets[0] == scaled_gap);
+  CHECK(hardware.times[0] == 0ms && hardware.times[1] == 5s);
+  CHECK(hardware.tx_targets[2] == hardware.tx_targets[1]);
+  CHECK(hardware.tx_targets[3] >= hardware.tx_targets[2]);
+  for (size_t index = 0; index < hardware.times.size(); ++index) {
+    const auto submitted =
+        hardware.epoch_start + duration_cast<nanoseconds>(hardware.times[index]).count();
+    CHECK(hardware.tx_targets[index] - submitted == 100000000);
+  }
+
+  FakeReplay stalled;
+  stalled.on_attempt = [](const auto&, size_t) { return Status::NO_SPACE_AVAILABLE; };
+  const auto missed = stalled.run(capture, options);
+  CHECK(missed.status == Status::NOT_READY && missed.tx_failed_packets == 1);
+  CHECK(missed.error.find("missed hardware replay deadline") != std::string::npos);
+  CHECK(stalled.now.time_since_epoch() == 100ms);
+
+  FakeReplay unsupported;
+  unsupported.on_attempt = [](const auto&, size_t) { return Status::NOT_SUPPORTED; };
+  const auto rejected = unsupported.run(capture, options);
+  CHECK(rejected.status == Status::NOT_SUPPORTED && rejected.tx_failed_packets == 1);
+  CHECK(rejected.error.find("hardware packet scheduling") != std::string::npos);
+
+  options.use_capture_epoch = true;
+  options.capture_path = "test.pcap";
+  options.interface_name = "port";
+  CHECK(!validate_pcap_replay_options(options).empty());
+  options.speed = 1;
+  options.repetitions = 1;
+  CHECK(validate_pcap_replay_options(options).empty());
+  FakeReplay absolute;
+  const auto unordered = absolute.run(capture, options);
+  CHECK(unordered.status == Status::INVALID_PARAMETER && unordered.packets_submitted == 2);
+  CHECK(unordered.error.find("must be in order") != std::string::npos);
+  CHECK(absolute.tx_targets[0] == 1600000000010000000ULL);
+  CHECK(absolute.times[0] == 910ms);
+
+  FakeReplay past;
+  past.epoch_start += 2000000000;
+  const auto old_capture = past.run(capture, options);
+  CHECK(old_capture.status == Status::INVALID_PARAMETER && old_capture.packets_submitted == 0);
+  CHECK(old_capture.error.find("in the past") != std::string::npos);
+
+  FakeReplay software;
+  options.timing = PcapReplayTiming::CAPTURE;
+  CHECK(software.run(capture, options).packets_submitted == 2);
+  CHECK(software.times[0] == 1010ms);
+  CHECK(software.tx_targets[0] == 0);
+}
+
 }  // namespace
 
 int main() {
@@ -362,6 +434,7 @@ int main() {
     test_skips_and_errors();
     test_pacing();
     test_backpressure_and_stop();
+    test_hardware_and_epoch_timing();
   } catch (const std::exception& error) {
     std::cerr << "PCAP replay test failed at " << error.what() << '\n';
     return 1;

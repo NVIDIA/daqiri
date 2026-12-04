@@ -36,8 +36,11 @@ void print_usage(std::ostream& out) {
       << "  --queue ID             TX queue (default 0)\n"
       << "  --repeat N | --loop    Total passes (default 1) or run until stopped\n"
       << "  --rate-mbps RATE       Cap the Ethernet frame byte rate (megabits/s)\n"
-      << "  --timing capture      Follow recorded intervals (default is maximum throughput)\n"
+      << "  --timing software     Follow capture timing with host sleeps (alias: capture)\n"
+      << "  --timing hardware     Schedule packets from capture timing on the NIC\n"
+      << "                        Default is maximum throughput\n"
       << "  --speed MULTIPLIER     Capture timing multiplier (default 1)\n"
+      << "  --capture-epoch       Use original future timestamps, one pass at 1x\n"
       << "  --src-mac MAC          Override the source Ethernet address\n"
       << "  --dst-mac MAC          Override the destination Ethernet address\n"
       << "  --src-ip IPV4          Override the source IPv4 address\n"
@@ -104,6 +107,10 @@ daqiri::PcapReplayOptions parse_options(int argc, char** argv) {
       options.loop = true;
       continue;
     }
+    if (flag == "--capture-epoch") {
+      options.use_capture_epoch = true;
+      continue;
+    }
     if (++arg == argc || std::string_view(argv[arg]).substr(0, 2) == "--") {
       throw std::invalid_argument("missing value for " + std::string(flag));
     }
@@ -117,10 +124,15 @@ daqiri::PcapReplayOptions parse_options(int argc, char** argv) {
     else if (flag == "--rate-mbps") {
       options.rate_mbps = parse_real(value, flag);
       options.timing = PcapReplayTiming::RATE;
-    } else if (flag == "--timing" && std::string_view(value) == "capture") {
-      options.timing = PcapReplayTiming::CAPTURE;
     } else if (flag == "--timing") {
-      throw std::invalid_argument("--timing accepts capture");
+      const std::string_view mode(value);
+      if (mode == "software" || mode == "capture") {
+        options.timing = PcapReplayTiming::CAPTURE;
+      } else if (mode == "hardware") {
+        options.timing = PcapReplayTiming::CAPTURE_HARDWARE;
+      } else {
+        throw std::invalid_argument("--timing accepts software or hardware");
+      }
     } else if (flag == "--speed")
       options.speed = parse_real(value, flag);
     else if (flag == "--src-mac")
@@ -145,7 +157,7 @@ daqiri::PcapReplayOptions parse_options(int argc, char** argv) {
     throw std::invalid_argument("--rate-mbps and --timing are mutually exclusive");
   }
   if (supplied.count("--speed") && !supplied.count("--timing")) {
-    throw std::invalid_argument("--speed requires --timing capture");
+    throw std::invalid_argument("--speed requires software or hardware capture timing");
   }
   const auto error = daqiri::detail::validate_pcap_replay_options(options);
   if (!error.empty()) throw std::invalid_argument(error);
