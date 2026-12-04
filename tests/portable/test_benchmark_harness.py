@@ -83,7 +83,20 @@ def launcher(tmp_path, monkeypatch):
         case = {"frame_size": size, "size_kind": "packet", "measurements": rows,
                 "counters": counters, "path": "example path",
                 "participants": [{"daqiri_version": "test-2026"}]}
-        report = json.dumps({"engine": value("--engine"), "role": "local", "cases": [case]})
+        result = {"engine": value("--engine"), "role": "local", "cases": [case]}
+        if "--workload" in args:
+            window = int(value("--workload-window-packets"))
+            length = int(value("--workload-fft-len"))
+            result["settings"] = {"workload": {"kind": value("--workload"), "window_packets": window,
+                                               "fft_len": length}}
+            for row in rows:
+                if row["kind"] == "received":
+                    windows, partial = divmod(row["packets"], window)
+                    payload = window * (size - 42)
+                    row["workload"] = {"windows": windows, "partial_packets": partial,
+                                       "payload_bytes": windows * payload,
+                                       "input_bytes": windows * (payload // (length * 8)) * length * 8}
+        report = json.dumps(result)
         path.write_text(report.replace('"1e309"', '1e309'))
         sys.exit(6 if size == 66 else 0)
         '''), encoding="utf-8")
@@ -182,6 +195,60 @@ def test_dry_run_validates_each_matrix_cell_without_creating_output(launcher, tm
     assert '"perftest_argv"' in captured.out
     assert 'daqiri: {"cfg": {"engine": "dpdk"' in captured.out
     assert "checking native configuration" in captured.err
+
+
+def test_receive_workload_is_forwarded_and_summarized(launcher, tmp_path, monkeypatch):
+    fake, trace = launcher
+    output = tmp_path / "workload"
+    monkeypatch.setattr(harness, "system_model", lambda: "")
+    monkeypatch.setattr(harness, "cuda_devices", lambda: [harness.CudaDevice(0, "NVIDIA GB10", True, False)])
+    args = harness_args(fake, output) + [
+        "--packet-size", "1024", "--queues", "2", "--workload", "fft",
+        "--workload-window-packets", "32", "--workload-fft-len", "64",
+    ]
+    assert harness.main(args) == 0
+    validation, run = [json.loads(line) for line in trace.read_text().splitlines()]
+    for command in (validation, run):
+        assert option_values(command, "--workload") == ["fft"]
+        assert option_values(command, "--workload-window-packets") == ["32"]
+        assert option_values(command, "--workload-fft-len") == ["64"]
+    plan = json.loads((output / "plan.json").read_text())
+    assert plan["offered_load"] == "unpaced"
+    assert plan["workload"] == {"kind": "fft", "window_packets": 32, "fft_len": 64}
+    with (output / "summary.csv").open() as stream:
+        row, = csv.DictReader(stream)
+    assert row["workload_kind"] == "fft"
+    assert row["workload_window_packets"] == "32"
+    assert row["workload_fft_len"] == "64"
+    assert row["workload_gemm_dim"] == ""
+    assert row["rx_workload_windows"] == "4"
+    assert row["rx_workload_partial_packets"] == "42"
+    assert int(row["rx_workload_payload_bytes"]) == 4 * 32 * 982
+    assert int(row["rx_workload_input_bytes"]) == 4 * (32 * 982 // 512) * 512
+
+
+@pytest.mark.parametrize(("corruption", "error"), [
+    ({"windows": 0}, "inconsistent GPU workload"),
+    ({"windows": True}, "missing or invalid GPU workload"),
+    ({"partial_packets": 32}, "inconsistent GPU workload"),
+    ({"partial_packets": 19}, "inconsistent GPU workload"),
+    ({"payload_bytes": 1}, "inconsistent GPU workload"),
+    ({"input_bytes": 1}, "inconsistent GPU workload"),
+])
+def test_harness_rejects_untrustworthy_workload_results(corruption, error):
+    workload = {"kind": "gemm", "window_packets": 32, "gemm_dim": 64}
+    stats = {"windows": 2, "partial_packets": 21, "payload_bytes": 64 * 982,
+             "input_bytes": 2 * 64**2 * 4}
+    lane = {"packets": 85, "workload": stats | corruption}
+    with pytest.raises(ValueError, match=error):
+        harness.summarize_workload([lane], workload, 982)
+
+
+def test_harness_rejects_a_workload_in_mixed_engine_sweep(tmp_path):
+    args = harness_args("perftest", tmp_path / "unused")
+    with pytest.raises(SystemExit) as exit:
+        harness.parse_args([*args, "--engine", "dpdk", "--workload", "fft"])
+    assert exit.value.code == 2
 
 
 def test_igx_device_memory_and_explicit_regions_take_precedence(launcher, tmp_path, monkeypatch):

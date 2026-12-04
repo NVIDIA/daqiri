@@ -129,6 +129,45 @@ from the measurement interval. Each attempt keeps commands, exit status, validat
 logs, and any perftest JSON with per-queue measurements. The harness continues
 after failed attempts and exits nonzero if any attempt failed.
 
+### Run FFT or GEMM on received payloads
+
+Add `--workload fft`, `--workload gemm`, or `--workload gemm_fp16` to a
+raw ibverbs bandwidth run. The cabled harness takes the same options as
+`daqiri_perftest`. Use a single full-frame `host_pinned` or `device` RX
+memory region per queue. Its affinity selects the CUDA device.
+
+```bash
+sudo python3 scripts/run_benchmark_harness.py --perftest ./build/daqiri_perftest \
+  --tx-port enp1s0f0 --rx-port enp1s0f1 --engine ibverbs --packet-size 8192 \
+  --workload fft --workload-window-packets 1024 --workload-fft-len 1024 \
+  --seconds 10 --output-dir results/cabled-fft
+```
+
+Each receiving queue gathers a window of 1,024 packets by default. Set
+`--workload-window-packets` to change the window independently of the polling
+batch size. The GPU gathers the UDP payload of each received packet in arrival
+order, skipping the 42-byte Ethernet/IPv4/UDP header and any Ethernet padding.
+Windows may span several bursts. The older example runner's raw workload
+uses sequence-number reorder. For paired native runs, pass the same workload
+settings on both roles.
+
+FFT runs as many complete single-precision complex transforms as fit in a
+window. `--workload-fft-len` sets the transform length, which defaults to
+1,024. GEMM reads a square matrix from the start of each window.
+`--workload-gemm-dim` defaults to 1,024 and accepts multiples of 8 starting at 64.
+Choose a window with enough payload for one FFT or one GEMM input matrix.
+For smaller frames, reduce the compute shape or increase the window.
+
+Application bandwidth includes the time spent gathering and executing the
+GPU workload. The worker counts a full window after CUDA completes the
+operation. A burst dequeued before the measurement deadline can finish its
+GPU work after the deadline. Warmup executes the same workload. Incomplete
+windows are discarded at phase boundaries, and drain traffic is counted separately.
+`perftest.json` reports completed windows, payload bytes in those windows,
+the bytes read by the chosen FFT or GEMM, and partial-window
+packets for each measured RX queue. The harness aggregates those counters in
+`summary.csv`. The attempt fails if any receiving queue completes zero windows.
+
 ## Sweep cabled RoCE, TCP, and UDP bandwidth
 
 Prepare two cabled PCI Ethernet ports in separate network namespaces, each

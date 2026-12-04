@@ -27,6 +27,9 @@ IBVERBS_DEFAULT_RX_BUFFER_MIN = 1024
 SOCKET_PAYLOAD_FIELD_MAX = 65535
 WORKER_LENGTH_MAX = 2**31 - 1
 BW_DEFAULT_BATCH_SIZE = 32
+WORKLOAD_OPTIONS = ("workload_window_packets", "workload_fft_len", "workload_gemm_dim")
+DEFAULT_WORKLOAD_WINDOW_PACKETS = 1024
+DEFAULT_WORKLOAD_DIMENSION = 1024
 ROCE_MAX_WR = 1024
 # One RX/TX ring pair per local connection (RdmaEngine::MAX_RDMA_CONNECTIONS).
 ROCE_MAX_CONNECTIONS = 128
@@ -69,6 +72,65 @@ def default_region_buffer_count(engine: str | None, batch: int, depth: int = 0) 
     if engine == "dpdk":
         return max(24576, 8192 + 4 * batch)
     return max(4096, 2 * batch, depth)
+
+
+def add_workload_arguments(parser) -> None:
+    gpu = parser.add_argument_group("GPU receive workload (raw ibverbs bandwidth)")
+    gpu.add_argument("--workload", choices=("none", "fft", "gemm", "gemm_fp16"), default="none")
+    gpu.add_argument("--workload-window-packets", type=int,
+                     help=f"packets per complete GPU input window (default: {DEFAULT_WORKLOAD_WINDOW_PACKETS})")
+    gpu.add_argument("--workload-fft-len", type=int,
+                     help=f"1-D complex FFT length (default: {DEFAULT_WORKLOAD_DIMENSION})")
+    gpu.add_argument("--workload-gemm-dim", type=int,
+                     help=f"square GEMM dimension (default: {DEFAULT_WORKLOAD_DIMENSION})")
+
+
+def workload_settings(args, *, supported: bool) -> dict:
+    kind = args.workload
+    if kind == "none":
+        if any(getattr(args, option) is not None for option in WORKLOAD_OPTIONS):
+            raise ConfigError("GPU workload shape and window options require an active --workload")
+        return {}
+    if not supported:
+        raise ConfigError("--workload requires raw ibverbs bandwidth")
+
+    window = args.workload_window_packets
+    if window is None:
+        window = DEFAULT_WORKLOAD_WINDOW_PACKETS
+    if not 1 <= window <= 65535:
+        raise ConfigError("--workload-window-packets must be in 1..65535")
+    settings = {"kind": kind, "window_packets": window}
+    if kind == "fft":
+        if args.workload_gemm_dim is not None:
+            raise ConfigError("--workload-gemm-dim requires gemm or gemm_fp16")
+        length = args.workload_fft_len
+        if length is not None and not 2 <= length < 2**31:
+            raise ConfigError("--workload-fft-len must be at least 2 and fit a signed 32-bit integer")
+        settings["fft_len"] = length if length is not None else DEFAULT_WORKLOAD_DIMENSION
+    else:
+        if args.workload_fft_len is not None:
+            raise ConfigError("--workload-fft-len requires fft")
+        dim = args.workload_gemm_dim
+        if dim is not None and not (64 <= dim < 2**31 and dim % 8 == 0):
+            raise ConfigError("--workload-gemm-dim must be a multiple of 8 in 64..2147483640")
+        settings["gemm_dim"] = dim if dim is not None else DEFAULT_WORKLOAD_DIMENSION
+    return settings
+
+
+def workload_input_bytes(settings: dict, payload_bytes: int) -> int:
+    """Return the byte count the GPU operation reads from one complete window."""
+    window_bytes = settings["window_packets"] * payload_bytes
+    if settings["kind"] == "fft":
+        transform_bytes = settings["fft_len"] * 8
+        required = transform_bytes
+        used = (window_bytes // transform_bytes) * transform_bytes
+    else:
+        required = settings["gemm_dim"] ** 2 * (2 if settings["kind"] == "gemm_fp16" else 4)
+        used = required
+    if window_bytes < required:
+        raise ConfigError(f"GPU workload needs {required} payload bytes per window, but this case "
+                          f"provides {window_bytes}; increase --workload-window-packets or reduce the compute shape")
+    return used
 
 
 def run_ip(*args: str) -> list[dict]:
@@ -395,6 +457,12 @@ def resolve(args) -> list[str]:
     if not args.raw and args.engine:
         raise ConfigError("--engine applies to raw Ethernet. --transport roce selects ibverbs.")
     resolve_sizes(args)
+    args.gpu_workload = workload_settings(args, supported=args.raw and args.engine == "ibverbs"
+                                          and args.test == "bw")
+    if args.gpu_workload:
+        for size in args.sizes:
+            payload = size if args.size_kind == "message" else size - UDP_IPV4_HEADER_SIZE
+            workload_input_bytes(args.gpu_workload, payload)
     supports_direct = args.engine == "ibverbs" or args.roce
     default_poll = "direct" if args.test == "lat" and supports_direct else "indirect"
     if (args.roce and args.test == "bw" and args.role == "server" and
@@ -569,6 +637,9 @@ def resolve(args) -> list[str]:
             raise ConfigError(f"{direction.upper()} raw regions exceed the {RAW_MAX_FRAME_SIZE}-byte limit")
         setattr(args, attr, regions)
     args.opaque_payload = any(region.kind == "device" for region in args.tx_mr + args.rx_mr)
+    if (args.gpu_workload and (args.role != "client" or args.bidirectional)
+            and (len(args.rx_mr) != 1 or args.rx_mr[0].kind not in ("host_pinned", "device"))):
+        raise ConfigError("GPU workload requires a single full-frame host_pinned or device RX region")
     if args.topology == "sw-loopback" and (
         [(r.kind, r.buf_size, r.affinity) for r in args.tx_mr]
         != [(r.kind, r.buf_size, r.affinity) for r in args.rx_mr]
@@ -728,6 +799,7 @@ def build_config(args, case: int, *, hardware: bool, rtt: bool,
     config["interfaces"] = list(interfaces.values())
     return {"daqiri": {"cfg": config},
             "perftest": {"test": args.test, "role": args.role, "transport": args.transport,
+                         **({"workload": args.gpu_workload} if args.gpu_workload else {}),
                          "size": frame_size(args, size),
                          "message_size": size if args.raw and args.size_kind == "message" else 0,
                          "named_sender": args.named_sender,

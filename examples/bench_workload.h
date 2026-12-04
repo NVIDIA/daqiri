@@ -131,6 +131,11 @@ class GpuWorkload {
   // Drain any remaining queued work (call once on shutdown).
   void sync();
 
+  // Enqueue one operation and check the entire stream, including preceding
+  // gather work. Even on enqueue failure, drain before returning to the caller.
+  bool run_synchronized(const void* input);
+  bool sync_checked();
+
   // Event-based buffer recycling for callers that read a still-owned input buffer
   // zero-copy (the RoCE recv path): record an event on the stream after the ops
   // for one input have been enqueued; the event completes only once those ops

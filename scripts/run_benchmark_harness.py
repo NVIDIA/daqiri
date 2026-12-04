@@ -60,6 +60,10 @@ SUMMARY_COLUMNS = (
     "server_validation_exit_code", "client_validation_exit_code",
     "server_perftest_exit_code", "client_perftest_exit_code", "wire_evidence",
 )
+WORKLOAD_METRICS = ("windows", "payload_bytes", "input_bytes", "partial_packets")
+WORKLOAD_SUMMARY_COLUMNS = (
+    "workload_kind", *perftest.WORKLOAD_OPTIONS, *(f"rx_workload_{metric}" for metric in WORKLOAD_METRICS),
+)
 LATENCY_OPTIONS = ("samples", "warmup_samples", "timeout", "realtime_priority")
 BANDWIDTH_OPTIONS = ("seconds", "warmup_seconds")
 LATENCY_STATISTICS = ("min_ns", "median_ns", "p95_ns", "p99_ns", "max_ns")
@@ -182,6 +186,7 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     ip.add_argument("--attempt-timeout", type=int, help="override the paired-run deadline in seconds")
     parser.add_argument("--seconds", type=int, help="bandwidth measurement seconds (default: 10)")
     parser.add_argument("--warmup-seconds", type=int, help="bandwidth warmup seconds (default: 2)")
+    perftest.add_workload_arguments(parser)
     latency = parser.add_argument_group("Latency settings (--test lat)")
     latency.add_argument("--samples", type=int, help="measured probes per queue (default: 10000)")
     latency.add_argument("--warmup-samples", type=int, help="warmup probes per queue (default: 1000)")
@@ -205,6 +210,11 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser.add_argument("--output-dir", type=Path, required=True, metavar="DIR", help="new results directory")
     parser.add_argument("--dry-run", action="store_true", help="print the plan and validate YAML using perftest")
     args = parser.parse_args(argv)
+    try:
+        args.gpu_workload = perftest.workload_settings(args, supported=args.test == "bw"
+                                                       and args.engine == ["ibverbs"])
+    except ValueError as exc:
+        parser.error(str(exc))
     if args.repeats < 1:
         parser.error("--repeats must be positive")
     if args.test == "lat":
@@ -257,6 +267,12 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
             parser.error("engine and packet size selections must be distinct")
         if not all(64 <= size <= perftest.RAW_MAX_FRAME_SIZE for size in args.packet_size):
             parser.error(f"--packet-size must be in 64..{perftest.RAW_MAX_FRAME_SIZE}")
+        if args.gpu_workload:
+            try:
+                for size in args.packet_size:
+                    perftest.workload_input_bytes(args.gpu_workload, size - perftest.UDP_IPV4_HEADER_SIZE)
+            except ValueError as exc:
+                parser.error(str(exc))
         return args
 
     if args.packet_size:
@@ -611,6 +627,8 @@ def build_plan(args, launcher: list[str], output: Path, memory: MemoryChoice) ->
                          "--client-interface", args.tx_port, "--server-interface", args.rx_port]
     common += option_argv(args, ("queues", *timing, "batch_size", "master_core",
                                 "app_cores", "tx_cores", "rx_cores"))
+    if args.gpu_workload:
+        common += option_argv(args, ("workload", *perftest.WORKLOAD_OPTIONS))
     common += latency_poll_argv(args, ("tx", "rx"))
     if args.build_dir:
         common += ["--build-dir", str(args.build_dir.resolve())]
@@ -632,11 +650,14 @@ def build_plan(args, launcher: list[str], output: Path, memory: MemoryChoice) ->
         }
         if latency:
             attempt.update(build_latency_attempt(args))
+        if args.gpu_workload:
+            attempt["workload"] = args.gpu_workload
         attempts.append(attempt)
     return {
         "schema": 1, "test": "latency" if latency else "bandwidth", "transport": "raw", "topology": "same-host",
         "offered_load": "unpaced", "tx_port": args.tx_port, "rx_port": args.rx_port,
         **{name: getattr(args, name) for name in timing}, "queues": args.queues,
+        **({"workload": args.gpu_workload} if args.gpu_workload else {}),
         "memory": asdict(memory), "ports": ports, "attempts": attempts,
     }
 
@@ -704,6 +725,8 @@ def summarize_report(report_path: Path, attempt: dict) -> dict:
     if attempt.get("test") == "latency":
         require_latency_settings(report["settings"], attempt)
         return summarize_latency(case, attempt)
+    if report.get("settings", {}).get("workload") != attempt.get("workload"):
+        raise ValueError("perftest JSON does not match this attempt's GPU workload settings")
     return summarize_measurements(case, attempt)
 
 
@@ -757,6 +780,24 @@ def summarize_latency(case: dict, attempt: dict) -> dict:
             "wire_evidence": "unverified", "latency": rows}
 
 
+def summarize_workload(lanes: list[dict], workload: dict, payload_bytes: int) -> dict:
+    window = workload["window_packets"]
+    input_bytes = perftest.workload_input_bytes(workload, payload_bytes)
+    totals = {metric: 0 for metric in WORKLOAD_METRICS}
+    for lane in lanes:
+        stats = lane.get("workload", {})
+        if any(type(stats.get(metric)) is not int or stats[metric] < 0 for metric in WORKLOAD_METRICS):
+            raise ValueError("perftest JSON has missing or invalid GPU workload counts")
+        windows, partial = stats["windows"], stats["partial_packets"]
+        if (not windows or partial >= window or windows * window + partial != lane["packets"]
+                or stats["payload_bytes"] != windows * window * payload_bytes
+                or stats["input_bytes"] != windows * input_bytes):
+            raise ValueError("perftest JSON has inconsistent GPU workload windows, bytes or packet counts")
+        for metric in totals:
+            totals[metric] += stats[metric]
+    return {f"rx_workload_{metric}": value for metric, value in totals.items()}
+
+
 def summarize_measurements(case: dict, attempt: dict) -> dict:
     row = {"path": case["path"], "daqiri_version": report_versions(case)}
     intervals = {}
@@ -774,6 +815,9 @@ def summarize_measurements(case: dict, attempt: dict) -> dict:
             if not math.isfinite(value) or value < 0:
                 raise ValueError(f"perftest JSON has an invalid {direction.upper()} {metric} total")
             row[f"{direction}_{metric}"] = value
+        if direction == "rx" and (workload := attempt.get("workload")):
+            payload = attempt["packet_size"] - perftest.UDP_IPV4_HEADER_SIZE
+            row.update(summarize_workload(lanes, workload, payload))
 
         counter = next((entry for entry in case["counters"] if role in entry["endpoint_roles"]), {})
         delta = counter.get("phy_packet_delta", {}).get(f"{direction}_packets_phy")
@@ -995,6 +1039,10 @@ def run_attempt(attempt: dict, directory: Path, tx_port: str, rx_port: str) -> d
     metadata = directory / "attempt.json"
     metadata.write_text(json_text(attempt | {"status": "started"}), encoding="utf-8")
     row = {key: attempt[key] for key in ("attempt", "transport", "engine", "packet_size", "repetition", "queues")}
+    if workload := attempt.get("workload"):
+        row["workload_kind"] = workload["kind"]
+        row.update({option: workload.get(option.removeprefix("workload_"))
+                    for option in perftest.WORKLOAD_OPTIONS})
     try:
         row["status"] = "validation_failed"
         validation_output = directory / "validation.stdout.log"
@@ -1112,7 +1160,8 @@ def run_plan(plan: dict, output: Path) -> int:
     failed = False
     with contextlib.ExitStack() as files:
         csv_out = files.enter_context((output / "summary.csv").open("w", encoding="utf-8", newline=""))
-        writer = csv.DictWriter(csv_out, fieldnames=SUMMARY_COLUMNS)
+        columns = SUMMARY_COLUMNS + (WORKLOAD_SUMMARY_COLUMNS if plan.get("workload") else ())
+        writer = csv.DictWriter(csv_out, fieldnames=columns)
         writer.writeheader()
         if plan["test"] == "latency":
             latency_out = files.enter_context((output / "latency.csv").open("w", encoding="utf-8", newline=""))

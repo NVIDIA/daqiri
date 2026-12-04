@@ -378,6 +378,70 @@ def test_socket_queue_pairs_have_distinct_ports_and_regions(frontend):
     assert all(r["buf_size"] == 1024 for r in config["memory_regions"])
 
 
+@pytest.mark.parametrize(("kind", "memory", "shape", "input_bytes"), [
+    ("fft", "host_pinned", {"fft_len": 1024}, 8_339_456),
+    ("gemm", "device", {"gemm_dim": 1024}, 4_194_304),
+    ("gemm_fp16", "device", {"gemm_dim": 1024}, 2_097_152),
+])
+def test_receive_workload_resolves_exact_wire_payload_and_gpu_shape(frontend, monkeypatch, kind, memory,
+                                                                    shape, input_bytes):
+    config = importlib.import_module("daqiri_config.perftest")
+    monkeypatch.setattr(config, "resolve_interface",
+                        lambda *_, **kw: config.Interface("p0", "0000:03:00.0", "02:00:00:00:00:01"))
+    args = frontend.parse_args(["bw", *RAW_IBVERBS, "--packet-size", "8192",
+                               "--rx-mr", f"{memory}:8192:4096:1", "--workload", kind])
+    frontend.resolve(args)
+    settings = {"kind": kind, "window_packets": 1024, **shape}
+    assert frontend.settings(args)["workload"] == settings
+    assert config.workload_input_bytes(settings, 8150) == input_bytes
+    worker = frontend.build_config(args, 0, hardware=False, rtt=False)["perftest"]
+    assert worker["workload"] == settings
+    receiving, = (lane for lane in worker["lanes"] if "rx" in lane)
+    assert receiving["rx"][0]["affinity"] == 1
+    assert receiving["rx"][0]["kind"] == memory
+
+
+@pytest.mark.parametrize(("roles", "knobs", "match"), [
+    (["bw", *RAW_IBVERBS], ["--workload-window-packets", "10"], "active --workload"),
+    (["lat", *RAW_IBVERBS], ["--workload", "fft"], "requires raw ibverbs bandwidth"),
+    (["bw", *LOCAL_UDP], ["--workload", "fft"], "requires raw ibverbs bandwidth"),
+    (["bw", *RAW_IBVERBS], ["--workload", "fft", "--workload-fft-len", "1"], "at least 2"),
+    (["bw", *RAW_IBVERBS], ["--workload", "fft", "--workload-window-packets", "65536"], "1..65535"),
+    (["bw", *RAW_IBVERBS], ["--workload", "fft", "--workload-gemm-dim", "64"], "requires gemm"),
+    (["bw", *RAW_IBVERBS], ["--workload", "fft", "--packet-size", "64",
+                           "--workload-window-packets", "32"], "needs 8192 payload bytes"),
+    (["bw", *RAW_IBVERBS], ["--workload", "gemm", "--workload-gemm-dim", "65"], "multiple of 8"),
+    (["bw", *RAW_IBVERBS], ["--workload", "gemm_fp16", "--packet-size", "64"], "needs 2097152 payload"),
+    (["bw", *RAW_IBVERBS], ["--workload", "fft", "--rx-mr", "host:1024:4096"], "single full-frame"),
+    (["bw", *RAW_IBVERBS], ["--workload", "fft", "--rx-mr", "host_pinned:512:4096",
+                           "--rx-mr", "device:512:4096"], "single full-frame"),
+])
+def test_rejects_unsupported_or_undersized_receive_workloads(frontend, monkeypatch, roles, knobs, match):
+    config = importlib.import_module("daqiri_config.perftest")
+    monkeypatch.setattr(config, "resolve_interface",
+                        lambda *_, **kw: config.Interface("p0", "0000:03:00.0", "02:00:00:00:00:01"))
+    with pytest.raises(frontend.ConfigError, match=match):
+        frontend.resolve(frontend.parse_args([*roles, *knobs]))
+
+
+def test_paired_receive_workloads_require_equal_settings(frontend, monkeypatch):
+    config = importlib.import_module("daqiri_config.perftest")
+    monkeypatch.setattr(config, "resolve_interface",
+                        lambda *_, **kw: config.Interface("p0", "0000:03:00.0", "02:00:00:00:00:01"))
+    common = ["bw", "--transport", "raw", "--engine", "ibverbs", "--topology", "two-host",
+              "--interface", "p0", "--peer-mac", "02:00:00:00:00:02", "--control", "192.0.2.1:18500",
+              "--message-size", "1024", "--workload", "fft", "--workload-window-packets", "800"]
+    server = frontend.parse_args([*common, "--role", "server"])
+    client = frontend.parse_args([*common, "--role", "client", "--rx-mr", "host:1066:4096"])
+    for args in (server, client):
+        frontend.resolve(args)
+    assert frontend.settings(server) == frontend.settings(client)
+    assert frontend.build_config(server, 0, hardware=False, rtt=False)["perftest"]["message_size"] == 1024
+    different = frontend.parse_args([*common, "--role", "client", "--workload-fft-len", "128"])
+    frontend.resolve(different)
+    assert frontend.settings(server) != frontend.settings(different)
+
+
 @pytest.mark.parametrize("extra, match", [
     (["--rx-poll", "direct"], "direct polling requires"),
     (["--queues", "2", "--client-port", "18516"], "port ranges overlap"),

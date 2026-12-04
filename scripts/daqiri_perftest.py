@@ -35,7 +35,9 @@ for hint in ("@DAQIRI_CONFIG_GENERATOR_MODULE_HINT@", "@CMAKE_CURRENT_SOURCE_DIR
         break
 
 from daqiri_config.core import ConfigError, render_document
-from daqiri_config.perftest import build_config, frame_size, physical_port_groups, region_arg, resolve
+from daqiri_config.perftest import (
+    add_workload_arguments, build_config, frame_size, physical_port_groups, region_arg, resolve,
+)
 
 MAX_CONTROL_BYTES = 64 * 1024 * 1024
 MAX_PACING_GBPS = (2**32 - 1) // 1_000_000
@@ -184,6 +186,7 @@ def parse_args(argv: list[str] | None = None):
                        help="comma-separated message payload sizes")
     parser.add_argument("--seconds", type=positive, default=10)
     parser.add_argument("--warmup-seconds", type=integer, default=2)
+    add_workload_arguments(parser)
     parser.add_argument("--samples", type=positive, default=10_000)
     parser.add_argument("--warmup-samples", type=integer, default=1_000)
     parser.add_argument("--hardware-rtt", action="store_true",
@@ -471,6 +474,8 @@ def settings(args, *, for_peer: bool = False) -> dict:
     # Older peers can still match the settings of an unpaced run.
     if args.pacing_gbps or not for_peer:
         result["requested_pacing_gbps"] = args.pacing_gbps
+    if args.gpu_workload:
+        result["workload"] = args.gpu_workload
     return result
 
 
@@ -808,6 +813,18 @@ def print_report(report):
                 "Direction", "Q", "Side",
                 "Frames" if packets else "Messages", "Mpps" if packets else "Mmsg/s", "Gb/s", "Errors", "Drain"),
                 results, left=("Interface", "Direction", "Side"))
+    if workload := report["settings"].get("workload"):
+        shape = (f"length {workload['fft_len']}" if workload["kind"] == "fft"
+                 else f"dimension {workload['gemm_dim']}")
+        work_rows = [(size, *((row["pair_id"], row["netdev"]) if paired else ()),
+                      row["direction"], row["queue"], f"{stats['windows']:,}",
+                      f"{stats['payload_bytes']:,}", f"{stats['input_bytes']:,}",
+                      f"{stats['partial_packets']:,}")
+                     for size, row in rows if (stats := row.get("workload"))]
+        print_table(f"GPU receive workload ({workload['kind']}, {shape}, "
+                    f"{workload['window_packets']:,} packets per window)",
+                    (size_column, "Direction", "Q", "Windows", "Payload B", "Compute input B",
+                     "Partial packets"), work_rows, left=("Direction",))
     counters = []
     for case in cases:
         for counter in case["counters"]:
