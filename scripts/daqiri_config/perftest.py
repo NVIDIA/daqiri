@@ -543,6 +543,8 @@ def build_config(args, case: int, *, hardware: bool, rtt: bool,
                 q = {"name": f"{role}_{direction}_{queue}", "id": qid}
                 if not args.roce:
                     q["memory_regions"] = [region["name"] for region in region_specs]
+                if direction == "tx" and args.pacing_gbps:
+                    q["pacing_mbps"] = args.pacing_gbps * 1000
                 mode = getattr(args, f"{direction}_poll")
                 if mode == "direct":
                     q["poll_mode"] = mode
