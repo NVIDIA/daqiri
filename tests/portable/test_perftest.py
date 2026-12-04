@@ -14,6 +14,8 @@ import pytest
 ROOT = Path(__file__).resolve().parents[2]
 LOCAL_UDP = ["--transport", "udp", "--topology", "same-host",
              "--client-address", "127.0.0.1", "--server-address", "127.0.0.1"]
+LOCAL_STREAM = ["--topology", "same-host", "--client-address", "127.0.0.1",
+                "--server-address", "127.0.0.2"]
 RAW_IBVERBS = ["--transport", "raw", "--engine", "ibverbs", "--topology", "hw-loopback",
                "--interface", "p0"]
 
@@ -375,6 +377,74 @@ def test_explicit_size_flags_follow_transport(frontend):
     assert dpdk.tx_mr[0].buf_size == dpdk.rx_mr[0].buf_size == 1442
     with pytest.raises(SystemExit):
         frontend.parse_args(["bw", *LOCAL_UDP, "--packet-size", "128", "--message-size", "64"])
+
+
+@pytest.mark.parametrize("transport", ["tcp", "roce"])
+@pytest.mark.parametrize(("mode", "size_flag"), [("bw", "--message-sizes"), ("lat", "--sizes")])
+def test_large_stream_message_sweeps(frontend, transport, mode, size_flag):
+    sizes = [65536, 1048576, 8388608]
+    args = frontend.parse_args([mode, "--transport", transport, *LOCAL_STREAM, size_flag,
+                               ",".join(map(str, sizes))])
+    frontend.resolve(args)
+    for case, size in enumerate(sizes):
+        document = frontend.build_config(args, case, hardware=False, rtt=False)
+        assert document["perftest"]["size"] == size
+        config = document["daqiri"]["cfg"]
+        assert all(region["buf_size"] == sizes[-1] for region in config["memory_regions"])
+        for interface in config["interfaces"]:
+            socket = interface["socket_config"]
+            if transport == "tcp":
+                assert socket["max_payload_size"] == 65535
+            else:
+                assert "max_payload_size" not in socket
+                assert interface["roce_config"]["transport_mode"] == "RC"
+
+
+@pytest.mark.parametrize(("transport", "size_flag"), [("tcp", "--size"), ("roce", "--message-size")])
+def test_large_stream_explicit_regions(frontend, transport, size_flag):
+    command = ["lat", "--transport", transport, *LOCAL_STREAM, size_flag, "1048576",
+               "--tx-mr", "host:2097152:128", "--rx-mr"]
+    args = frontend.parse_args([*command, "host:1048576:32"])
+    frontend.resolve(args)
+    document = frontend.build_config(args, 0, hardware=False, rtt=False)
+    for lane in document["perftest"]["lanes"]:
+        assert (lane["tx"][0]["buf_size"], lane["tx"][0]["num_bufs"]) == (2097152, 128)
+        assert (lane["rx"][0]["buf_size"], lane["rx"][0]["num_bufs"]) == (1048576, 32)
+
+    with pytest.raises(frontend.ConfigError, match="RX memory must cover 1048576 bytes"):
+        frontend.resolve(frontend.parse_args([*command, "host:1048575:32"]))
+
+
+@pytest.mark.parametrize(("size", "extra", "expected"), [
+    (65536, [], (32, 128, 1024, 4096, 4096)),
+    (8388608, [], (32, 32, 32, 32, 32)),
+    (16777216, [], (16, 16, 16, 16, 16)),
+    (16777216, ["--batch-size", "24"], (24, 24, 16, 24, 24)),
+    (16777216, ["--batch-size", "40", "--tx-depth", "64", "--rx-depth", "48"],
+     (40, 64, 48, 64, 48)),
+    (16777216, ["--tx-mr", "host_pinned:16777216:256", "--rx-mr", "host_pinned:16777216:64"],
+     (32, 128, 64, 256, 64)),
+    (2147483647, [], (1, 1, 1, 1, 1)),
+])
+def test_roce_large_message_buffer_defaults(frontend, size, extra, expected):
+    args = frontend.parse_args(["bw", "--transport", "roce", *LOCAL_STREAM,
+                               "--message-sizes", f"1024,{size}", *extra])
+    frontend.resolve(args)
+    assert (args.batch_size, args.tx_depth, args.rx_depth,
+            args.tx_mr[0].num_bufs, args.rx_mr[0].num_bufs) == expected
+
+
+@pytest.mark.parametrize(("transport_args", "size_args", "match"), [
+    (LOCAL_UDP, ["--message-size", "65508"], "between 1 and 65507 bytes"),
+    (LOCAL_UDP, ["--rx-mr", "host:65536:32"], "UDP buffer size must not exceed 65535"),
+    (["--transport", "raw", "--engine", "dpdk", "--topology", "sw-loopback"],
+     ["--packet-size", "9101"], "between 64 and 9100 bytes"),
+    (["--transport", "raw", "--engine", "dpdk", "--topology", "sw-loopback"],
+     ["--message-size", "9059"], "between 1 and 9058 bytes"),
+])
+def test_datagram_and_raw_size_limits(frontend, transport_args, size_args, match):
+    with pytest.raises(frontend.ConfigError, match=match):
+        frontend.resolve(frontend.parse_args(["bw", *transport_args, *size_args]))
 
 
 def test_timestamp_capabilities_and_clock_domains(frontend):
