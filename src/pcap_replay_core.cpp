@@ -304,7 +304,7 @@ class ReplayRun {
       release_time = add_nanoseconds(
           pass_start_,
           static_cast<long double>(last_timestamp_ - *first_timestamp_) / options_.speed);
-    } else if (timing == PcapReplayTiming::RATE) {
+    } else if (timing == PcapReplayTiming::FIXED_RATE) {
       rate_interval_ns = 8000.L * bytes / options_.rate_mbps;
       release_time = std::max(release_time, next_rate_time_);
       // Validate the pacing interval before submitting the packet.
@@ -329,7 +329,7 @@ class ReplayRun {
           first_timestamp_ = last_timestamp_ = timestamp;
           pass_start_ = attempted_at;
         }
-        if (timing == PcapReplayTiming::RATE) {
+        if (timing == PcapReplayTiming::FIXED_RATE) {
           next_rate_time_ = add_nanoseconds(attempted_at, rate_interval_ns);
         }
         return true;
@@ -422,12 +422,12 @@ std::string validate_pcap_replay_options(const PcapReplayOptions& options) {
     case PcapReplayTiming::AS_FAST_AS_POSSIBLE:
     case PcapReplayTiming::CAPTURE:
     case PcapReplayTiming::CAPTURE_HARDWARE:
-    case PcapReplayTiming::RATE:
+    case PcapReplayTiming::FIXED_RATE:
       break;
     default:
       return "invalid replay timing mode";
   }
-  if (options.timing == PcapReplayTiming::RATE) {
+  if (options.timing == PcapReplayTiming::FIXED_RATE) {
     if (!std::isfinite(options.rate_mbps) || options.rate_mbps <= 0) {
       return "rate must be finite and positive";
     }

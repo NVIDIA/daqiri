@@ -135,7 +135,7 @@ daqiri::PcapReplayOptions parse_options(int argc, char** argv) {
       options.repetitions = parse_integer<uint64_t>(value, flag);
     else if (flag == "--rate-mbps") {
       options.rate_mbps = parse_real(value, flag);
-      options.timing = PcapReplayTiming::RATE;
+      options.timing = PcapReplayTiming::FIXED_RATE;
     } else if (flag == "--timing") {
       const std::string_view mode(value);
       if (mode == "software" || mode == "capture") {

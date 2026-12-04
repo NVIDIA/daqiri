@@ -28,7 +28,7 @@
 
 namespace daqiri {
 
-enum class PcapReplayTiming { AS_FAST_AS_POSSIBLE, RATE, CAPTURE, CAPTURE_HARDWARE };
+enum class PcapReplayTiming { AS_FAST_AS_POSSIBLE, FIXED_RATE, CAPTURE, CAPTURE_HARDWARE };
 
 struct PcapReplayOverrides {
   // MAC and IPv4 addresses are in network byte order. Ports are in host byte order.
@@ -42,7 +42,7 @@ struct PcapReplayOptions {
   std::string interface_name;
   uint16_t queue_id = 0;
   PcapReplayTiming timing = PcapReplayTiming::AS_FAST_AS_POSSIBLE;
-  double rate_mbps = 0;  // Ethernet frame megabits per second in RATE mode.
+  double rate_mbps = 0;  // Ethernet frame megabits per second in FIXED_RATE mode.
   double speed = 1;      // Capture speed multiplier in either capture timing mode.
   uint64_t repetitions = 1;
   bool loop = false;

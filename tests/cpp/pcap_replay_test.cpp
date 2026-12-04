@@ -308,7 +308,7 @@ void test_pacing() {
   CHECK(delayed.times[0] == 1ms);
   CHECK(delayed.times[1] - delayed.times[0] == 20ms);
 
-  options.timing = PcapReplayTiming::RATE;
+  options.timing = PcapReplayTiming::FIXED_RATE;
   options.speed = 1;
   options.rate_mbps = 1;
   FakeReplay rate;
