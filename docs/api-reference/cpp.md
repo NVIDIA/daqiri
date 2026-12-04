@@ -311,9 +311,10 @@ flows still use explicit configured IDs and are not deletable through this API.
 The legacy `FlowRuleConfig::action_` field remains the shorthand for a queue
 action; set `FlowAction::id_` for direct steering or `FlowAction::ids_` for a
 queue list. A list with one entry is direct steering, while two or more entries
-automatically enable flow-affine IPv4/UDP five-tuple RSS. `FlowRuleConfig::actions_`
-is the ordered form used when a dynamic
-RX rule needs hardware VLAN pop or tunnel decapsulation before queue delivery.
+automatically enable flow-affine IPv4/UDP five-tuple RSS. Use ordered
+`FlowRuleConfig::actions_` for hardware tunnel decapsulation before queue
+delivery. DPDK also supports hardware VLAN pop. Raw ibverbs reports
+`Status::NOT_SUPPORTED` in the completion for a submitted VLAN action.
 Dynamic TX transform flows are not part of v1; configure TX encapsulation/push
 rules statically under `tx.flows`.
 
@@ -441,8 +442,7 @@ auto delete_status = daqiri::delete_flow_async(flow_id, &delete_op);
 ```
 
 Dynamic flow support is RX-only in v1. Socket, RDMA/RoCE, and software loopback
-engines return `NOT_SUPPORTED`; tunnel/VLAN transform actions are accepted only
-by raw DPDK and raw ibverbs. Raw ibverbs dynamic flows currently share one
+engines return `NOT_SUPPORTED`. Raw ibverbs dynamic flows currently share one
 internal matcher priority. Avoid overlapping match criteria because mlx5 does
 not define the relative order of same-priority matchers.
 

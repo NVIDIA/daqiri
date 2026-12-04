@@ -444,7 +444,7 @@ flow before requesting queue removal.
 `rx.flows:` Static startup flow rules that steer packets to specific queues based on
 match criteria. This sequence may be omitted, and a queues-only RX config can add DPDK RX
 flows later with the dynamic flow API. For Raw Ethernet on the DPDK and ibverbs engines,
-RX flows can also perform hardware VLAN pop or tunnel decapsulation before queue delivery.
+RX flows can also perform hardware tunnel decapsulation before queue delivery.
 
 - **`name`**: Flow name.
   - type: `string`
@@ -464,7 +464,7 @@ RX flows can also perform hardware VLAN pop or tunnel decapsulation before queue
       MAC-only; it does not implicitly add IPv4/UDP criteria, so matching non-IP
       frames remain eligible for the RSS destination. `id` and `ids` are mutually
       exclusive.
-  - **`type: vlan_pop`**: Pop one VLAN tag in hardware.
+  - **`type: vlan_pop`**: Pop one VLAN tag in hardware (DPDK only).
   - **`type: tunnel_decap`**: Decapsulate a hardware tunnel before queue delivery.
     - **`tunnel.type`**: `vxlan`, `gre`, or `nvgre`.
     - **`outer_eth_src` / `outer_eth_dst`**: Outer Ethernet addresses.
@@ -808,7 +808,7 @@ the pre-encap packet.
 
 - **`name`** / **`id`**: Flow label and ID.
 - **`actions`**: Ordered transform action list. TX flows cannot contain `queue`.
-  - **`type: vlan_push`**: Push one VLAN tag.
+  - **`type: vlan_push`**: Push one VLAN tag (DPDK only).
     - **`vlan_id`**: VLAN ID, `0..4095`.
     - **`pcp`**: Priority, `0..7`, default `0`.
     - **`dei`**: Drop eligible indicator, `0..1`, default `0`.
@@ -822,6 +822,9 @@ the pre-encap packet.
     - **NVGRE fields**: `tni`, optional `flow_id`.
 - **`match`**: Same standard UDP/IP match keys as RX flows. Omit `match` for a
   catch-all TX transform.
+
+For raw ibverbs, `daqiri_init()` returns `NOT_SUPPORTED` for static VLAN push
+or pop actions.
 
 DAQIRI validates transform overhead against the configured packet buffer size and
 the supported jumbo-frame bound. For RX decap/pop and TX encap/push, MTU sizing

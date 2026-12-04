@@ -947,9 +947,11 @@ duplicate-free, and contain configured RX queue IDs. An unchanged five tuple
 stays on one queue; balanced packet totals require enough distinct, reasonably
 balanced tuples. Multi-queue RSS is unsupported for eCPRI and reorder-owned
 flows, and hardware creation errors are returned rather than falling back to a
-single queue. Use ordered `actions` when a raw DPDK or raw ibverbs dynamic rule needs hardware
-VLAN pop or VXLAN/GRE/NVGRE decapsulation before the final queue action. Static TX
-encapsulation/push rules are configured in YAML under `tx.flows`.
+single queue. Use ordered `actions` for hardware VXLAN/GRE/NVGRE decapsulation
+on raw DPDK and raw ibverbs before the final queue action. DPDK also supports
+hardware VLAN pop. Raw ibverbs reports `NOT_SUPPORTED` in the completion for a
+submitted VLAN action. Configure static TX encapsulation/push rules in YAML
+under `tx.flows`.
 
 ## Constants
 
