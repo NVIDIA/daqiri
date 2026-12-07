@@ -49,12 +49,15 @@ These settings apply globally to both TX and RX:
   - type: `integer`
 - **`stream_type`**: Packet I/O stream class.
   - type: `string`
-  - values: `raw`, `socket`
+  - values: `raw`, `socket`, `pcie`
+  - PCIe requires `DAQIRI_ENABLE_PCIE=ON`. Each interface supports up to eight
+    queues per direction, each with a dedicated DAQIRI-owned device memory
+    region. See [PCIe / GPUDirect Benchmarking](../benchmarks/pcie_benchmarking.md).
 - **`engine`**: Optional implementation engine for the selected stream type. Omit this
   unless you need a specific implementation override. For `stream_type: "raw"` the
   default is `ibverbs`, which uses the Multi-Packet (striding) Receive Queue engine on
   Mellanox/mlx5 NICs; set `engine: "dpdk"` to use DPDK instead. RoCE configs infer `ibverbs` from
-  `roce://` endpoint URIs by default.
+  `roce://` endpoint URIs by default. Omit `engine` for `stream_type: "pcie"`.
   - type: `string`
   - values: `dpdk`, `socket`, `ibverbs`
   - Builds with `DAQIRI_IBVERBS_DLOPEN=ON` require the selected raw ibverbs or
@@ -68,7 +71,7 @@ These settings apply globally to both TX and RX:
   - any other value is rejected during configuration parsing
 - **`loopback`**: Select a loopback mode for local testing.
   - type: `string`
-  - values: `""` (disabled, default), `"sw"` (DPDK software loopback, no NIC),
+  - values: `""` (disabled, default), `"sw"` (DPDK or PCIe software loopback),
     `"hw"` (single-port mlx5 hardware loopback, raw `ibverbs` engine only)
   - hardware loopback requires one physical interface containing both TX and RX queues;
     transmitted unicast packets must use that port's own destination MAC
@@ -361,7 +364,9 @@ TX queues on that interface are already in use.
 
 - **`name`**: Queue name.
   - type: `string`
-- **`id`**: Integer ID used for flow steering and burst retrieval.
+- **`id`**: Integer ID used for burst retrieval and submission. Raw Ethernet
+  engines may also use it as a flow-steering destination. PCIe queue IDs are
+  selected explicitly by the application; they never imply flow steering.
   - type: `integer`
 - **`poll_mode`**: `indirect` uses the current DAQIRI RX worker and application handoff ring.
   `direct` makes the thread calling `get_rx_burst()` poll the NIC synchronously and is supported

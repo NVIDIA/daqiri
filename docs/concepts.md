@@ -23,8 +23,9 @@ choice is configured per-application in YAML with:
   `socket_config.local_addr` and `socket_config.remote_addr`.
 
 The shipped Ethernet stream types use NICs as their hardware endpoint.
-The planned PCIe programmable-sensor path uses the same DAQIRI model for
-devices that sit directly on the PCIe bus, such as FPGAs, frame grabbers,
+The PCIe programmable-sensor path uses the same DAQIRI model for
+3rd-party devices that sit directly on the PCIe bus, such as FPGAs, frame
+grabbers,
 or custom acquisition cards.
 
 #### Engines
@@ -42,6 +43,7 @@ the `stream_type` and the endpoint URI scheme:
 | `stream_type: "raw"` with `engine: "dpdk"` | **`dpdk`** (opt-in) | DPDK kernel-bypass raw Ethernet |
 | `stream_type: "socket"` with `udp://`/`tcp://` endpoints | **built-in Linux sockets** | always available, nothing to build |
 | `stream_type: "socket"` with `roce://` endpoints | **`ibverbs`** | RDMA/RoCE via libibverbs |
+| `stream_type: "pcie"` | **internal PCIe implementation** | selected directly by stream type; no `engine:` value |
 
 The engine concept exists so the implementation can be swapped without
 changing the stream type. For example, raw Ethernet is served by the
@@ -51,7 +53,9 @@ and a future release could add a DOCA RDMA engine as an alternative for the
 same `roce://` stream.
 
 At build time, `DAQIRI_ENGINE` selects which optional engines are
-compiled in (`dpdk`, `ibverbs`); Linux sockets are always available. See
+compiled in (`dpdk`, `ibverbs`); Linux sockets are always available. PCIe is
+enabled separately with `DAQIRI_ENABLE_PCIE`; DMA-BUF is an internal memory
+registration mechanism, not an engine. See
 [Getting Started](getting-started.md) for the build options.
 
 With `DAQIRI_IBVERBS_DLOPEN=ON` (default `OFF`), raw ibverbs and RoCE load
@@ -130,7 +134,7 @@ URI schemes:
   open-source [`rdma-core`](https://github.com/linux-rdma/rdma-core)
   library. A server/client connection model, NIC-level reliable
   transport (RC), and in-order delivery. Primarily intended for
-  workloads where **one** endpoint is a third-party device (an FPGA, an
+  workloads where **one** endpoint is a 3rd-party device (an FPGA, an
   instrument, or another customer-supplied black box) that already
   speaks RoCE. When both peers run DAQIRI, prefer an upper-layer
   library such as MPI, NCCL, or UCX rather than wiring RoCE directly.
@@ -167,15 +171,24 @@ rejected, including IDs retained across shutdown and reinitialization. See the
 [C++ API usage](api-reference/cpp.md#runtime-named-endpoints-raw-ibverbs) and
 [named-endpoints example](benchmarks/raw_benchmarking.md#runtime-named-endpoints-example).
 
-### PCIe (future)
+### PCIe
 
 *YAML:* `stream_type: "pcie"`.
 
-Planned path for sensors that appear directly on the PCIe bus, such
-as FPGAs, frame grabbers, or custom acquisition cards. The goal is to
-move data into or out of CPU or NVIDIA GPU memory through the same
-DAQIRI C++/Python API while avoiding unnecessary copies. This stream
-type does not currently ship with a runnable benchmark or example YAML.
+Path for sensors that appear directly on the PCIe bus, such as FPGAs, frame
+grabbers, or custom acquisition cards. PCIe uses the normal DAQIRI burst API to
+move data to or from DAQIRI-owned NVIDIA GPU `device` memory. Each interface has
+up to eight RX and eight TX queues. Every queue binds exactly one distinct GPU
+memory region and owns an independent work ring, completion ring, and doorbell.
+PCIe queues provide parallelism and separation between memory regions; they do
+not classify traffic, and PCIe flow steering does not exist.
+
+DAQIRI exports the GPU allocation as a PCIe BAR1 DMA-BUF and passes it to the
+board driver. Applications do not select DMA-BUF or `nvidia-peermem`, and an
+`engine:` field is invalid for this stream type. The software-loopback provider
+is included. A board-specific character driver and 3rd-party device
+implementation of the completion protocol are required for hardware use and are outside the
+repository. See [PCIe / GPUDirect Benchmarking](benchmarks/pcie_benchmarking.md).
 
 ### Choosing a stream type
 
@@ -204,7 +217,9 @@ in the configuration walkthrough.
     - **Socket: RoCE** (`stream_type: "socket"` and
       `roce://` endpoints) is supported and distributed. Integration
       testing is under development.
-    - The **PCIe programmable-sensor** path is under development.
+    - **PCIe** (`stream_type: "pcie"`) includes a software-loopback provider.
+      Hardware qualification awaits a conforming board driver and 3rd-party
+      device implementation, such as an FPGA bitstream.
 
 ## GPUDirect
 
@@ -520,6 +535,10 @@ segment before the remainder spills into the next region in the
 queue's list. Region buffers can be much larger than a single Ethernet
 frame for fragmented transports (for example, `roce://`).
 
+PCIe v1 is intentionally narrower: each direction uses exactly one dedicated
+`device` memory region, and the region cannot be shared with another direction
+or interface. Header-data split and host-backed PCIe payloads are not supported.
+
 Combining memory regions on a single queue is how *header-data split*
 is expressed in the YAML: queue 0's first memory region is a `huge` CPU
 pool (for headers, segment 0); its second region is a `device` GPU pool
@@ -552,6 +571,12 @@ only after its last reference is released. This permits two different network an
 message headers followed by the same final payload, across up to four segments.
 Shared bytes are immutable while referenced. See
 [Shared TX segments](api-reference/cpp.md#shared-tx-segments).
+
+For PCIe RX, freeing a packet is also the credit that permits the 3rd-party device to
+overwrite its slot again; finish all CUDA reads first. For PCIe TX,
+`send_tx_burst()` permits the 3rd-party device to read the slot; finish all CUDA writes
+first. The slot is not reusable until the 3rd-party device posts a read completion. See the
+[PCIe ownership contract](benchmarks/pcie_benchmarking.md#buffer-ownership-and-cuda-ordering).
 
 When to call each `free_*` function is documented in the
 [C++ API Usage page](api-reference/cpp.md#rx-step-3-free-buffers).

@@ -13,7 +13,7 @@ DAQIRI exposes a single API on top of multiple packet I/O stacks, selected at ru
 
 - **Raw Ethernet**: `stream_type: "raw"`. Kernel-bypass with GPUDirect zero-copy. Highest performance. Requires an [NVIDIA ConnectX-class NIC](https://www.nvidia.com/en-us/networking/ethernet-adapters/). `tx_port` and `rx_port` can share one physical NIC for a single-host closed-loop bench, or be split across two hosts.
 - **Socket (UDP / TCP)**: `stream_type: "socket"` with `udp://` or `tcp://` endpoints. Plain Linux kernel sockets. No NIC, no privileges, no special CMake flags. Useful as a comparison baseline and as a path to first results on a system without an NVIDIA NIC. Socket options are runtime API calls: resolve a connection ID, then pass native Linux constants to `socket_setsockopt()` rather than adding option names to YAML. For TCP and UDP RX, the smallest memory-region `num_bufs` referenced by the queue bounds DAQIRI's internal packet backlog. At the limit, [TCP applies backpressure and UDP drops overflow in the kernel](../benchmarks/socket_benchmarking.md#receive-backpressure-and-queue-sizing).
-- **Socket (RoCE / RDMA)**: `stream_type: "socket"` and `roce://` endpoints. RDMA verbs over Ethernet, with a server/client connection model and a NIC-level reliable transport. Primarily intended for setups where **one** endpoint is a third-party RoCE implementation (FPGA, instrument, customer black box). When both peers run DAQIRI, prefer an upper-layer library such as MPI / NCCL / UCX instead.
+- **Socket (RoCE / RDMA)**: `stream_type: "socket"` and `roce://` endpoints. RDMA verbs over Ethernet, with a server/client connection model and a NIC-level reliable transport. Primarily intended for setups where **one** endpoint is a 3rd-party RoCE implementation (for example, an FPGA, instrument, or customer black box). When both peers run DAQIRI, prefer an upper-layer library such as MPI / NCCL / UCX instead.
 
 If you don't have any NIC at all, the `*_sw_loopback*` variants of the Raw Ethernet configs need no hardware, which is useful for first-time build verification.
 
@@ -56,6 +56,13 @@ those variants the primary teaching examples.
     counters, use the Grafana compose stack described in
     [Watch live OpenTelemetry metrics in Grafana](../benchmarks/raw_benchmarking.md#watch-live-opentelemetry-metrics-in-grafana).
 
+    **PCIe programmable device** (`stream_type: "pcie"`) runs on
+    `daqiri_bench_pcie` and requires `DAQIRI_ENABLE_PCIE=ON`.
+
+    - **Protocol smoke test, no device required**:
+      [`daqiri_bench_pcie_sw_loopback.yaml`](https://github.com/nvidia/daqiri/blob/main/examples/daqiri_bench_pcie_sw_loopback.yaml).
+      It validates GPU-buffer ownership and the PCIe completion ABI, but does
+      not measure PCIe hardware performance.
     **Socket (RoCE / RDMA)** (`stream_type: "socket"`, `roce://` endpoints) runs on `daqiri_bench_rdma` (use `--mode {server,client,both}`). Use the memory kind appropriate for the platform; the shared cabled-loopback harness resolves it from `scripts/resolve_benchmark_hardware.py`.
 
     - **Generic** (template, replace IPs): [`daqiri_bench_rdma_tx_rx.yaml`](https://github.com/nvidia/daqiri/blob/main/examples/daqiri_bench_rdma_tx_rx.yaml).
