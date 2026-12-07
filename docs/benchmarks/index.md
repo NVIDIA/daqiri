@@ -65,5 +65,5 @@ pages below.
 - [Raw Ethernet Benchmarking](raw_benchmarking.md) covers the DPDK/raw Ethernet examples, hugepage sizing, physical loopback configuration, and raw benchmark troubleshooting.
 - [Performance: IGX Thor](performance-igx-thor.md) reports 200 GbE cabled-loopback DPDK, raw ibverbs, RoCE, TCP, UDP, and GPU-workload measurements.
 - [Performance: DGX Spark](performance-dgx-spark.md) reports cross-host and single-host cabled-loopback measurements on DGX Spark.
-- [PCIe / GPUDirect Benchmarking](pcie_benchmarking.md) covers the software-loopback smoke test, GPU-buffer ownership, and PCIe completion protocol.
+- [PCIe / GPUDirect Benchmarking](pcie_benchmarking.md) covers the PCIe completion protocol, BF3 emulator setup, GPU-buffer ownership, and software-loopback smoke test.
 - [Understanding the Configuration File](../tutorials/configuration-walkthrough.md) explains the YAML fields once you have selected the stream type and example config.

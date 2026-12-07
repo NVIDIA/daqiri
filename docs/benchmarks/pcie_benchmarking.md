@@ -106,6 +106,53 @@ DAQIRI configuration or public application APIs.
 
 ## Configure hardware
 
+### BlueField-3 PCIe emulation
+
+The repository ships a BF3 platform harness in
+`platforms/bf3-pcie-emu/`. It is a
+generic PCIe device controller, not a replacement for the DAQIRI ABI: its host
+driver implements the character-device protocol in
+`include/daqiri/pcie_abi.h`, and its DPU process implements the device side of
+the per-queue ownership rings and doorbells.
+
+Before building the harness, configure the BF3 in DPU mode with DOCA 2.7 or
+newer and firmware 32.41.1000 or newer. Enable
+`PCI_SWITCH_EMULATION_ENABLE=1`, reset the BF3, and configure the host for PCI
+hot-plug (`intel_iommu=on iommu=pt pci=realloc` on Intel; `iommu=pt
+pci=realloc` on AMD). Build and load the host module after the generic function
+appears, then start the DPU controller. The controller must report a healthy,
+quiesced device before DAQIRI opens it.
+
+Run DPU-to-GPU write throughput only after substituting the BF3 BDF and CUDA
+GPU ordinal in the supplied configuration:
+
+```bash
+./build/examples/daqiri_bench_pcie \
+  ./build/examples/daqiri_bench_pcie_bf3.yaml --seconds 30 --mode rx
+```
+
+`rx` enables only RX queues. The supplied BF3 controller submits up to 128
+independent DPU-memory-to-GPU DMA writes per queue, waits once for each batch,
+and advances that queue's ring counters once. There is no Ethernet or
+packet-steering data path. `tx` independently measures GPU-to-DPU reads;
+neither direction depends on the other. Do not accept a host-staged copy as a
+passing hardware result: a successful run requires CUDA DMA-BUF export, driver
+attachment to the BF3 function, and BF3 peer DMA.
+
+Payload verification intentionally performs host-to-device initialization and
+device-to-host checking. Use it for correctness, then disable it when measuring
+the PCIe transport rather than the benchmark's CPU/CUDA validation loop:
+
+```bash
+./build/examples/daqiri_bench_pcie \
+  ./build/examples/daqiri_bench_pcie_bf3.yaml --seconds 30 --mode rx \
+  --verify false
+```
+
+`--verify` overrides the `pcie_bench.verify` YAML value for that run. A
+transport-only result still checks ring/completion status and reports provider
+errors, but it does not initialize or inspect packet contents.
+
 Start from the loopback YAML, remove `loopback: "sw"`, and replace
 `address: "loopback"` with the 3rd-party device PCI domain/bus/device/function, for example
 `0000:65:00.0`. An interface may have up to eight queues in each direction.

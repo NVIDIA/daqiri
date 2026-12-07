@@ -63,6 +63,11 @@ those variants the primary teaching examples.
       [`daqiri_bench_pcie_sw_loopback.yaml`](https://github.com/nvidia/daqiri/blob/main/examples/daqiri_bench_pcie_sw_loopback.yaml).
       It validates GPU-buffer ownership and the PCIe completion ABI, but does
       not measure PCIe hardware performance.
+    - **BlueField-3 generic PCIe-emulation round trip**:
+      [`daqiri_bench_pcie_bf3.yaml`](https://github.com/nvidia/daqiri/blob/main/examples/daqiri_bench_pcie_bf3.yaml).
+      Replace its BF3 BDF and CUDA GPU ordinal, then use the companion driver
+      and controller described in [PCIe / GPUDirect Benchmarking](../benchmarks/pcie_benchmarking.md#bluefield-3-pcie-emulation).
+
     **Socket (RoCE / RDMA)** (`stream_type: "socket"`, `roce://` endpoints) runs on `daqiri_bench_rdma` (use `--mode {server,client,both}`). Use the memory kind appropriate for the platform; the shared cabled-loopback harness resolves it from `scripts/resolve_benchmark_hardware.py`.
 
     - **Generic** (template, replace IPs): [`daqiri_bench_rdma_tx_rx.yaml`](https://github.com/nvidia/daqiri/blob/main/examples/daqiri_bench_rdma_tx_rx.yaml).
