@@ -68,6 +68,7 @@ nav:
     - Configuration YAML Reference: api-reference/configuration.md
     - Configuration Generation: config-generation.md
     - C++ API Usage: api-reference/cpp.md
+    - PCIe Device Protocol: api-reference/pcie-protocol.md
     - Python API Usage: api-reference/python.md
   - Tutorials:
     - System Configuration: tutorials/system_configuration.md

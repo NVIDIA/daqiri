@@ -3,6 +3,23 @@ hide:
   - navigation
 ---
 
+<!--
+SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+SPDX-License-Identifier: Apache-2.0
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+-->
+
 # PCIe / GPUDirect Benchmarking
 
 The PCIe stream moves batches directly between a 3rd-party device and DAQIRI-owned CUDA
@@ -200,82 +217,8 @@ completion write to pass payload traffic through PCIe Relaxed Ordering.
 
 ## Driver and 3rd-party device protocol
 
-The production provider exports each CUDA allocation once as a PCIe BAR1
-DMA-BUF, passes the file descriptor to the board driver, and retains the
-registration for the DAQIRI lifetime. The driver is a DMA-BUF importer: it keeps
-the attachment alive, maps the complete scatter/gather list for the 3rd-party device, and
-never exposes CUDA virtual addresses as bus addresses.
-
-Capability negotiation requires both `DMABUF_PCIE` registration and
-`DMA_FENCE`: the former promises import of the explicit CUDA PCIe mapping, and
-the latter promises that completions have the payload-ordering guarantees
-described above. `NV_P2P` is reserved for a possible legacy provider;
-`nvidia-peermem` is not the registration interface for a custom 3rd-party
-device. The versioned
-driver operations are:
-
-- get capabilities;
-- register and unregister a region;
-- configure the queue rings;
-- ring a queue doorbell after publishing work or reclaiming completions;
-- start;
-- stop and acknowledge DMA quiescence;
-- reset; and
-- get status.
-
-Every queue owns one host-coherent single-producer/single-consumer work ring,
-one completion ring, and one BAR doorbell. Queue rings are never shared, even
-when an RX and TX queue use the same numeric queue ID. A doorbell is stateful:
-the producer increments its value after publishing work, and DAQIRI also rings
-it after consuming completions so a device stalled on a full completion ring
-can resume. The ring roles are:
-
-| Ring | Producer → consumer | Meaning |
-| --- | --- | --- |
-| RX available | DAQIRI → 3rd-party device | Slots the 3rd-party device may overwrite |
-| RX completion | 3rd-party device → DAQIRI | Completed slot, actual length, and status |
-| TX submission | DAQIRI → 3rd-party device | GPU slot and length to read |
-| TX completion | 3rd-party device → DAQIRI | All reads from the slot have completed |
-
-The canonical C-compatible layout is
-[`include/daqiri/pcie_abi.h`](https://github.com/NVIDIA/daqiri/blob/main/include/daqiri/pcie_abi.h).
-The shared ABI has magic `DQPC`, version `1.1`, and little-endian 32-byte
-entries containing `epoch:u64`, `sequence:u64`, `region_id:u32`, `slot_id:u32`,
-`length:u32`, `status:u16`, and `flags:u16`. Ring depths are powers of two;
-producer and consumer use cache-line-separated monotonic 64-bit counters. A
-producer must stop when a ring is full and must never overwrite an unread entry.
-Every completion echoes the submitted epoch, sequence, region ID, and slot ID.
-A TX completion also echoes the submitted length exactly; an RX completion sets
-`length` to the actual number of bytes written, bounded by the configured slot
-payload size. A stale epoch, duplicate/unknown sequence or slot, invalid length,
-DMA fault, or device reset makes the DAQIRI interface unhealthy and stops
-further submission.
-
-Stable completion status values are `OK`, `BAD_DESCRIPTOR`, `LENGTH_ERROR`,
-`DMA_FAULT`, `DEVICE_RESET`, and `INTERNAL_ERROR`. `DMABUF_PCIE` and
-`DMA_FENCE` are required in v1; `DEVICE_RESET` describes optional reset
-support, `MULTI_QUEUE` advertises independent queue rings and doorbells, and
-`NV_P2P` remains reserved. A driver must advertise only behavior it implements.
-
-### Character-device discovery and exclusivity
-
-An `interfaces[].address` beginning with `/dev/` is opened directly. For a PCI
-BDF such as `0000:65:00.0`, the production provider first reads
-`/sys/bus/pci/devices/0000:65:00.0/daqiri_pcie/char`; its `major:minor` value is
-opened through `/dev/char/<major>:<minor>`. If that attribute is absent, the
-fallback node is `/dev/daqiri-pcie-0000_65_00_0` (colons and the function dot
-become underscores). The installed UAPI header publishes the attribute and
-node-prefix constants.
-
-The driver must enforce exclusive open for a device session. DAQIRI also reads
-status during provider open and rejects a device whose `RUNNING` flag is
-already set. A change in `reset_count`, a fatal status, or an unexpected loss
-of `RUNNING` while queues are active makes the interface unhealthy.
-
-During shutdown DAQIRI stops submission, waits for the 3rd-party device to quiesce DMA,
-drains or invalidates completions, unmaps the control rings, unregisters the
-DMA-BUF regions, and only then frees CUDA memory. A hardware driver must make
-the quiesce acknowledgement cover every outstanding read and write.
+Use the [PCIe implementation guide](../api-reference/pcie-protocol.md) for the
+driver ioctls, shared-memory layouts, DMA ordering, and endpoint bring-up steps.
 
 ## Hardware readiness checklist
 
