@@ -17,7 +17,7 @@ limitations under the License.
 
 # DAQIRI PCIe protocol for device implementers
 
-This guide describes the DAQIRI PCIe ABI v1.1 for a board driver and a DMA-capable PCIe endpoint, such as an FPGA. The [canonical C header][abi] defines the Linux ioctls and the three shared-memory layouts. Use the [benchmark guide][benchmark] to build DAQIRI and run the software loopback.
+DAQIRI PCIe streams and their device ABI are **experimental**. This guide describes ABI v1.1 for a board driver and a DMA-capable PCIe endpoint, such as an FPGA. The [canonical C header][abi] defines the Linux ioctls and the three shared-memory layouts. Use the [benchmark guide][benchmark] to build DAQIRI and run the software loopback.
 
 ## Host, driver, and endpoint
 
@@ -147,7 +147,7 @@ RX done    08 07 06 05 04 03 02 01 2a 00 00 00 00 00 00 00 03 00 00 00 07 00 00 
 2. Compute occupancy as unsigned 64-bit `producer - consumer`. Zero means empty, `depth` means full, and a difference greater than `depth` signals corruption. Use `counter & mask` only to index the array. The counters themselves keep advancing across ring wraps. For example, depth 8 with producer 11 and consumer 7 has four occupied entries at indices 7, 0, 1, and 2.
 3. Finish writing entries before publishing the producer counter with release semantics. Finish reading entries into local storage before publishing the consumer counter with release semantics. A hardware producer uses the ordering and fencing mechanisms of its DMA engine and PCIe requester to enforce these relationships.
 4. A full completion ring applies backpressure. Keep completions until entries can be published, or reserve completion space before accepting more work. Freeing a work-ring entry only frees descriptor storage. The slot remains owned by that operation until its completion.
-5. DAQIRI increments the queue's doorbell value after publishing work and again after consuming completions. The doorbell signals that either host-owned counter may have advanced. Re-read both as needed; the value itself is independent of either ring index and wraps at 32 bits. A queue stalled on completion capacity must resume when space is available. DAQIRI polls the completion producer.
+5. DAQIRI increments the queue's doorbell value after publishing work and again after consuming completions. The doorbell signals that either host-owned counter may have advanced. Re-read both as needed; the value itself is independent of either ring index and wraps at 32 bits. A queue stalled on completion capacity must resume when space is available. DAQIRI polls the completion producer. If notification fails after publication, DAQIRI stops further submissions and retains device-owned slots until completion or DMA quiescence.
 
 ### RX and TX slot ownership
 
@@ -188,6 +188,9 @@ An epoch change invalidates old descriptors and completions, but cannot cancel D
 3. Use small rings to exercise wrap and completion backpressure. Hold an RX burst while the device writes other slots and confirm its data stays intact. Verify a delayed TX read prevents the slot from being reclaimed.
 4. Test reset and stop with outstanding DMA, and verify a new epoch never consumes stale work. Exercise malformed lengths, unknown slots, and duplicate completions in a test setup.
 5. Add queues with overlapping numeric RX and TX IDs and distinct regions. Confirm doorbells, ring counters, and DMA addresses stay scoped to the intended queue.
+
+For a hardware test with an emulated endpoint, see
+[BlueField-3 PCIe emulation](../benchmarks/pcie_benchmarking.md#test-with-bluefield-3-pcie-emulation).
 
 [abi]: https://github.com/NVIDIA/daqiri/blob/main/include/daqiri/pcie_abi.h
 [benchmark]: ../benchmarks/pcie_benchmarking.md

@@ -58,6 +58,9 @@ struct QueueConfiguration {
   std::vector<QueueRegistration> queues;
 };
 
+// Work is device-owned once published, even if the doorbell fails.
+enum class PostResult { NOT_PUBLISHED, PUBLISHED, DOORBELL_FAILED };
+
 class Provider {
  public:
   virtual ~Provider() = default;
@@ -68,10 +71,10 @@ class Provider {
   virtual bool configure(const QueueConfiguration& config) = 0;
   virtual bool start(uint64_t epoch) = 0;
 
-  virtual bool post_rx_available(uint16_t queue_id, const daqiri_pcie_ring_entry* entries,
-                                 size_t count) = 0;
-  virtual bool post_tx_submission(uint16_t queue_id, const daqiri_pcie_ring_entry* entries,
-                                  size_t count) = 0;
+  virtual PostResult post_rx_available(uint16_t queue_id, const daqiri_pcie_ring_entry* entries,
+                                       size_t count) = 0;
+  virtual PostResult post_tx_submission(uint16_t queue_id, const daqiri_pcie_ring_entry* entries,
+                                        size_t count) = 0;
   virtual size_t poll_rx_completion(uint16_t queue_id, daqiri_pcie_ring_entry* entries,
                                     size_t capacity) = 0;
   virtual size_t poll_tx_completion(uint16_t queue_id, daqiri_pcie_ring_entry* entries,

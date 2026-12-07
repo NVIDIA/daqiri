@@ -22,7 +22,7 @@ limitations under the License.
 
 # PCIe / GPUDirect Benchmarking
 
-The PCIe stream moves batches directly between a 3rd-party device and DAQIRI-owned CUDA
+The **experimental** PCIe stream moves batches directly between a 3rd-party device and DAQIRI-owned CUDA
 device memory. Select it with `stream_type: "pcie"`. PCIe is a stream type, not
 an engine: do not add `engine: "pcie"`, `engine: "dmabuf"`, or
 `engine: "peermem"` to the configuration. DMA-BUF is the internal GPU-memory
@@ -92,6 +92,10 @@ The benchmark removes the unused direction from the parsed configuration for
 `tx` or `rx` mode. Software loopback creates RX data only by copying submitted
 TX data, so use `both` for its closed-loop validation; standalone `rx` is for an
 external 3rd-party device source.
+
+Software loopback pairs RX and TX queues by queue ID. In `both` mode the
+benchmark requires at least one RX queue and fails if any RX queue receives
+zero packets.
 
 The final TX and RX lines report packets, bytes, bursts, backpressure, validation
 errors, elapsed time, and application throughput. Software-loopback numbers
@@ -187,6 +191,55 @@ flow rule. PCIe v1 does not support host memory, multiple segments/HDS, flow
 rules, reorder plans, timestamps, offloads, pacing, accurate send, or
 socket/RoCE blocks. Static use of one of those features fails initialization;
 corresponding runtime-only APIs return `Status::NOT_SUPPORTED`.
+
+### Test with BlueField-3 PCIe emulation
+
+BlueField-3 can present a DOCA DevEmu Generic PCIe function to the host to
+exercise DAQIRI’s experimental PCIe stream using the same DMA-BUF, queue-ring, and completion contract as a physical
+endpoint. This test requires a separately supplied Linux host driver and DPU
+controller that implement the [DAQIRI PCIe protocol](../api-reference/pcie-protocol.md).
+
+1. Put BlueField-3 in DPU mode and enable `PCI_SWITCH_EMULATION_ENABLE=1`.
+   Follow the DOCA instructions for compatible firmware, the system-level
+   reset, and the host's PCIe hot-plug settings. Confirm the GPU and emulated
+   function have a peer-DMA path.
+   [NVIDIA DOCA DevEmu PCI setup](https://docs.nvidia.com/doca/sdk/doca-devemu-pci.pdf#page=4)
+2. Start the DPU controller, hot-plug its Generic PCIe function, and bind the
+   host driver to that function. Identify the function's host BDF with
+   `lspci -D`. Confirm the driver exposes its DAQIRI character device and can
+   import the CUDA DMA-BUF into the function's DMA address space.
+3. Copy `examples/daqiri_bench_pcie_sw_loopback.yaml` to a local
+   `pcie-hardware.yaml`. Remove `loopback: "sw"` and replace
+   `address: "loopback"` with the emulated function's BDF or the explicit
+   `/dev/…` path. For the first run, keep `rx0` and `tx0` and remove
+   `rx1`, `tx1`, and their two `_1` memory regions. Set each remaining
+   device region's `affinity` to the GPU's CUDA ordinal, choose available
+   queue CPU cores, and use a payload size supported by the controller.
+
+Run the two DMA directions independently with the existing benchmark:
+
+```bash
+./build/examples/daqiri_bench_pcie pcie-hardware.yaml --seconds 10 --mode rx --verify true
+./build/examples/daqiri_bench_pcie pcie-hardware.yaml --seconds 10 --mode tx --verify true
+```
+
+- **RX (DPU to GPU).** The controller fills posted slots and completes them
+  after the GPU writes are visible. For `--verify true`, it must write exactly
+  `pcie_bench.payload_size` bytes per slot. Encode a little-endian 64-bit
+  sequence in the first eight bytes, then use `(sequence + 17 * offset) & 0xff`
+  for each remaining byte, where `offset` is relative to the start of the
+  payload. The benchmark also rechecks held RX bursts before returning their
+  slots.
+- **TX (GPU to DPU).** The benchmark fills GPU slots with that same pattern.
+  Confirm the controller receives and validates those bytes in DPU memory
+  and returns each TX completion after all reads for the slot have finished.
+  Check the controller's completion count as well as the host benchmark's
+  submission count.
+
+Require nonzero traffic, successful direct peer DMA, and zero validation or
+provider errors before measuring throughput. For a transport-only run, repeat
+with `--verify false` to skip the benchmark's payload initialization and
+inspection. Confirm the device quiesces before tearing down its mappings.
 
 ## Buffer ownership and CUDA ordering
 

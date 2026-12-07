@@ -380,13 +380,13 @@ class CharacterDeviceProvider final : public Provider {
     return true;
   }
 
-  bool post_rx_available(uint16_t queue_id, const daqiri_pcie_ring_entry* entries,
-                         size_t count) override {
+  PostResult post_rx_available(uint16_t queue_id, const daqiri_pcie_ring_entry* entries,
+                               size_t count) override {
     return push_work(DAQIRI_PCIE_DIRECTION_RX, queue_id, entries, count);
   }
 
-  bool post_tx_submission(uint16_t queue_id, const daqiri_pcie_ring_entry* entries,
-                          size_t count) override {
+  PostResult post_tx_submission(uint16_t queue_id, const daqiri_pcie_ring_entry* entries,
+                                size_t count) override {
     return push_work(DAQIRI_PCIE_DIRECTION_TX, queue_id, entries, count);
   }
 
@@ -499,13 +499,16 @@ class CharacterDeviceProvider final : public Provider {
     return true;
   }
 
-  bool push_work(daqiri_pcie_direction direction, uint16_t queue_id,
-                 const daqiri_pcie_ring_entry* entries, size_t count) {
+  PostResult push_work(daqiri_pcie_direction direction, uint16_t queue_id,
+                       const daqiri_pcie_ring_entry* entries, size_t count) {
     auto* queue = find_queue(direction, queue_id);
     if (queue == nullptr || !queue->rings[DAQIRI_PCIE_RING_WORK].push(entries, count)) {
-      return false;
+      return PostResult::NOT_PUBLISHED;
     }
-    return count == 0 || ring_doorbell(*queue);
+    if (count != 0 && !ring_doorbell(*queue)) {
+      return PostResult::DOORBELL_FAILED;
+    }
+    return PostResult::PUBLISHED;
   }
 
   size_t pop_completion(daqiri_pcie_direction direction, uint16_t queue_id,
@@ -702,19 +705,26 @@ class SoftwareLoopbackProvider final : public Provider {
     return true;
   }
 
-  bool post_rx_available(uint16_t queue_id, const daqiri_pcie_ring_entry* entries,
-                         size_t count) override {
+  PostResult post_rx_available(uint16_t queue_id, const daqiri_pcie_ring_entry* entries,
+                               size_t count) override {
     std::lock_guard<std::mutex> lock(mutex_);
     auto* queue = find_queue(DAQIRI_PCIE_DIRECTION_RX, queue_id);
-    return running_or_configured() && queue != nullptr &&
-           queue->rings[DAQIRI_PCIE_RING_WORK].push(entries, count);
+    if (!running_or_configured() || queue == nullptr ||
+        !queue->rings[DAQIRI_PCIE_RING_WORK].push(entries, count)) {
+      return PostResult::NOT_PUBLISHED;
+    }
+    return PostResult::PUBLISHED;
   }
 
-  bool post_tx_submission(uint16_t queue_id, const daqiri_pcie_ring_entry* entries,
-                          size_t count) override {
+  PostResult post_tx_submission(uint16_t queue_id, const daqiri_pcie_ring_entry* entries,
+                                size_t count) override {
     std::lock_guard<std::mutex> lock(mutex_);
     auto* queue = find_queue(DAQIRI_PCIE_DIRECTION_TX, queue_id);
-    return running_ && queue != nullptr && queue->rings[DAQIRI_PCIE_RING_WORK].push(entries, count);
+    if (!running_ || queue == nullptr ||
+        !queue->rings[DAQIRI_PCIE_RING_WORK].push(entries, count)) {
+      return PostResult::NOT_PUBLISHED;
+    }
+    return PostResult::PUBLISHED;
   }
 
   size_t poll_rx_completion(uint16_t queue_id, daqiri_pcie_ring_entry* entries,

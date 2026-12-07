@@ -17,7 +17,7 @@ BASE_TARGET=dpdk DAQIRI_ENGINE="dpdk ibverbs" scripts/build-container.sh
 docker build -f Dockerfile_release -t daqiri:release .
 scripts/check-release-container.sh daqiri:release
 
-# PCIe-only container (no DPDK or ibverbs engine)
+# Experimental PCIe-only container (no DPDK or ibverbs engine)
 BASE_TARGET=base-deps DAQIRI_ENABLE_PCIE=ON DAQIRI_ENGINE="" scripts/build-container.sh
 ```
 
@@ -33,7 +33,7 @@ repository.
 CMake options (full table in `docs/tutorials/bare-metal-cmake-build.md`):
 - `DAQIRI_ENGINE` — space-separated list of optional engines to compile. Valid values: `dpdk` (raw Ethernet) and `ibverbs` (RDMA/RoCE). Linux sockets (UDP/TCP) are always built in, so there is no `socket` value. Default is `"dpdk ibverbs"`.
 - `DAQIRI_IBVERBS_DLOPEN` — load raw-ibverbs and RoCE dependency glue DSOs at engine initialization instead of linking the engines to RDMA libraries (default `OFF`). Applies to both static and shared builds; DPDK dependencies are configured separately.
-- `DAQIRI_ENABLE_PCIE` — builds the `stream_type: "pcie"` implementation and benchmark independently of `DAQIRI_ENGINE` (default `OFF`).
+- `DAQIRI_ENABLE_PCIE` — builds the experimental `stream_type: "pcie"` implementation and benchmark independently of `DAQIRI_ENGINE` (default `OFF`).
 - `DAQIRI_BUILD_PYTHON` — builds `pybind11` bindings from `python/`.
 - `DAQIRI_BUILD_EXAMPLES` — builds the benchmark executables (default `ON`). The
   hardware-free `daqiri_config_validate` tool is always built and installed.
@@ -154,7 +154,7 @@ clang-format -style=file -i -fallback-style=none <files>
 
 RDMA SENDs support accurate TX scheduling with `tx.accurate_send: true` and `set_packet_tx_time()` in direct and indirect TX modes. The RDMA glue posts an atomic mlx5 WAIT + SEND builder transaction with matching wall-clock RX/TX CQs; connection setup rejects free-running-only RoCE QP timestamp formats and unsupported wait/clock capabilities. With `rx.hardware_timestamps` enabled, accurate-send connections normalize packed real-time CQEs to epoch nanoseconds; timestamped RX without accurate send retains device-clock CQs. Targets must be strictly less than four seconds from PTP-synchronized `CLOCK_REALTIME` at assignment and posting. Failed client/server setup releases CQ, QP, CM, ring, and queue-slot reservations. `rdma_set_header()` clears timestamps on burst reuse.
 
-PCIe is the exception to public engine selection: `stream_type: "pcie"` directly constructs the internal `PcieEngine`, rejects any YAML `engine:` key, and reports `EngineType::DEFAULT`. It is enabled by `DAQIRI_ENABLE_PCIE`, not `DAQIRI_ENGINE`. DMA-BUF is its v1 GPU-registration mechanism, not an engine; `nvidia-peermem` is not used for custom 3rd-party device registration. The stable C driver/RTL ABI is `include/daqiri/pcie_abi.h`; hardware operation needs a board-specific driver and 3rd-party device implementation, while `loopback: "sw"` selects the included software provider. PCIe permits up to eight queues per direction per interface. Each queue binds one unique `MemoryKind::DEVICE` region and owns an independent work ring, completion ring, and doorbell; queues provide DMA/memory-region separation, not flow steering. PCIe does not support flows, HDS, reorder, timestamps, offloads, or scheduled send.
+The PCIe stream and its device ABI are experimental. `stream_type: "pcie"` directly constructs the internal `PcieEngine`, rejects any YAML `engine:` key, and reports `EngineType::DEFAULT`. It is enabled by `DAQIRI_ENABLE_PCIE`, not `DAQIRI_ENGINE`. DMA-BUF is its v1 GPU-registration mechanism, not an engine; `nvidia-peermem` is not used for custom 3rd-party device registration. The versioned C driver/RTL ABI is `include/daqiri/pcie_abi.h`; hardware operation needs a board-specific driver and 3rd-party device implementation, while `loopback: "sw"` selects the included software provider. PCIe permits up to eight queues per direction per interface. Each queue binds one unique `MemoryKind::DEVICE` region and owns an independent work ring, completion ring, and doorbell; queues provide DMA/memory-region separation, not flow steering. PCIe does not support flows, HDS, reorder, timestamps, offloads, or scheduled send.
 
 The always-built socket engine implements Linux UDP/TCP streams directly. Applications that need kernel socket tuning call `socket_setsockopt(conn_id, level, optname, optval, optlen)` after resolving a TCP/UDP connection ID; DAQIRI passes the numeric Linux constants through without maintaining a symbolic option map. TCP and UDP RX queues bound their internal packet backlog by the smallest `num_bufs` among the queue's referenced memory regions. TCP receive threads wait for readable data without reserving shared queue capacity, then reserve a packet slot before consuming; a full queue stops socket consumption so TCP backpressure reaches the sender, while an idle peer cannot monopolize capacity shared with active peers. UDP reserves capacity before `recvmmsg()` and passes only the available packet count as its batch size; when full, it stops draining the socket so the bounded kernel receive buffer drops overflow datagrams. `socket_setsockopt` is not supported for `roce://` connections, which delegate to the RDMA/ibverbs path.
 

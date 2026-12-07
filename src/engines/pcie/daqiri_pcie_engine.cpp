@@ -540,7 +540,8 @@ bool PcieEngine::post_initial_rx_slots(QueueState& queue) {
     }
   }
   std::lock_guard<std::mutex> provider_lock(state.provider_mutex);
-  if (!state.provider->post_rx_available(queue.queue_id, entries.data(), entries.size())) {
+  if (state.provider->post_rx_available(queue.queue_id, entries.data(), entries.size()) !=
+      pcie::PostResult::PUBLISHED) {
     DAQIRI_LOG_ERROR("Initial RX credit post failed for PCIe interface '{}' queue {}", state.name,
                      queue.queue_id);
     return false;
@@ -568,12 +569,16 @@ bool PcieEngine::post_rx_slot(QueueState& queue, uint32_t slot_id) {
     queue.owners[slot_id] = SlotOwner::FREE;
     return true;
   }
-  if (!state.provider->post_rx_available(queue.queue_id, &entry, 1)) {
+  const auto result = state.provider->post_rx_available(queue.queue_id, &entry, 1);
+  if (result == pcie::PostResult::NOT_PUBLISHED) {
     queue.deferred_slots.push_back(slot_id);
     rx_backpressure_.fetch_add(1, std::memory_order_relaxed);
     return true;
   }
   queue.owners[slot_id] = SlotOwner::DEVICE;
+  if (result == pcie::PostResult::DOORBELL_FAILED) {
+    mark_unhealthy(state, state.provider->last_error());
+  }
   return true;
 }
 
@@ -596,11 +601,16 @@ void PcieEngine::retry_deferred_rx_slots(QueueState& queue) {
     if (!state.active.load(std::memory_order_acquire)) {
       return;
     }
-    if (!state.provider->post_rx_available(queue.queue_id, &entry, 1)) {
+    const auto result = state.provider->post_rx_available(queue.queue_id, &entry, 1);
+    if (result == pcie::PostResult::NOT_PUBLISHED) {
       return;
     }
     queue.owners[slot] = SlotOwner::DEVICE;
     queue.deferred_slots.pop_front();
+    if (result == pcie::PostResult::DOORBELL_FAILED) {
+      mark_unhealthy(state, state.provider->last_error());
+      return;
+    }
   }
 }
 
@@ -1180,15 +1190,23 @@ Status PcieEngine::send_tx_burst(BurstParams* burst) {
       bytes += length;
     }
     std::lock_guard<std::mutex> provider_lock(state.provider_mutex);
-    if (!accepting_tx_.load(std::memory_order_acquire) ||
-        !state.active.load(std::memory_order_acquire) ||
-        !state.provider->post_tx_submission(queue.queue_id, entries.data(), entries.size())) {
+    auto result = pcie::PostResult::NOT_PUBLISHED;
+    if (accepting_tx_.load(std::memory_order_acquire) &&
+        state.active.load(std::memory_order_acquire)) {
+      result = state.provider->post_tx_submission(queue.queue_id, entries.data(), entries.size());
+    }
+    if (result == pcie::PostResult::NOT_PUBLISHED) {
       for (uint32_t slot : storage->slots) {
         queue.owners[slot] = SlotOwner::APPLICATION;
       }
       tx_backpressure_.fetch_add(1, std::memory_order_relaxed);
     } else {
       storage->submitted = true;
+      if (result == pcie::PostResult::DOORBELL_FAILED) {
+        // The device can still see the published work. Consume the burst under
+        // the SUCCESS ownership contract and stop subsequent submissions.
+        mark_unhealthy(state, state.provider->last_error());
+      }
     }
   }
 

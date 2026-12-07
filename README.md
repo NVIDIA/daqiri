@@ -2,18 +2,18 @@
 
 <img src="docs/images/logo.svg" alt="DAQIRI" width="220"/>
 
-**Send and receive Ethernet or PCIe device data into CPU and GPU memory with a simple API.**
+**Send and receive data in CPU and GPU memory over Ethernet or experimental PCIe streams.**
 
 DAQIRI (Data Acquisition for Integrated Real-time Instruments) connects data acquisition systems to NVIDIA GPUs for real-time processing and AI, paving the way for autonomy of the next generation of scientific and industrial instruments.
 
 
 DAQIRI provides direct NIC hardware access in userspace, bypassing the Linux kernel network stack to achieve the highest possible throughput and lowest latency for Ethernet frame transmission and reception. It targets NVIDIA ConnectX-6 Dx and later NICs and supports GPU direct memory access (GPUDirect) for zero-copy data paths between the NIC and GPU.
 
-An opt-in `stream_type: "pcie"` uses the same burst API for programmable
-3rd-party PCIe devices such as FPGAs and frame grabbers. DAQIRI includes a
-software-loopback provider and a
-DMA-BUF-based userspace ABI; production hardware requires a board-specific
-driver and 3rd-party device implementation of the completion protocol. See
+The experimental, opt-in PCIe stream (`stream_type: "pcie"`) uses the same
+burst API for programmable devices such as FPGAs and frame grabbers. DAQIRI
+includes a software-loopback provider and a DMA-BUF-based userspace ABI.
+Hardware testing requires a board-specific driver and device implementation
+of the completion protocol. See
 [PCIe / GPUDirect Benchmarking](https://nvidia.github.io/daqiri/benchmarks/pcie_benchmarking/).
 
 <table>
@@ -35,7 +35,7 @@ driver and 3rd-party device implementation of the completion protocol. See
 ## Features
 
 - **High-throughput, low-latency I/O** — Kernel-bypass raw Ethernet and GPUDirect transfers into CPU and GPU memory on compatible hardware.
-- **Common C++ and Python APIs** — Build applications using raw Ethernet, RoCE/RDMA, Linux UDP/TCP sockets, or programmable PCIe devices.
+- **Common C++ and Python APIs** — Build applications using raw Ethernet, RoCE/RDMA, Linux UDP/TCP sockets, or programmable PCIe devices via the experimental PCIe stream.
 - **Flexible packet handling** — Hardware flow steering, header-data split, and multi-region CPU/GPU buffers.
 - **Packet reordering** — CPU and GPU reordering for downstream processing, with hardware-assisted placement on supported NICs.
 - **Configuration-driven setup** — Define interfaces, queues, flows, and memory regions in YAML, with tools to generate and validate configurations.

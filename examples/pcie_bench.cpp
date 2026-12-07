@@ -457,6 +457,8 @@ int main(int argc, char** argv) {
     std::cerr << "Failed to parse DAQIRI config\n";
     return 1;
   }
+  const bool require_rx_traffic =
+      mode == "both" && network_config.common_.loopback_ == daqiri::LoopbackType::LOOPBACK_TYPE_SW;
   if (mode == "tx") {
     for (auto& interface : network_config.ifs_) {
       interface.rx_.queues_.clear();
@@ -585,6 +587,14 @@ int main(int argc, char** argv) {
     rx_stats.bursts += stats.bursts;
     rx_stats.backpressure += stats.backpressure;
     rx_stats.errors += stats.errors;
+    if (require_rx_traffic && stats.packets == 0) {
+      std::cerr << "Software loopback received no packets on RX queue " << rx_queue_ids[i] << '\n';
+      failed.store(true);
+    }
+  }
+  if (require_rx_traffic && rx_queue_ids.empty()) {
+    std::cerr << "Software loopback in both mode requires an RX queue\n";
+    failed.store(true);
   }
   if (!tx_queue_ids.empty()) {
     print_stats("TX", tx_stats, seconds);

@@ -14,7 +14,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  *
- * Stable userspace/kernel/3rd-party device control-plane ABI for DAQIRI PCIe streams.
+ * Experimental userspace/kernel/device control-plane ABI for DAQIRI PCIe streams.
  *
  * This header is deliberately C compatible. All multi-byte fields exchanged
  * with the device are little-endian. The ioctl structures are native Linux

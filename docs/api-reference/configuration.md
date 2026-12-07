@@ -49,8 +49,8 @@ These settings apply globally to both TX and RX:
   - type: `integer`
 - **`stream_type`**: Packet I/O stream class.
   - type: `string`
-  - values: `raw`, `socket`, `pcie`
-  - PCIe requires `DAQIRI_ENABLE_PCIE=ON`. Each interface supports up to eight
+  - values: `raw`, `socket`, `pcie` (experimental)
+  - The experimental PCIe stream requires `DAQIRI_ENABLE_PCIE=ON`. Each interface supports up to eight
     queues per direction, each with a dedicated DAQIRI-owned device memory
     region. See [PCIe / GPUDirect Benchmarking](../benchmarks/pcie_benchmarking.md).
 - **`engine`**: Optional implementation engine for the selected stream type. Omit this

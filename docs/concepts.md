@@ -23,7 +23,7 @@ choice is configured per-application in YAML with:
   `socket_config.local_addr` and `socket_config.remote_addr`.
 
 The shipped Ethernet stream types use NICs as their hardware endpoint.
-The PCIe programmable-sensor path uses the same DAQIRI model for
+The experimental PCIe programmable-sensor path uses the same DAQIRI model for
 3rd-party devices that sit directly on the PCIe bus, such as FPGAs, frame
 grabbers,
 or custom acquisition cards.
@@ -43,7 +43,7 @@ the `stream_type` and the endpoint URI scheme:
 | `stream_type: "raw"` with `engine: "dpdk"` | **`dpdk`** (opt-in) | DPDK kernel-bypass raw Ethernet |
 | `stream_type: "socket"` with `udp://`/`tcp://` endpoints | **built-in Linux sockets** | always available, nothing to build |
 | `stream_type: "socket"` with `roce://` endpoints | **`ibverbs`** | RDMA/RoCE via libibverbs |
-| `stream_type: "pcie"` | **internal PCIe implementation** | selected directly by stream type; no `engine:` value |
+| `stream_type: "pcie"` | **internal PCIe implementation (experimental)** | selected directly by stream type; no `engine:` value |
 
 The engine concept exists so the implementation can be swapped without
 changing the stream type. For example, raw Ethernet is served by the
@@ -171,7 +171,7 @@ rejected, including IDs retained across shutdown and reinitialization. See the
 [C++ API usage](api-reference/cpp.md#runtime-named-endpoints-raw-ibverbs) and
 [named-endpoints example](benchmarks/raw_benchmarking.md#runtime-named-endpoints-example).
 
-### PCIe
+### PCIe (experimental)
 
 *YAML:* `stream_type: "pcie"`.
 
@@ -217,7 +217,7 @@ in the configuration walkthrough.
     - **Socket: RoCE** (`stream_type: "socket"` and
       `roce://` endpoints) is supported and distributed. Integration
       testing is under development.
-    - **PCIe** (`stream_type: "pcie"`) includes a software-loopback provider.
+    - **PCIe (experimental)** (`stream_type: "pcie"`) includes a software-loopback provider.
       Hardware qualification awaits a conforming board driver and 3rd-party
       device implementation, such as an FPGA bitstream.
 
@@ -535,9 +535,9 @@ segment before the remainder spills into the next region in the
 queue's list. Region buffers can be much larger than a single Ethernet
 frame for fragmented transports (for example, `roce://`).
 
-PCIe v1 is intentionally narrower: each direction uses exactly one dedicated
-`device` memory region, and the region cannot be shared with another direction
-or interface. Header-data split and host-backed PCIe payloads are not supported.
+The experimental PCIe stream uses one dedicated `device` memory region per
+queue. That region is exclusive to its queue, direction, and interface. PCIe
+payloads use device memory and a single segment.
 
 Combining memory regions on a single queue is how *header-data split*
 is expressed in the YAML: queue 0's first memory region is a `huge` CPU

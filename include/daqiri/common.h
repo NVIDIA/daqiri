@@ -302,8 +302,8 @@ EngineType get_engine_type();
 /**
  * @brief Returns the active stream type.
  *
- * PCIe is selected as a stream type rather than a public engine type. Use this
- * function when code needs to distinguish PCIe from raw or socket streams.
+ * Use this function to distinguish the experimental PCIe stream from raw or
+ * socket streams.
  *
  * @return Active stream type, or StreamType::INVALID when DAQIRI is not
  * initialized.
@@ -1099,8 +1099,8 @@ void set_num_packets(BurstParams *burst, int64_t num);
  * submitted burst until RDMA returns it as a completion (raw TX reclaims it
  * internally). A returned RDMA completion may be reused or freed.
  *
- * Raw/socket TX and an indirect RDMA work-ring overflow also consume and free
- * the burst on NO_SPACE_AVAILABLE. Fully direct RDMA instead retains caller
+ * Raw/socket/PCIe TX and an indirect RDMA work-ring overflow also consume and
+ * free the burst on NO_SPACE_AVAILABLE. Fully direct RDMA instead retains caller
  * ownership on queue-credit exhaustion: poll completions before retrying.
  * Failed direct RDMA posts retain caller ownership on every error status.
  *

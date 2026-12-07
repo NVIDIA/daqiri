@@ -58,7 +58,7 @@ nav:
   - Benchmarking:
     - DAQIRI perftest: benchmarks/perftest.md
     - Overview: benchmarks/index.md
-    - PCIe / GPUDirect Benchmarking: benchmarks/pcie_benchmarking.md
+    - PCIe / GPUDirect Benchmarking (Experimental): benchmarks/pcie_benchmarking.md
     - Socket and RDMA Benchmarking: benchmarks/socket_benchmarking.md
     - Raw Ethernet Benchmarking: benchmarks/raw_benchmarking.md
     - "Performance: DGX Spark": benchmarks/performance-dgx-spark.md
@@ -68,7 +68,7 @@ nav:
     - Configuration YAML Reference: api-reference/configuration.md
     - Configuration Generation: config-generation.md
     - C++ API Usage: api-reference/cpp.md
-    - PCIe Device Protocol: api-reference/pcie-protocol.md
+    - PCIe Device Protocol (Experimental): api-reference/pcie-protocol.md
     - Python API Usage: api-reference/python.md
   - Tutorials:
     - System Configuration: tutorials/system_configuration.md

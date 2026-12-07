@@ -56,7 +56,7 @@ those variants the primary teaching examples.
     counters, use the Grafana compose stack described in
     [Watch live OpenTelemetry metrics in Grafana](../benchmarks/raw_benchmarking.md#watch-live-opentelemetry-metrics-in-grafana).
 
-    **PCIe programmable device** (`stream_type: "pcie"`) runs on
+    **PCIe programmable device (experimental)** (`stream_type: "pcie"`) runs on
     `daqiri_bench_pcie` and requires `DAQIRI_ENABLE_PCIE=ON`.
 
     - **Protocol smoke test, no device required**:

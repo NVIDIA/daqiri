@@ -69,11 +69,11 @@ Use the stream query when behavior depends on the configured transport:
 
 ```cpp
 if (daqiri::get_stream_type() == daqiri::StreamType::PCIE) {
-    // One queue per direction; no network flow or header operations.
+    // Experimental stream without network flow or header operations.
 }
 ```
 
-For PCIe, `get_engine_type()` returns `EngineType::DEFAULT`: PCIe has no
+The experimental PCIe stream reports `EngineType::DEFAULT` and has no
 user-selectable engine. DMA-BUF is an internal registration mechanism and is not
 represented by `EngineType`.
 
@@ -750,8 +750,8 @@ single-producer discipline for allocation, cloning, and submission.
 
 ### PCIe GPU-buffer ordering
 
-The RX and TX calls are unchanged for `stream_type: "pcie"`, but a free or send
-call crosses the ownership boundary with the 3rd-party device:
+The experimental PCIe stream (`stream_type: "pcie"`) uses the same RX and TX
+calls. Freeing or sending a slot transfers ownership to the device.
 
 ```cpp
 // RX: complete all GPU reads before returning the 3rd-party device's slot.
