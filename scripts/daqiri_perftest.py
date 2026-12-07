@@ -38,6 +38,7 @@ from daqiri_config.core import ConfigError, render_document
 from daqiri_config.perftest import build_config, frame_size, region_arg, resolve
 
 MAX_CONTROL_BYTES = 64 * 1024 * 1024
+MAX_PACING_GBPS = (2**32 - 1) // 1_000_000
 TIMESTAMP_UNAVAILABLE = 3
 PHC_SKEW_NS = 1000
 # Linux PTP_SYS_OFFSET_EXTENDED for x86_64 and aarch64. The buffer is a
@@ -67,6 +68,17 @@ def positive(value: str) -> int:
     result = integer(value)
     if not result:
         raise argparse.ArgumentTypeError("expected a positive integer")
+    return result
+
+
+def pacing_rate(value: str) -> int:
+    message = f"expected a whole Gbps value from 0 to {MAX_PACING_GBPS}"
+    try:
+        result = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(message) from exc
+    if not 0 <= result <= MAX_PACING_GBPS:
+        raise argparse.ArgumentTypeError(message)
     return result
 
 
@@ -118,6 +130,9 @@ def parse_args(argv: list[str] | None = None):
                         help="paired TCP control endpoint on the server (default: server address:18500)")
     parser.add_argument("--bidirectional", action="store_true")
     parser.add_argument("--queues", type=positive, default=1)
+    parser.add_argument("--pacing-gbps", type=pacing_rate, metavar="GBPS", default=0,
+                        help="requested hardware pacing rate in whole Gbps per TX queue for raw ibverbs bandwidth "
+                             "(0 disables pacing)")
     parser.add_argument("--batch-size", type=positive)
     parser.add_argument("--master-core", type=integer)
     parser.add_argument("--app-cores", type=lambda s: [integer(v) for v in s.split(",")])
@@ -162,6 +177,8 @@ def parse_args(argv: list[str] | None = None):
     args = parser.parse_args(argv)
     if not 1 <= args.queues <= 512:
         parser.error("--queues must be in 1..512")
+    if args.pacing_gbps and (args.test, args.transport, args.engine) != ("bw", "raw", "ibverbs"):
+        parser.error("--pacing-gbps requires bw --transport raw --engine ibverbs when greater than 0")
     if args.samples_csv and args.test != "lat":
         parser.error("--samples-csv requires lat")
     if args.realtime_priority and (args.test != "lat" or args.realtime_priority > 98):
@@ -407,7 +424,7 @@ class Peer:
         return receive()
 
 
-def settings(args) -> dict:
+def settings(args, *, for_peer: bool = False) -> dict:
     # Memory, engine, cores and polling may differ for a deliberate asymmetric test.
     keys = ("transport", "topology", "test", "queues", "sizes", "size_kind", "bidirectional",
             "seconds", "warmup_seconds", "samples", "warmup_samples", "server_port",
@@ -417,6 +434,9 @@ def settings(args) -> dict:
     result = {"protocol": protocol, **{key: getattr(args, key) for key in keys}}
     if args.hardware_rtt:
         result["hardware_rtt"] = True
+    # Older peers can still match the settings of an unpaced run.
+    if args.pacing_gbps or not for_peer:
+        result["requested_pacing_gbps"] = args.pacing_gbps
     return result
 
 
@@ -615,6 +635,10 @@ def print_configuration(report):
     print(f"  Topology       {settings['topology']} ({report['role']})")
     print(f"  Sizes          {sizes} {size_unit}")
     print(f"  Workload       {direction}, {settings['queues']} queue pair(s), {workload} per case")
+    if not lat and settings["transport"] == "raw" and report["engine"] == "ibverbs":
+        rate = settings["requested_pacing_gbps"]
+        unpaced = " (unpaced)" if not rate else ""
+        print(f"  TX pacing      requested {rate:,} Gbps per TX queue{unpaced}")
     if report.get("control"):
         print(f"  Control        {report['control']} (peer timeout {report['peer_timeout']} s)")
     print(f"  IP addresses   client {settings['client_address']}, server {settings['server_address']}")
@@ -804,14 +828,15 @@ def main(argv=None) -> int:
             peer_findings = []
             peer_notices = []
             if peer:
-                hello = peer.exchange({"settings": settings(args), "clock": local_clock,
+                peer_settings = settings(args, for_peer=True)
+                hello = peer.exchange({"settings": peer_settings, "clock": local_clock,
                                        "hardware": clocks, "role": args.role,
                                        "findings": findings, "notices": notices,
                                        "benchmark_cpus": sorted(args.benchmark_cpus),
                                        "opaque_payload": args.opaque_payload,
                                        "direct_polling": args.tx_poll == args.rx_poll == "direct",
                                        "refresh_phc": True})
-                if hello["settings"] != settings(args) or hello["role"] == args.role:
+                if hello["settings"] != peer_settings or hello["role"] == args.role:
                     raise ConfigError("benchmark peer settings or roles do not match")
                 peer_direct_polling = hello.get("direct_polling") is True
                 if args.opaque_payload and "opaque_payload" not in hello:
