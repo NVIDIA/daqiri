@@ -5,16 +5,16 @@ hide:
 
 # DAQIRI + Holoscan SDK (HSDK) Integration
 
-This C++ example targets **Holoscan SDK 5.0.0**. DAQIRI receives raw Ethernet
-frames on a ConnectX NIC, reorders UDP payloads by sequence number, and converts
-packed int4 samples to FP32 on the GPU. A Holoscan source publishes each
-finished batch as a device tensor. The sink prints its dimensions.
+This C++ example requires **Holoscan SDK 5.0.0 or newer**. DAQIRI receives raw
+Ethernet frames on a ConnectX NIC, reorders UDP payloads by sequence number,
+and converts packed int4 samples to FP32 on the GPU. A Holoscan source publishes
+each finished batch as a device tensor. The sink prints its dimensions.
 
 ## Prerequisites
 
 For a native build, use Ubuntu 24.04, CUDA 13, a CUDA 13-compatible NVIDIA
-driver (R580 or newer), CMake 4.0 or newer, and the Holoscan Core 5.0.0
-development package. NVIDIA also provides the
+driver (R580 or newer), CMake 4.0 or newer, and the Holoscan Core development
+package (5.0.0 or newer). NVIDIA also provides the
 `nvcr.io/nvidia/clara-holoscan/holoscan:v5.0.0-cuda13` development image.
 Build both libraries in the same environment. For the receive test, use a
 GPUDirect-capable GPU, a ConnectX port, and a connected peer. See the
@@ -360,7 +360,7 @@ In the same directory as `main.cpp` and `rx.yaml`, save this as
 cmake_minimum_required(VERSION 4.0)
 project(daqiri_holoscan LANGUAGES CXX)
 
-find_package(holoscan 5.0.0 EXACT CONFIG REQUIRED)
+find_package(holoscan 5.0.0 CONFIG REQUIRED)
 find_package(daqiri CONFIG REQUIRED)
 
 add_executable(daqiri_holoscan main.cpp)
