@@ -313,10 +313,10 @@ action; set `FlowAction::id_` for direct steering or `FlowAction::ids_` for a
 queue list. A list with one entry is direct steering, while two or more entries
 automatically enable flow-affine IPv4/UDP five-tuple RSS. Use ordered
 `FlowRuleConfig::actions_` for hardware tunnel decapsulation before queue
-delivery. DPDK also supports hardware VLAN pop. Raw ibverbs reports
+delivery. Raw ibverbs reports
 `Status::NOT_SUPPORTED` in the completion for a valid single-rule submission
 with a VLAN action.
-Dynamic TX transform flows are not part of v1; configure TX encapsulation/push
+Dynamic TX transform flows are outside v1. Configure TX tunnel encapsulation
 rules statically under `tx.flows`.
 
 ```cpp

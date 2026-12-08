@@ -464,7 +464,7 @@ RX flows can also perform hardware tunnel decapsulation before queue delivery.
       MAC-only; it does not implicitly add IPv4/UDP criteria, so matching non-IP
       frames remain eligible for the RSS destination. `id` and `ids` are mutually
       exclusive.
-  - **`type: vlan_pop`**: Pop one VLAN tag in hardware (DPDK only).
+  - **`type: vlan_pop`**: Request removal of one VLAN tag. Raw ibverbs rejects this action with `NOT_SUPPORTED`.
   - **`type: tunnel_decap`**: Decapsulate a hardware tunnel before queue delivery.
     - **`tunnel.type`**: `vxlan`, `gre`, or `nvgre`.
     - **`outer_eth_src` / `outer_eth_dst`**: Outer Ethernet addresses.
@@ -529,8 +529,8 @@ Flex-item flows cannot be combined with VLAN/tunnel transform actions in v1.
 
 Multi-queue RSS is supported for standard IPv4/UDP and flex-item flows. A flex
 item selects the rule, but its sampled value is not an RSS input; distribution
-still uses the packet's IPv4/UDP tuple. VLAN-pop rules hash the IPv4/UDP packet
-after the VLAN header, and tunnel-decap rules hash the inner IPv4/UDP tuple.
+still uses the packet's IPv4/UDP tuple. Tunnel-decap rules hash the inner
+IPv4/UDP tuple.
 eCPRI flows cannot use multi-queue RSS because they have no applicable UDP/IP
 five tuple. Queue-list order affects hash-to-queue mapping, but does not express
 weights.
@@ -808,7 +808,7 @@ the pre-encap packet.
 
 - **`name`** / **`id`**: Flow label and ID.
 - **`actions`**: Ordered transform action list. TX flows cannot contain `queue`.
-  - **`type: vlan_push`**: Push one VLAN tag (DPDK only).
+  - **`type: vlan_push`**: Request insertion of one VLAN tag.
     - **`vlan_id`**: VLAN ID, `0..4095`.
     - **`pcp`**: Priority, `0..7`, default `0`.
     - **`dei`**: Drop eligible indicator, `0..1`, default `0`.
@@ -824,7 +824,8 @@ the pre-encap packet.
   catch-all TX transform.
 
 For raw ibverbs, `daqiri_init()` returns `NOT_SUPPORTED` for static VLAN push
-or pop actions.
+or pop actions. DPDK TX VLAN push can fail under the default mlx5 hardware
+steering mode (`dv_flow_en=2`). See [#305](https://github.com/NVIDIA/daqiri/issues/305).
 
 DAQIRI validates transform overhead against the configured packet buffer size and
 the supported jumbo-frame bound. For RX decap/pop and TX encap/push, MTU sizing

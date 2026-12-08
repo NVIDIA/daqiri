@@ -211,16 +211,18 @@ for lifecycle and ownership details.
 
 ### Hardware tunnel transform examples
 
-Raw DPDK supports hardware VLAN push on TX and pop on RX. Raw DPDK and raw
-ibverbs can use hardware VXLAN, GRE, and NVGRE encapsulation and decapsulation
-where the NIC and provider support the requested actions. Application packet
+Raw DPDK and raw ibverbs can use hardware VXLAN, GRE, and NVGRE encapsulation
+and decapsulation where the NIC and provider support the requested actions. Application packet
 buffers hold the original packet on TX and the transformed packet on RX.
 DAQIRI accounts for outer-header overhead when sizing MTU and wire frames.
 
 Generate variants for `daqiri_bench_raw_gpudirect` with the raw-pair command
-and one of `--transform vlan`, `--transform vxlan`, `--transform gre`, or
-`--transform nvgre`. Select `--engine dpdk` for a runnable VLAN benchmark.
+and one of `--transform vxlan`, `--transform gre`, or `--transform nvgre`.
 See [configuration generation](../config-generation.md#generate-a-raw-ethernet-pair).
+
+Raw ibverbs rejects VLAN push and pop with `NOT_SUPPORTED`. See
+[#305](https://github.com/NVIDIA/daqiri/issues/305) for the DPDK TX VLAN-push
+failure under default mlx5 hardware steering.
 
 ##### Identify your NIC's PCIe addresses
 

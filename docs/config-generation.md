@@ -101,10 +101,10 @@ Add one of `--transform vlan`, `--transform vxlan`, `--transform gre`, or
 `--transform nvgre` to generate a raw hardware transform configuration.
 Profiles require one TX and one RX queue and an explicit `--engine dpdk` or
 `--engine ibverbs` because the engines express the RX match differently.
-Use `--engine dpdk` to run VLAN push/pop. The generator can emit raw ibverbs
-VLAN YAML to reproduce the rejection at startup, where `daqiri_init()`
-returns `NOT_SUPPORTED`. Tunnel actions on both engines depend on NIC and
-provider support.
+The generator can emit VLAN YAML for reproducing known behavior. Raw ibverbs
+returns `NOT_SUPPORTED` at startup. DPDK TX VLAN push can fail under default
+mlx5 hardware steering. See [#305](https://github.com/NVIDIA/daqiri/issues/305).
+Tunnel actions on both engines depend on NIC and provider support.
 
 Use `--daqiri-only` when generating a production library config rather than a
 benchmark input. This omits `bench_tx` and `bench_rx`. Raw TX queues enable the
