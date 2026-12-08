@@ -45,17 +45,29 @@ if(NOT BUILD_SHARED_LIBS AND UNIX AND NOT APPLE)
       list(APPEND DAQIRI_TOOL_STATIC_LIBS daqiri_${engine})
     endif()
   endforeach()
-  target_link_libraries(daqiri_config_validate PRIVATE
-    "-Wl,--start-group"
-    ${DAQIRI_TOOL_STATIC_LIBS}
-    "-Wl,--end-group"
-    ${DAQIRI_YAML_TARGET})
-else()
-  target_link_libraries(daqiri_config_validate PRIVATE daqiri::daqiri ${DAQIRI_YAML_TARGET})
 endif()
 
-set_target_properties(daqiri_config_validate PROPERTIES
-  BUILD_RPATH "$ORIGIN/../src;$ORIGIN/../src/third_party/yaml-cpp"
-  INSTALL_RPATH "$ORIGIN/../${CMAKE_INSTALL_LIBDIR}")
+function(install_daqiri_tool target)
+  if(DAQIRI_TOOL_STATIC_LIBS)
+    target_link_libraries(${target} PRIVATE
+      "-Wl,--start-group" ${DAQIRI_TOOL_STATIC_LIBS} "-Wl,--end-group" ${DAQIRI_YAML_TARGET})
+  else()
+    target_link_libraries(${target} PRIVATE daqiri::daqiri ${DAQIRI_YAML_TARGET})
+  endif()
+  set_target_properties(${target} PROPERTIES
+    BUILD_RPATH "$ORIGIN/../src;$ORIGIN/../src/third_party/yaml-cpp"
+    INSTALL_RPATH "$ORIGIN/../${CMAKE_INSTALL_LIBDIR}")
+  install(TARGETS ${target} RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+endfunction()
 
-install(TARGETS daqiri_config_validate RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+install_daqiri_tool(daqiri_config_validate)
+if(TARGET daqiri_ibverbs)
+  add_executable(daqiri_pcap_replay pcap_replay.cpp)
+  target_compile_features(daqiri_pcap_replay PRIVATE cxx_std_17)
+  target_include_directories(daqiri_pcap_replay PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/..)
+  install_daqiri_tool(daqiri_pcap_replay)
+  configure_file(../examples/daqiri_example_pcap_replay_tx.yaml
+    daqiri_example_pcap_replay_tx.yaml COPYONLY)
+  install(FILES ${CMAKE_CURRENT_BINARY_DIR}/daqiri_example_pcap_replay_tx.yaml
+    DESTINATION ${CMAKE_INSTALL_BINDIR})
+endif()

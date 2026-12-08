@@ -157,6 +157,9 @@ those variants the primary teaching examples.
 
     *Requires: Raw Ethernet build (`DAQIRI_ENGINE` includes `dpdk`). No special CMake flag.*
 
+    For TX-only replay, use `daqiri_example_pcap_replay_tx.yaml` with the steps in
+    [Capture and Replay UDP Traffic](pcap-replay.md).
+
     **5.2 Zero-copy GPU → NVMe writes** (advanced) runs on `daqiri_example_gds_write`. Pick this *only* if the GPU-to-disk zero-copy path is the specific subject of investigation. Otherwise pick PCAP (5.1).
 
     - **Hardware loopback**: [`daqiri_example_gds_write_tx_rx.yaml`](https://github.com/nvidia/daqiri/blob/main/examples/daqiri_example_gds_write_tx_rx.yaml).

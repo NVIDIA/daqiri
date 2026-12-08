@@ -1,6 +1,13 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+add_executable(daqiri_pcap_replay_test pcap_replay_test.cpp
+  ${PROJECT_SOURCE_DIR}/src/pcap_replay_core.cpp)
+target_compile_features(daqiri_pcap_replay_test PRIVATE cxx_std_17)
+target_include_directories(daqiri_pcap_replay_test PRIVATE
+  ${PROJECT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/include)
+add_test(NAME daqiri_pcap_replay_test COMMAND daqiri_pcap_replay_test)
+
 add_executable(daqiri_init_validation_test daqiri_init_validation_test.cpp)
 target_compile_features(daqiri_init_validation_test PRIVATE cxx_std_17)
 target_include_directories(daqiri_init_validation_test PRIVATE ${PROJECT_SOURCE_DIR})
