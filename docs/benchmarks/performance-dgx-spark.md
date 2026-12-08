@@ -181,6 +181,16 @@ negotiated PCIe Gen5 x4. The test used jumbo frames and a Release build of
 DAQIRI 2026.11.0 with `DAQIRI_ENGINE="dpdk ibverbs"` at revision
 `130ada2`. Each measurement ran for 12 seconds after 2 seconds of warmup.
 
+Each of the two QSFP ports can negotiate 200 GbE. In this benchmark, DAQIRI
+uses one PCIe function per port, with the two functions on separate host links.
+A PCIe Gen5 x4 link carries about 126 Gbps per direction after line encoding
+and before PCIe transaction overhead. NIC DMA reads and writes consume that
+bandwidth, and PCIe transaction overhead reduces the rate available to packet
+data. This limits host-memory throughput through a single function and explains
+why the measured rate is just over 100 Gbps per port in each direction.
+[DGX Spark ConnectX-7 topology](https://docs.nvidia.com/dgx/dgx-spark/spark-clustering.html#understand-the-connectx-7-network) ·
+[PCI-SIG link rates and encoding](https://pcisig.com/sites/default/files/files/PCIe_Specification_Webinar_Rev%206_FINAL_0.pdf#page=4)
+
 Wire rates are medians of complete one-second `mlnx_perf` samples. Perftest
 reports the transmitting and receiving ports' PHY counters for each traffic
 direction. App rates cover the application receive window. Raw frame sizes
