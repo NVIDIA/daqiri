@@ -166,8 +166,8 @@ offered rate for that model.
 
 ### 200 GbE cabled loopback
 
-The December 8, 2026 run used one DGX Spark and a cable between two ConnectX-7
-ports. Link checks during the runs showed both interfaces up with carrier at
+The benchmark used one DGX Spark and a cable between two ConnectX-7 ports.
+Link checks during the runs showed both interfaces up with carrier at
 200 Gbps, full duplex.
 
 | Perftest endpoint | Interface | PCI BDF | Link during run |
