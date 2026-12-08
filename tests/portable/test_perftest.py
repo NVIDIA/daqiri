@@ -18,6 +18,11 @@ LOCAL_STREAM = ["--topology", "same-host", "--client-address", "127.0.0.1",
                 "--server-address", "127.0.0.2"]
 RAW_IBVERBS = ["--transport", "raw", "--engine", "ibverbs", "--topology", "hw-loopback",
                "--interface", "p0"]
+LOCAL_RAW_IBVERBS = ["--transport", "raw", "--engine", "ibverbs", "--topology", "same-host",
+                     "--client-interface", "p0", "--server-interface", "p1"]
+PAIRED_RAW_IBVERBS = ["--transport", "raw", "--engine", "ibverbs", "--topology", "two-host",
+                      "--interface", "p0", "--peer-mac", "02:00:00:00:00:02",
+                      "--control", "192.0.2.2:18500"]
 
 
 @pytest.fixture
@@ -26,6 +31,14 @@ def frontend(monkeypatch):
     monkeypatch.setattr("os.sched_getaffinity", lambda _: set(range(64)))
     monkeypatch.setattr("daqiri_config.perftest.isolated_cpus", lambda: set())
     return importlib.import_module("daqiri_perftest")
+
+
+@pytest.fixture
+def raw_ports(frontend, monkeypatch):
+    topology = importlib.import_module("daqiri_config.perftest")
+    ports = {"p0": topology.Interface("p0", "0000:03:00.0", "02:00:00:00:00:01"),
+             "p1": topology.Interface("p1", "0000:03:00.1", "02:00:00:00:00:02")}
+    monkeypatch.setattr(topology, "resolve_interface", lambda name, **_: ports[name])
 
 
 def test_socket_queue_pairs_have_distinct_ports_and_regions(frontend):
@@ -50,6 +63,67 @@ def test_socket_queue_pairs_have_distinct_ports_and_regions(frontend):
 def test_invalid_topology_and_queue_options(frontend, extra, match):
     with pytest.raises(frontend.ConfigError, match=match):
         frontend.resolve(frontend.parse_args(["bw", *LOCAL_UDP, *extra]))
+
+
+def test_pacing_accepts_maximum_rate(frontend):
+    args = frontend.parse_args(["bw", *RAW_IBVERBS, "--pacing-gbps", "4294"])
+    assert args.pacing_gbps == 4294
+
+
+@pytest.mark.parametrize("value", ["-1", "1.5", "4295", "10,20"])
+def test_invalid_pacing_rate(frontend, capsys, value):
+    with pytest.raises(SystemExit) as error:
+        frontend.parse_args(["bw", *RAW_IBVERBS, "--pacing-gbps", value])
+    assert error.value.code == 2
+    assert "--pacing-gbps: expected a whole Gbps value from 0 to 4294" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("command", [
+    ["lat", *RAW_IBVERBS],
+    ["bw", "--transport", "raw", "--engine", "dpdk", "--topology", "sw-loopback"],
+    *(["bw", "--transport", transport, *LOCAL_STREAM] for transport in ("roce", "tcp", "udp")),
+])
+def test_nonzero_pacing_requires_raw_ibverbs_bandwidth(frontend, capsys, command):
+    assert frontend.parse_args([*command, "--pacing-gbps", "0"]).pacing_gbps == 0
+    with pytest.raises(SystemExit) as error:
+        frontend.parse_args([*command, "--pacing-gbps", "10"])
+    assert error.value.code == 2
+    assert "--pacing-gbps requires bw --transport raw --engine ibverbs" in capsys.readouterr().err
+
+
+def test_zero_pacing_matches_omitted_pacing(frontend, raw_ports):
+    omitted = frontend.parse_args(["bw", *RAW_IBVERBS])
+    zero = frontend.parse_args(["bw", *RAW_IBVERBS, "--pacing-gbps", "0"])
+    frontend.resolve(omitted)
+    frontend.resolve(zero)
+    baseline = frontend.build_config(omitted, 0, hardware=False, rtt=False)
+    assert frontend.build_config(zero, 0, hardware=False, rtt=False) == baseline
+    (interface,) = baseline["daqiri"]["cfg"]["interfaces"]
+    assert all("pacing_mbps" not in queue for queue in interface["tx"]["queues"])
+
+
+@pytest.mark.parametrize(("topology", "role", "bidirectional", "tx_queue_counts"), [
+    (RAW_IBVERBS, "local", False, {"loopback": 2}),
+    (RAW_IBVERBS, "local", True, {"loopback": 4}),
+    (LOCAL_RAW_IBVERBS, "local", False, {"server": 0, "client": 2}),
+    (LOCAL_RAW_IBVERBS, "local", True, {"server": 2, "client": 2}),
+    (PAIRED_RAW_IBVERBS, "client", False, {"client": 2}),
+    (PAIRED_RAW_IBVERBS, "server", False, {"server": 0}),
+    (PAIRED_RAW_IBVERBS, "client", True, {"client": 2}),
+    (PAIRED_RAW_IBVERBS, "server", True, {"server": 2}),
+])
+def test_pacing_configures_transmitting_queues(frontend, raw_ports, topology, role,
+                                               bidirectional, tx_queue_counts):
+    command = ["bw", *topology, "--role", role, "--queues", "2", "--pacing-gbps", "10"]
+    if bidirectional:
+        command.append("--bidirectional")
+    args = frontend.parse_args(command)
+    frontend.resolve(args)
+    interfaces = frontend.build_config(args, 0, hardware=False, rtt=False)["daqiri"]["cfg"]["interfaces"]
+    assert {intf["name"]: [queue["pacing_mbps"] for queue in intf.get("tx", {}).get("queues", [])]
+            for intf in interfaces} == {name: [10000] * count for name, count in tx_queue_counts.items()}
+    assert all("pacing_mbps" not in queue for intf in interfaces
+               for queue in intf.get("rx", {}).get("queues", []))
 
 
 @pytest.mark.parametrize(("command", "tx_direct", "rx_direct"), [
@@ -576,6 +650,73 @@ def test_bandwidth_report_groups_application_and_nic_rates(frontend, capsys):
     assert output.count("Application bandwidth") == output.count("NIC throughput") == 1
     assert "Mmsg/s" in output and "1.024" in output
     assert "rx_bytes_phy" in output and "1.300" in output and "unavailable" in output
+
+
+@pytest.mark.parametrize(("requested_rate", "peer_rate"), [
+    (10, 10), (10, 12), (10, 0), (0, 0),
+])
+def test_paired_pacing_negotiation_and_report(frontend, raw_ports, monkeypatch, tmp_path, capsys,
+                                              requested_rate, peer_rate):
+    monkeypatch.setattr(frontend, "executable", lambda *args: Path("/unused"))
+    monkeypatch.setattr(frontend.subprocess, "check_output", lambda *a, **kw: "ibverbs")
+    monkeypatch.setattr(frontend.subprocess, "run", lambda *a, **kw: subprocess.CompletedProcess(a, 0))
+    monkeypatch.setattr(frontend, "tuning_preflight", lambda _: [])
+    monkeypatch.setattr(frontend, "cpu_clock", lambda: {"boot": None})
+
+    class Peer:
+        def __init__(self, *_):
+            pass
+
+        def exchange(self, hello):
+            peer_settings = hello["settings"].copy()
+            assert peer_settings.pop("requested_pacing_gbps", None) == (requested_rate or None)
+            if peer_rate:
+                peer_settings["requested_pacing_gbps"] = peer_rate
+            return hello | {"role": "server", "settings": peer_settings}
+
+    sent = {"direction": "client->server", "queue": 0, "kind": "submitted", "packets": 1_000_000,
+            "bytes": 1_000_000_000, "errors": 1, "drain_packets": 0, "drain_bytes": 0}
+    received = sent | {"kind": "received", "packets": 999_000, "bytes": 999_000_000,
+                       "errors": 2, "drain_packets": 37, "drain_bytes": 37_000}
+    tx_counter = {"interface": "p0", "endpoint_roles": ["client"],
+                  "phy_packet_delta": {"tx_packets_phy": 1_000_050, "rx_packets_phy": 0},
+                  "stable_gbps_samples": {"tx_bytes_phy": [8.4, 8.6]}}
+    rx_counter = {"interface": "p1", "endpoint_roles": ["server"],
+                  "phy_packet_delta": {"tx_packets_phy": 0, "rx_packets_phy": 1_000_050},
+                  "stable_gbps_samples": {"rx_bytes_phy": [8.4, 8.6]}}
+
+    def run(*_):
+        return 0, [{"role": role, "version": "test", "configuration": {}, "local_route": False,
+                    "window": {"elapsed_ns": 1_000_000_000}, "bandwidth": [row.copy()],
+                    "counters": [counter]}
+                   for role, row, counter in (("client", sent, tx_counter), ("server", received, rx_counter))]
+
+    monkeypatch.setattr(frontend, "Peer", Peer)
+    monkeypatch.setattr(frontend, "run_case", run)
+    report = tmp_path / "bandwidth.json"
+    status = frontend.main(["bw", *PAIRED_RAW_IBVERBS, "--role", "client", "--packet-size", "1000",
+                            "--seconds", "1", "--pacing-gbps", str(requested_rate), "--json", str(report)])
+    output = capsys.readouterr()
+    if requested_rate != peer_rate:
+        assert status == 1
+        assert "peer settings or roles do not match" in output.err
+        assert "Starting benchmark" not in output.err
+        assert not report.exists()
+        return
+
+    assert status == 0
+    assert f"requested {requested_rate:,} Gbps per TX queue" in output.out
+    rx_row = next(line.split() for line in output.out.splitlines() if "received" in line)
+    assert rx_row[-5:] == ["999,000", "0.999", "7.992", "2", "37"]
+    assert "rx_bytes_phy" in output.out and "8.500" in output.out
+    assert "physical path verified by directional PHY counters" in output.out
+    result = json.loads(report.read_text())
+    assert result["settings"]["requested_pacing_gbps"] == requested_rate
+    (case,) = result["cases"]
+    assert case["measurements"] == [sent | {"seconds": 1.0, "gbps": 8.0, "messages_per_second": 1e6},
+                                   received | {"seconds": 1.0, "gbps": 7.992, "messages_per_second": 999e3}]
+    assert case["counters"] == [tx_counter | {"role": "client"}, rx_counter | {"role": "server"}]
+    assert case["path"] == "physical path verified by directional PHY counters"
 
 
 @pytest.mark.parametrize("role,rx_poll,peer_direct,protocol,expected", [
