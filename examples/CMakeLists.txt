@@ -60,6 +60,7 @@ set(DAQIRI_BENCH_CONFIGS
   daqiri_example_pcap_writer_sw_loopback.yaml
   daqiri_example_pcap_writer_tx_rx.yaml
   daqiri_example_runtime_udp.yaml
+  daqiri_example_sensor_control.yaml
   daqiri_bench_rdma_tx_rx.yaml
   daqiri_bench_socket_udp_tx_rx.yaml
   daqiri_bench_socket_tcp_tx_rx.yaml
@@ -228,6 +229,14 @@ target_link_libraries(daqiri_example_runtime_udp PRIVATE Threads::Threads)
 set_target_properties(daqiri_example_runtime_udp PROPERTIES
   INSTALL_RPATH "$ORIGIN/../${CMAKE_INSTALL_LIBDIR}")
 install(TARGETS daqiri_example_runtime_udp RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+
+add_executable(daqiri_example_sensor_control sensor_control_example.cpp sensor_control_kernel.cu)
+link_daqiri_bench(daqiri_example_sensor_control)
+target_link_libraries(daqiri_example_sensor_control PRIVATE CUDA::cudart)
+set_target_properties(daqiri_example_sensor_control PROPERTIES
+  CUDA_ARCHITECTURES "${DAQIRI_EXAMPLES_CUDA_ARCHITECTURES}"
+  INSTALL_RPATH "$ORIGIN/../${CMAKE_INSTALL_LIBDIR}")
+install(TARGETS daqiri_example_sensor_control RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 
 add_executable(daqiri_bench_rdma_latency rdma_latency_bench.cpp)
 link_daqiri_bench(daqiri_bench_rdma_latency)
