@@ -13,6 +13,16 @@ Use `daqiri_perftest` to compare bandwidth and latency with a consistent command
 
 Raw interface arguments accept a netdev or PCI BDF. Use a netdev name when several netdevs map to the same BDF. Paired IP tests use the server address and TCP port 18500 for control by default. Start the server first, then the client with matching test settings. Run each command in its existing network namespace when applicable. Linux can route two local IPs through its local path. Use the directional physical-port counters to confirm a cabled path.
 
+For raw Ethernet wire loopback, check that both cabled ports are up with carrier
+and report the same negotiated speed in `ethtool`. Use the two netdev names in
+the perftest command. Add `--bidirectional` to transmit and receive on both
+ports simultaneously. For each traffic direction, check the transmitting
+port's TX PHY counters against the receiving port's RX PHY counters. The
+[DGX Spark report](performance-dgx-spark.md#single-host-loopback-benchmarks)
+shows a measured setup. For the application code and its TX/RX configuration,
+see the [raw GPUDirect example source](https://github.com/NVIDIA/daqiri/blob/main/examples/raw_gpudirect_bench.cpp)
+and [`daqiri_bench_raw_tx_rx.yaml`](https://github.com/NVIDIA/daqiri/blob/main/examples/daqiri_bench_raw_tx_rx.yaml).
+
 This command measures application latency over local TCP for two queue pairs and two message sizes. Append `--dry-run` to print the resolved YAML and validate it without traffic.
 
 ```bash
