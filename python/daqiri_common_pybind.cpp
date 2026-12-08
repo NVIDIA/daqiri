@@ -1735,6 +1735,8 @@ PYBIND11_MODULE(_daqiri, m) {
   m.def("rdma_get_opcode", &rdma_get_opcode, "burst"_a);
 
   m.def("shutdown", &shutdown, "Shut down the active DAQIRI engine");
+  m.def("pause_rx", &pause_rx, "Request pausing raw ibverbs RX workers");
+  m.def("resume_rx", &resume_rx, "Request resuming raw ibverbs RX workers");
   m.def("print_stats", &print_stats, "Print DAQIRI engine statistics");
 }
 

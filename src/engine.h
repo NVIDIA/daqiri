@@ -204,6 +204,12 @@ class Engine {
   virtual void free_tx_burst(BurstParams* burst) = 0;
   virtual Status set_packet_tx_time(BurstParams* burst, int idx, uint64_t time) = 0;
   virtual void shutdown() = 0;
+  virtual Status pause_rx() {
+    return Status::NOT_SUPPORTED;
+  }
+  virtual Status resume_rx() {
+    return Status::NOT_SUPPORTED;
+  }
   virtual void print_stats() = 0;
   virtual uint64_t get_burst_tot_byte(BurstParams* burst) = 0;
   virtual BurstParams* create_tx_burst_params() = 0;
