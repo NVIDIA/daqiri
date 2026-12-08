@@ -5,129 +5,48 @@ hide:
 
 # DAQIRI + Holoscan SDK (HSDK) Integration
 
-This tutorial demonstrates how the DAQIRI library can be integrated into an NVIDIA
-HSDK application. The [Holoscan SDK (HSDK)](https://developer.nvidia.com/holoscan-sdk)
-is NVIDIA's sensor-processing platform optimized for real-time GPU processing and
-AI inferencing, with applications in scientific computing, healthcare, medical
-robotics, and more.
+This C++ example targets **Holoscan SDK 5.0.0**. DAQIRI receives raw Ethernet
+frames on a ConnectX NIC, reorders UDP payloads by sequence number, and converts
+packed int4 samples to FP32 on the GPU. A Holoscan source publishes each
+finished batch as a device tensor. The sink prints its dimensions.
 
-This tutorial shows a minimal C++ example demonstrating the main principles of
-using DAQIRI in an HSDK application: it ingests a raw Ethernet stream, uses
-DAQIRI's GPU reorder/quantize plan to turn it into sequence-ordered, quantized
-batches, and emits each batch as a GPU tensor into an HSDK pipeline. The snippets
-below link against both `libdaqiri` and `libholoscan`; a complete, build-tested
-project with a working CMake setup lives in Holohub (see [References](#references)).
+## Prerequisites
 
-To achieve peak IO performance, be sure to review the
-[system configuration](system_configuration.md) tutorial. It is also a good idea to
-confirm the DAQIRI YAML works with the standalone benchmarks in
-[Raw Ethernet Benchmarking](../benchmarks/raw_benchmarking.md) and to review the
-[configuration walkthrough](configuration-walkthrough.md) before wiring DAQIRI into
-HSDK.
+For a native build, use Ubuntu 24.04, CUDA 13, a CUDA 13-compatible NVIDIA
+driver (R580 or newer), CMake 4.0 or newer, and the Holoscan Core 5.0.0
+development package. NVIDIA also provides the
+`nvcr.io/nvidia/clara-holoscan/holoscan:v5.0.0-cuda13` development image.
+Build both libraries in the same environment. For the receive test, use a
+GPUDirect-capable GPU, a ConnectX port, and a connected peer. See the
+[SDK installation guide](https://docs.nvidia.com/holoscan/sdk-user-guide/5-0/setup/sdk-installation)
+and the [DAQIRI system configuration tutorial](system_configuration.md).
 
-## Application Lifecycle
+Install DAQIRI with its raw ibverbs engine. See the
+[bare-metal build guide](bare-metal-cmake-build.md) for dependencies. Run these
+commands from the DAQIRI checkout.
 
-An HSDK application is a directed acyclic graph of operators (the fundamental
-units of work) connected by data flows and run by a scheduler. DAQIRI owns NIC
-setup, packet memory, and RX burst lifetimes. The operators in the graph pull
-received data from DAQIRI and pass it downstream as tensors.
-
-The recommended HSDK pattern is to pass one YAML file into the application
-with `app->config(...)`, read HSDK operator parameters with `from_config(...)`,
-and initialize DAQIRI from the same YAML during graph composition before any
-DAQIRI-backed operators run. DAQIRI handles any configured GPU reorder/quantize
-plan internally. The HSDK source operator is just the adapter that polls DAQIRI
-and emits completed batches to downstream operators.
-
-```cpp
-#include <daqiri/daqiri.h>
-#include <holoscan/holoscan.hpp>
-
-#include <filesystem>
-#include <stdexcept>
-#include <utility>
-
-class DaqiriHoloscanApp : public holoscan::Application {
- public:
-  void set_config_path(std::filesystem::path config_path) {
-    config_path_ = std::move(config_path);
-  }
-
-  // compose() wires up the operator graph. Holoscan calls it once when the
-  // application starts, before the scheduler begins running operators.
-  void compose() override {
-    // Initialize DAQIRI from the same YAML file passed to app->config(...). This
-    // sets up the NIC, packet memory pools, RX queues, and any reorder/quantize
-    // plan described in the `daqiri` block before DAQIRI-backed operators run.
-    auto status = daqiri::daqiri_init(config_path_.string());
-    if (status != daqiri::Status::SUCCESS) {
-      throw std::runtime_error("DAQIRI initialization failed");
-    }
-
-    // Drive the graph with a multithreaded scheduler. High-bandwidth DAQIRI
-    // pipelines must overlap IO with processing: the RX source operator has to keep
-    // polling the NIC while downstream operators work on earlier batches. A
-    // single-threaded (greedy) scheduler would serialize them. Size the worker
-    // count to the number of operators that can run at once / available cores.
-    scheduler(make_scheduler<holoscan::MultiThreadScheduler>(
-        "multithread", from_config("scheduler")));
-
-    // Source operator: polls DAQIRI for completed reordered+quantized batches. Its
-    // parameters come from the `daqiri_rx` block of the YAML below.
-    auto rx = make_operator<DaqiriRxOp>("daqiri_rx", from_config("daqiri_rx"));
-    // Downstream operator that consumes the emitted tensors.
-    auto sink = make_operator<TensorSinkOp>("tensor_sink");
-
-    // Connect rx's "out" port to sink's "in" port, forming a two-node graph.
-    add_flow(rx, sink, {{"out", "in"}});
-  }
-
- private:
-  std::filesystem::path config_path_;
-};
-
-int main(int argc, char** argv) {
-  // Expect a single argument: the path to the shared YAML config file.
-  if (argc != 2) {
-    return 1;
-  }
-
-  const std::filesystem::path config_path{argv[1]};
-
-  // Build the Holoscan application and hand it the same YAML file. Holoscan reads
-  // its own keys (scheduler, operator parameter blocks) and ignores the `daqiri`
-  // block.
-  auto app = holoscan::make_application<DaqiriHoloscanApp>();
-  app->set_config_path(config_path);
-  app->config(config_path.string());
-  // Runs the operator graph until the application is stopped. See "Running and
-  // stopping" below for how a polling RX source terminates.
-  app->run();
-
-  // Print DAQIRI's RX/TX counters, then tear down the NIC and free packet memory.
-  daqiri::print_stats();
-  daqiri::shutdown();
-  return 0;
-}
+```bash
+export DAQIRI_PREFIX="$PWD/install-holoscan"
+cmake -S . -B build-holoscan -DCMAKE_BUILD_TYPE=Release \
+  -DBUILD_SHARED_LIBS=ON -DDAQIRI_ENGINE=ibverbs -DDAQIRI_BUILD_PYTHON=OFF
+cmake --build build-holoscan -j
+cmake --install build-holoscan --prefix "$DAQIRI_PREFIX"
 ```
 
-The shared YAML file carries HSDK parameters (the `scheduler` block and each
-operator's parameter block) alongside the `daqiri` block passed to
-`daqiri_init(...)`. DAQIRI ignores HSDK-only keys, and HSDK operators read
-their own parameter blocks with `from_config(...)`.
+## Configure DAQIRI
+
+Save this as `rx.yaml`. Set the PCI address to the receive port and choose CPU
+cores available to the receiver. The example uses CUDA device 0 for both
+memory regions. Run with one visible GPU so DAQIRI and Holoscan use the same
+device. The offsets below count from the beginning of the untagged Ethernet
+frame and match the smoke-test sender.
 
 ```yaml
-# Multithreaded scheduler: runs the IO source operator and downstream processing on
-# separate worker threads so ingestion and compute overlap.
-scheduler:
-  worker_thread_number: 4        # size to the operators that can run concurrently
-  stop_on_deadlock: true         # return from run() once the graph goes idle
-  stop_on_deadlock_timeout: 500  # ms to wait before declaring the graph idle
-
 daqiri:
   cfg:
     version: 1
-    stream_type: "raw"
+    stream_type: raw
+    engine: ibverbs
     master_core: 3
     log_level: "info"
     memory_regions:
@@ -169,6 +88,7 @@ daqiri:
           # reorder_gpu. The operator just consumes the finished batch.
           reorder_configs:
             - name: rx_reorder_quantize
+              reorder_engine: sw
               reorder_type: gpu
               memory_region: reorder_gpu
               payload_byte_offset: 64     # header bytes before the payload
@@ -181,305 +101,318 @@ daqiri:
               method:
                 seq_batch_number:
                   sequence_number:        # bits locating the per-packet sequence no.
-                    bit_offset: 128
+                    bit_offset: 336
                     bit_width: 10
                   batch_number:           # bits locating the batch no.
-                    bit_offset: 144
+                    bit_offset: 352
                     bit_width: 2
-
-# Parameters for the Holoscan DAQIRI source adapter, read via from_config("daqiri_rx").
-daqiri_rx:
-  interface_name: rx_port
-  reorder_name: rx_reorder_quantize   # must match a reorder_configs[].name above
 ```
 
-Replace the placeholder PCIe address, CPU cores, flow match fields, and bit-field
-offsets with values for your stream. The DAQIRI reorder plan does the heavy lifting;
-the operator's own parameter block (`daqiri_rx`) is just the interface name and the
-name of the reorder config whose CUDA stream it drives. See the
-[configuration walkthrough](configuration-walkthrough.md) and
-[Configuration YAML Reference](../api-reference/configuration.md) for the full
-reorder/quantize schema.
+Each batch has 256 sequence slots. For the largest configured packet slot,
+the reorder result takes up to `256 × (2048 − 64) × 2 × 4 = 4,063,232` bytes.
+Each packed byte contains two int4 samples and each FP32 result occupies four
+bytes. The same upper bound sizes the Holoscan tensor output. See the
+[configuration reference](../api-reference/configuration.md) for the reorder
+schema.
 
-### Running and stopping
+## Compose, compile, and run
 
-The RX operator is a *source*: it has no input ports, so under the multithreaded
-scheduler its `compute()` is invoked continuously on a worker thread, polling the
-NIC while other workers run downstream operators. With `stop_on_deadlock: true` the
-scheduler returns from `app->run()` once no operator can make progress for
-`stop_on_deadlock_timeout` ms (e.g. the stream ends); `SIGINT` (Ctrl-C) also stops
-it. Either way control returns to `main()` and the teardown prints stats and shuts
-DAQIRI down. To bound a run explicitly, for a smoke test, attach a stop condition
-such as `make_condition<holoscan::CountCondition>(num_batches)` to the operator in
-`compose()`.
+Compose a `holoscan::Graph` by creating operators, binding typed parameters
+with `set_params()`, and connecting typed ports. Each operator declares its
+ports in `setup()` and its timing in `contract()`. The source polls on a clock
+tick. The sink selects the sample that triggered it and skips the activation
+if that sample is missing.
 
-## RX Operator Skeleton
+`holoscan::compile()` checks those declarations and produces an `ExecutionPlan`
+with queue and pool bounds, execution partitions, and CUDA stream assignments.
+Bind the output pool to device 0 in the compile options to match DAQIRI.
+Operators in a partition execute serially. The sample uses a bounded
+`RunSession` so it stops even when the receive queue stays empty. See the
+[Holoscan 4.x migration guide](https://docs.nvidia.com/holoscan/sdk-user-guide/5-0/introduction/migrating-from-4x)
+for the mapping from the earlier runtime.
 
-The source operator resolves the configured DAQIRI interface, binds its CUDA stream
-to the named reorder plan, and on each `compute()` call dequeues one RX burst. When
-the burst is a completed reorder batch, it fences on the burst's CUDA event, reads
-the batch metadata, and emits the reordered+quantized device buffer as a tensor.
+### Tensor ownership and CUDA ordering
+
+DAQIRI owns the packet and reorder buffers. Holoscan owns the preallocated
+tensor pool declared by the source. The source waits on DAQIRI's completion
+event before reading batch metadata, which includes a GPU-produced batch ID.
+It copies into a tensor loan on the Holoscan compute stream and waits for the
+copy before returning the burst to DAQIRI. After the source commits and emits
+the loan, Holoscan orders the sink's access and tracks tensor lifetime for its
+pool. This adapter incurs one device-to-device copy with two explicit host
+waits per batch. See
+[Holoscan tensor pools and stream ordering](https://docs.nvidia.com/holoscan/sdk-user-guide/5-0/data-and-payloads/tensors-in-depth).
+
+Save this as `main.cpp`.
 
 ```cpp
 #include <daqiri/daqiri.h>
 #include <holoscan/holoscan.hpp>
 
-#include <cuda_runtime.h>
-#include <dlpack/dlpack.h>
+#include <cuda_runtime_api.h>
 
+#include <array>
+#include <chrono>
 #include <cstdint>
+#include <exception>
+#include <iostream>
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <string_view>
+#include <thread>
+#include <utility>
 
-// Emits each completed, sequence-ordered, quantized batch from DAQIRI's GPU reorder
-// plan as a Holoscan tensor.
-class DaqiriRxOp : public holoscan::Operator {
+using namespace std::chrono_literals;
+
+constexpr std::uint64_t kMaxBatchBytes = 4063232;
+constexpr DLDataType kFp32{kDLFloat, 32, 1};
+constexpr holoscan::TensorRepresentation kDeviceBatch{
+    .memory_kind = holoscan::MemoryKind::kCudaDevice, .dtype = kFp32, .rank = 2U};
+
+struct RxParams {
+  std::string interface_name = "rx_port";
+};
+
+HOLOSCAN_PARAM_SCHEMA(
+    RxParams, holoscan::param_schema("daqiri.tutorial.RxParams", 1),
+    holoscan::field<&RxParams::interface_name>("interface_name"));
+
+class DaqiriRxOp final : public holoscan::Operator<RxParams> {
  public:
-  // Boilerplate that lets Holoscan construct the operator from the YAML config.
-  HOLOSCAN_OPERATOR_FORWARD_ARGS(DaqiriRxOp)
+  holoscan::Output<holoscan::Tensor> output;
 
-  // Release the CUDA stream created in initialize().
-  ~DaqiriRxOp() override {
-    if (stream_ != nullptr) {
-      cudaStreamDestroy(stream_);
-    }
-  }
-
-  // setup() declares the operator's parameters (read from the `daqiri_rx` block)
-  // and its output port. It runs before initialize().
   void setup(holoscan::OperatorSpec& spec) override {
-    spec.param(interface_name_, "interface_name", "Interface name",
-               "Name of the DAQIRI interface to receive from");
-    spec.param(reorder_name_, "reorder_name", "Reorder config name",
-               "reorder_configs[].name whose CUDA stream this operator drives");
-
-    // Single output port named "out" carrying a map of named tensors.
-    spec.output<holoscan::TensorMap>("out");
+    spec.output(output, "out")
+        .max_emits_per_compute(1U)
+        .produces_tensor(holoscan::TensorOutputSpec{
+            .representation = kDeviceBatch,
+            .bounds = holoscan::tensor_bounds(kMaxBatchBytes),
+            .storage = holoscan::TensorOutputStorage::kRuntimePool,
+        });
   }
 
-  // initialize() runs once after graph composition. DAQIRI was initialized from
-  // the shared YAML in compose(), so here we resolve the interface and attach
-  // our CUDA stream to the reorder plan.
-  void initialize() override {
-    holoscan::Operator::initialize();
+  holoscan::Contract contract() const override {
+    holoscan::Contract result;
+    result.trigger(holoscan::OnClock{.period = 1ms});
+    return result;
+  }
 
-    // Resolve the configured interface name to a DAQIRI port id. A negative id
-    // means the name was not found.
-    port_id_ = daqiri::get_port_id(interface_name_.get());
+  void start() override {
+    port_id_ = daqiri::get_port_id(params().interface_name);
     if (port_id_ < 0) {
       throw std::runtime_error("DAQIRI interface was not found");
     }
-
-    // The GPU reorder+quantize kernel runs on a CUDA stream we own. Binding our
-    // stream to the named reorder plan means every reordered burst we dequeue was
-    // produced on this stream, and its completion event is recorded on it.
-    cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking);
-    if (daqiri::set_reorder_cuda_stream(interface_name_.get(), reorder_name_.get(),
-                                        stream_) != daqiri::Status::SUCCESS) {
-      throw std::runtime_error("set_reorder_cuda_stream failed");
-    }
   }
 
-  // compute() is invoked continuously by the scheduler. Each call drains at most one
-  // burst and, if it is a finished reorder batch, emits it as a tensor.
-  void compute(holoscan::InputContext&,
-               holoscan::OutputContext& op_output,
-               holoscan::ExecutionContext&) override {
-    // Dequeue one RX burst from queue 0. With a reorder plan active, completed
-    // reorder batches are delivered as bursts flagged DAQIRI_BURST_FLAG_REORDERED.
-    daqiri::BurstParams* burst = nullptr;
-    if (daqiri::get_rx_burst(&burst, port_id_, 0) != daqiri::Status::SUCCESS ||
-        burst == nullptr) {
-      return;  // Nothing ready this tick.
+  holoscan::expected<void, holoscan::Error> compute(
+      holoscan::ExecutionContext& context) override {
+    daqiri::BurstParams* received = nullptr;
+    const auto status = daqiri::get_rx_burst(&received, port_id_, 0);
+    if (status == daqiri::Status::NOT_READY) {
+      return {};
     }
-    auto burst_deleter = [](daqiri::BurstParams* owned_burst) {
-      daqiri::free_all_packets_and_burst_rx(owned_burst);
+    if (status != daqiri::Status::SUCCESS || received == nullptr) {
+      return holoscan::make_unexpected(
+          holoscan::Error{holoscan::ErrorCode::kFailure, "DAQIRI RX failed"});
+    }
+    const auto release = [](daqiri::BurstParams* burst) {
+      daqiri::free_all_packets_and_burst_rx(burst);
     };
-    std::unique_ptr<daqiri::BurstParams, decltype(burst_deleter)> burst_guard(
-        burst, burst_deleter);
-
-    // Skip anything that is not a finished reorder batch (e.g. raw passthrough
-    // bursts). The flag lives in the burst header.
-    const bool reordered =
-        (burst->hdr.hdr.burst_flags & daqiri::DAQIRI_BURST_FLAG_REORDERED) != 0U;
-    if (!reordered) {
-      return;
+    std::unique_ptr<daqiri::BurstParams, decltype(release)> burst(received, release);
+    if ((burst->hdr.hdr.burst_flags & daqiri::DAQIRI_BURST_FLAG_REORDERED) == 0U) {
+      return {};
     }
 
-    // The reorder/quantize kernel filled the batch asynchronously on our stream, and the
-    // burst carries the completion event. Fence on it before reading the data.
-    if (burst->event != nullptr) {
-      cudaEventSynchronize(burst->event);
+    if (burst->event == nullptr || cudaEventSynchronize(burst->event) != cudaSuccess) {
+      return holoscan::make_unexpected(
+          holoscan::Error{holoscan::ErrorCode::kFailure, "DAQIRI reorder did not complete"});
     }
 
-    // Batch metadata: how many sequence slots, the per-slot output length, and the
-    // total reordered buffer size.
     daqiri::ReorderBurstInfo info{};
-    if (daqiri::get_reorder_burst_info(burst, &info) != daqiri::Status::SUCCESS) {
-      return;
+    if (daqiri::get_reorder_burst_info(burst.get(), &info) != daqiri::Status::SUCCESS ||
+        info.payload_len % sizeof(float) != 0 || info.aggregate_len == 0 ||
+        info.aggregate_len > kMaxBatchBytes ||
+        info.aggregate_len != std::uint64_t{info.packets_per_batch} * info.payload_len) {
+      return holoscan::make_unexpected(
+          holoscan::Error{holoscan::ErrorCode::kFailure, "Invalid DAQIRI GPU batch"});
     }
 
-    // The reordered + quantized batch is one contiguous *device* buffer, exposed as
-    // "packet 0" of the burst (its length equals info.aggregate_len).
-    void* batch = daqiri::get_packet_ptr(burst, 0);
+    const std::array<std::int64_t, 2> shape{
+        info.packets_per_batch, static_cast<std::int64_t>(info.payload_len / sizeof(float))};
+    auto loan = output.allocate_tensor(holoscan::TensorLoanRequest{.shape = shape, .dtype = kFp32});
+    if (!loan) {
+      return holoscan::make_unexpected(std::move(loan).error());
+    }
 
-    // Wrap that device buffer as a tensor and emit it zero-copy. The tensor takes
-    // ownership of the burst and frees it via the DLPack deleter once downstream is
-    // done, so we do NOT free the burst here.
-    auto tensor = wrap_reorder_output_as_tensor(burst_guard.get(), batch, info);
-    burst_guard.release();  // Tensor's DLPack deleter now owns the burst.
+    const auto stream = context.cuda_stream();
+    auto writer = loan->write(stream);
+    if (!writer) {
+      return holoscan::make_unexpected(std::move(writer).error());
+    }
+    if (cudaMemcpyAsync(writer->data_as<float>(), daqiri::get_packet_ptr(burst.get(), 0),
+                        info.aggregate_len, cudaMemcpyDeviceToDevice, stream.get()) != cudaSuccess ||
+        cudaStreamSynchronize(stream.get()) != cudaSuccess) {
+      return holoscan::make_unexpected(
+          holoscan::Error{holoscan::ErrorCode::kFailure, "DAQIRI tensor copy failed"});
+    }
 
-    holoscan::TensorMap out_message;
-    out_message["rx_tensor"] = tensor;
-    op_output.emit(out_message, "out");
+    burst.reset();
+    auto committed = std::move(*writer).commit();
+    if (!committed) {
+      return holoscan::make_unexpected(std::move(committed).error());
+    }
+    return output.emit(std::move(*loan),
+                       holoscan::EmitOptions{.capture_time = context.activation_time()});
   }
 
  private:
-  // Defined in the Tensor Emission section below.
-  std::shared_ptr<holoscan::Tensor> wrap_reorder_output_as_tensor(
-      daqiri::BurstParams* burst, void* batch,
-      const daqiri::ReorderBurstInfo& info);
-
-  // Parameters populated from the YAML `daqiri_rx` block.
-  holoscan::Parameter<std::string> interface_name_;
-  holoscan::Parameter<std::string> reorder_name_;
-
-  // Runtime state owned by the operator.
-  int port_id_ = -1;               // resolved DAQIRI interface id
-  cudaStream_t stream_ = nullptr;  // stream the reorder/quantize kernel runs on
+  int port_id_ = -1;
 };
-```
 
-Because the DAQIRI reorder plan reorders and quantizes the payloads on the GPU, the
-operator never touches individual packets: it dequeues a burst, checks the
-`DAQIRI_BURST_FLAG_REORDERED` flag, waits on the burst's CUDA event, and reads one
-contiguous output buffer. `daqiri::get_reorder_burst_info(...)` returns the batch
-layout: `packets_per_batch` sequence slots, `payload_len` output bytes per slot, and
-`aggregate_len` total, so the operator can shape the tensor correctly.
+class TensorSinkOp final : public holoscan::Operator<> {
+ public:
+  holoscan::Input<holoscan::Tensor> input;
 
-To process the stream differently (a different reorder layout, a custom
-quantization, or any other per-batch GPU transform), you can add your own CUDA kernel
-instead of (or after) the built-in plan: run it on the operator's stream over the raw
-RX payloads and emit its output buffer the same way. DAQIRI's reorder kernels live in
-`src/kernels.cu` (build with `-DDAQIRI_REORDER_GPU_PROFILE=ON` for CUDA event timing)
-and are a useful starting point.
+  void setup(holoscan::OperatorSpec& spec) override {
+    spec.input(input, "in").expects_tensor(
+        holoscan::TensorInputSpec{.representation = kDeviceBatch});
+  }
 
-### Buffer ownership
+  holoscan::Contract contract() const override {
+    holoscan::Contract result;
+    result.trigger(holoscan::OnAnyInput{})
+        .input(input, holoscan::Exact{})
+        .on_missing(input, holoscan::Skip{});
+    return result;
+  }
 
-The tensor emitted above is a zero-copy view of DAQIRI's `reorder_gpu` buffer, so the
-burst must stay alive until every downstream consumer is finished. That is why the
-burst is freed in the tensor's release callback rather than in `compute()`:
-`daqiri::free_all_packets_and_burst_rx(burst)` returns both the burst metadata and its
-packet buffers to the pool. Freeing only the burst metadata, or freeing in `compute()`
-while a downstream operator still reads the tensor, leads to drops or use-after-free.
-See [RX Step 3 - Free buffers](../api-reference/cpp.md#rx-step-3-free-buffers) for the
-full cleanup API.
+  holoscan::expected<void, holoscan::Error> compute(holoscan::ExecutionContext&) override {
+    auto sample = input.receive();
+    if (!sample) {
+      return holoscan::make_unexpected(std::move(sample).error());
+    }
+    const auto shape = sample->data.shape();
+    std::cout << "Received FP32 tensor [" << shape[0] << ", " << shape[1] << "]" << std::endl;
+    return {};
+  }
+};
 
-## Tensor Emission
+int main(int argc, char** argv) try {
+  if (argc != 2) {
+    std::cerr << "Usage: daqiri_holoscan <rx.yaml|--plan-only>\n";
+    return 1;
+  }
 
-The source operator emits a `holoscan::TensorMap` on port `out` with a single entry
-named `rx_tensor`. `holoscan::Tensor` interoperates through
-[DLPack](https://dmlc.github.io/dlpack/latest/), so `wrap_reorder_output_as_tensor`
-describes the reordered device buffer with a `DLManagedTensor` and constructs a tensor
-from it (`DLPack` types come from `dlpack/dlpack.h`, bundled with the HSDK):
+  holoscan::Graph graph{"daqiri-rx"};
+  auto rx = graph.op<DaqiriRxOp>("rx");
+  rx.set_params(RxParams{.interface_name = "rx_port"});
+  auto sink = graph.op<TensorSinkOp>("sink");
+  (void)graph.add_flow(rx->output, sink->input, holoscan::ConnectionOptions{.queue_depth = 4U});
+  graph.set_default_clock(graph.add_clock<holoscan::RealtimeClock>("clock"));
 
-```cpp
-std::shared_ptr<holoscan::Tensor> DaqiriRxOp::wrap_reorder_output_as_tensor(
-    daqiri::BurstParams* burst, void* batch,
-    const daqiri::ReorderBurstInfo& info) {
-  // Reordered, sequence-ordered, fp32 layout: one row per sequence slot, one column
-  // per payload element. shape must outlive the tensor, so the DLManagedTensor owns
-  // it and the deleter frees it.
-  auto shape = std::make_unique<int64_t[]>(2);
-  shape[0] = info.packets_per_batch;            // number of sequence slots in the batch
-  shape[1] = info.payload_len / sizeof(float);  // fp32 elements per slot
+  holoscan::CompileOptions options;
+  options.deployment.bind_tensor_output_device(holoscan::TensorOutputDevicePlacement{
+      .operator_path = "rx",
+      .output_port = "out",
+      .device = holoscan::DeviceId{0},
+  });
+  const auto plan = holoscan::compile(graph, std::move(options));
+  holoscan::log_diagnostics(plan);
+  if (!plan.ok()) {
+    return 1;
+  }
+  if (std::string_view{argv[1]} == "--plan-only") {
+    std::cout << "DAQIRI RX plan admitted\n";
+    return 0;
+  }
 
-  auto dl = std::make_unique<DLManagedTensor>();
-  dl->dl_tensor.data = batch;                        // DAQIRI-owned device buffer (reorder_gpu)
-  dl->dl_tensor.device = DLDevice{kDLCUDA, 0};       // device memory, GPU 0
-  // The DLPack device ordinal must match the DAQIRI memory-region affinity.
-  dl->dl_tensor.ndim = 2;
-  dl->dl_tensor.dtype = DLDataType{kDLFloat, 32, 1}; // matches output_type: fp32
-  dl->dl_tensor.shape = shape.get();
-  dl->dl_tensor.strides = nullptr;                   // row-major / contiguous
-  dl->dl_tensor.byte_offset = 0;
+  if (daqiri::daqiri_init(std::string{argv[1]}) != daqiri::Status::SUCCESS) {
+    throw std::runtime_error("DAQIRI initialization failed");
+  }
+  struct DaqiriRun {
+    ~DaqiriRun() { daqiri::shutdown(); }
+  } daqiri_run;
 
-  // The deleter is the ownership hook: it runs when the last downstream consumer
-  // drops the tensor. Because the tensor is a zero-copy view of DAQIRI's buffer, this
-  // is where the burst (and its packet buffers) is returned to DAQIRI.
-  dl->manager_ctx = burst;
-  dl->deleter = [](DLManagedTensor* self) {
-    daqiri::free_all_packets_and_burst_rx(
-        static_cast<daqiri::BurstParams*>(self->manager_ctx));
-    delete[] self->dl_tensor.shape;
-    delete self;
-  };
+  auto session = holoscan::run_async(plan);
+  std::this_thread::sleep_for(15s);
+  session.request_stop();
+  session.wait();
+  daqiri::print_stats();
 
-  auto tensor = std::make_shared<holoscan::Tensor>(dl.get());
-  // Tensor construction succeeded. Its DLPack deleter now owns dl and shape.
-  shape.release();
-  dl.release();
-  return tensor;
+  return session.termination() == holoscan::RunTermination::kStopped ? 0 : 1;
+} catch (const std::exception& error) {
+  std::cerr << error.what() << '\n';
+  return 1;
 }
 ```
 
-Downstream operators receive an fp32 `[packets_per_batch, elements_per_packet]` tensor
-on the GPU, ready for inference or further processing with no host copy. The exact
-DLPack and tensor-construction details track the HSDK version. A complete,
-build-tested implementation lives in the Holohub example (see [References](#references)).
+`--plan-only` checks graph admission before acquiring the NIC or allocating
+runtime buffers. In a live run, the session joins and releases its resources
+before DAQIRI shuts down.
 
-## Sink Operator Skeleton
+## Build and verify
 
-A downstream sink receives the same `TensorMap` and can log, forward, or pass the
-tensor into additional processing operators.
+In the same directory as `main.cpp` and `rx.yaml`, save this as
+`CMakeLists.txt`.
 
-```cpp
-#include <holoscan/holoscan.hpp>
+```cmake
+cmake_minimum_required(VERSION 4.0)
+project(daqiri_holoscan LANGUAGES CXX)
 
-class TensorSinkOp : public holoscan::Operator {
- public:
-  // Boilerplate that lets Holoscan construct the operator from the YAML config.
-  HOLOSCAN_OPERATOR_FORWARD_ARGS(TensorSinkOp)
+find_package(holoscan 5.0.0 EXACT CONFIG REQUIRED)
+find_package(daqiri CONFIG REQUIRED)
 
-  // Declare a single input port named "in"; it must match the downstream end of the
-  // add_flow(rx, sink, {{"out", "in"}}) edge created in compose().
-  void setup(holoscan::OperatorSpec& spec) override {
-    spec.input<holoscan::TensorMap>("in");
-  }
-
-  void compute(holoscan::InputContext& op_input,
-               holoscan::OutputContext&,
-               holoscan::ExecutionContext&) override {
-    // Try to receive a message from the upstream operator. Empty means no data is
-    // available on this tick.
-    auto maybe_message = op_input.receive<holoscan::TensorMap>("in");
-    if (!maybe_message) {
-      return;
-    }
-
-    // Look up the named tensor the RX operator emitted ("rx_tensor"). A real sink
-    // would run inference or further processing here instead of just logging.
-    const auto& tensor_map = maybe_message.value();
-    auto it = tensor_map.find("rx_tensor");
-    if (it == tensor_map.end()) {
-      return;  // The expected tensor was not present in the map.
-    }
-
-    const auto& tensor = it->second;
-    HOLOSCAN_LOG_INFO("Received rx_tensor at {}", static_cast<const void*>(tensor.get()));
-  }
-};
+add_executable(daqiri_holoscan main.cpp)
+target_link_libraries(daqiri_holoscan PRIVATE holoscan::core daqiri::daqiri CUDA::cudart)
 ```
 
-## References
+```bash
+cmake -S . -B build -DCMAKE_PREFIX_PATH="$DAQIRI_PREFIX"
+cmake --build build -j
+./build/daqiri_holoscan --plan-only
+"$DAQIRI_PREFIX/bin/daqiri_config_validate" rx.yaml
+```
 
-- The standalone `daqiri_bench_raw_reorder_quantize` benchmark
-  (`examples/raw_reorder_quantize_bench.cpp`, config
-  `daqiri_bench_raw_tx_rx_reorder_quantize_seq_batch.yaml`) exercises the same
-  reorder/quantize path outside HSDK, a good way to validate the DAQIRI config
-  first. See [Raw Ethernet Benchmarking](../benchmarks/raw_benchmarking.md).
-- The landed Holohub reference app is
-  [`applications/daqiri_raw_ethernet_bench`](https://github.com/nvidia-holoscan/holohub/tree/main/applications/daqiri_raw_ethernet_bench).
-  The merge history is in [Holohub PR #1553](https://github.com/nvidia-holoscan/holohub/pull/1553).
-- DAQIRI [configuration walkthrough](configuration-walkthrough.md) and [C++ API Usage](../api-reference/cpp.md) cover the DAQIRI-side configuration, packet access, and cleanup calls.
+The C++ build, graph admission, and YAML validation were verified with
+Holoscan SDK 5.0.0 on arm64. Expect `DAQIRI RX plan admitted` and successful
+YAML validation.
+
+Start the receiver with the privileges required for raw ibverbs access and
+memory registration.
+
+```bash
+sudo ./build/daqiri_holoscan rx.yaml
+```
+
+During the 15-second run, send frames from the connected peer. Save the
+following as `send.py` on the peer with [Scapy](https://scapy.readthedocs.io/)
+installed.
+
+```python
+import sys
+import time
+
+from scapy.all import Ether, IP, UDP, sendp
+
+interface, rx_mac = sys.argv[1:]
+for cycle in range(16):
+    batch = cycle % 4
+    frames = []
+    for slot in reversed(range(256)):
+        sequence = batch * 256 + slot
+        # Ethernet + IPv4 + UDP occupies 42 bytes without VLAN tags or IP options.
+        # The 22-byte application header places the int4 payload at frame byte 64.
+        header = (sequence << 6).to_bytes(2, "big") + bytes([batch << 6]) + bytes(19)
+        frames.append(
+            Ether(dst=rx_mac) / IP(src="192.0.2.1", dst="192.0.2.2")
+            / UDP(sport=5000, dport=5000) / (header + bytes([0x11]) * 256)
+        )
+    sendp(frames, iface=interface, verbose=False)
+    time.sleep(0.1)
+```
+
+Run `sudo python3 send.py <tx-interface> <rx-mac>` on the peer. The sender
+reverses the packet order within each batch to exercise sequence-based placement.
+Verify that the receiver prints `Received FP32 tensor [256, 512]`, reports RX
+activity in the DAQIRI counters, and exits successfully.
