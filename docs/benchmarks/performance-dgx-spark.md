@@ -47,7 +47,7 @@ is the average of three independent samples.
 
 | Stream / Protocol | Message size | Receive setup | Delivered <span class="unit">Gbps</span> |
 | ----------------- | -----------: | ------------- | -------------: |
-| Raw Ethernet / GPUDirect (DPDK) | 8 KB | 1 queue/link | 197.2 |
+| Raw Ethernet / GPUDirect (ibverbs) | 8000 B payload | 1 RX queue/link | 199.0 |
 | Socket / RoCE (RC SEND) | 8 MB | 1 RX queue/link | **194.5 ±0.1** |
 | Socket / TCP | 1 MiB | 4 RX cores/link | 174 ±1 |
 | Socket / UDP (paced) | 8 KB | 4 pairs/link; 8 pinned CPUs/link | 96 |
@@ -219,9 +219,7 @@ application cores per queue pair.
 
 | Engine | Queue pairs per port | Frame (B) | MRRS (B) | Combined wire (Gbps) | Combined app (Gbps) |
 | ------ | -------------------: | --------: | -------: | -------------------: | ------------------: |
-| DPDK | 1 | 4160 | 512 | 162.4 | 160.5 |
 | ibverbs | 1 | 4160 | 512 | 164.0 | 162.3 |
-| DPDK | 1 | 4160 | 4096 | 184.6 | 182.3 |
 | ibverbs | 1 | 8064 | 4096 | 198.5 | 196.1 |
 | ibverbs | 2 | 4096 | 4096 | 205.4 | 202.6 |
 | ibverbs | 2 | 8192 | 4096 | **205.8** | **203.1** |
@@ -250,17 +248,17 @@ and [`daqiri_bench_raw_tx_rx.yaml`](https://github.com/NVIDIA/daqiri/blob/main/e
 
 #### Unidirectional raw Ethernet throughput
 
-Both engines used one queue per direction, indirect polling, and GPU-accessible
+Raw ibverbs used one queue per direction, indirect polling, and GPU-accessible
 `host_pinned` buffers. The TX and RX pollers and application threads ran on
 separate CPU cores. Perftest warned that these cores were outside the kernel
 isolation mask. Both test ports had Ethernet pause enabled and their PCIe
 functions reported a 512 B maximum read request size.
 
-| Frame (B) | DPDK wire (Gbps) | DPDK app (Gbps) | ibverbs wire (Gbps) | ibverbs app (Gbps) |
-| --------: | ---------------: | --------------: | ------------------: | -----------------: |
-| 8064 | 103.2 | 102.0 | 90.9 | 89.9 |
-| 4160 | 108.0 | 106.8 | 106.9 | 105.7 |
-| 1088 | 106.1 | 104.6 | 107.0 | 105.5 |
+| Frame (B) | Wire (Gbps) | App (Gbps) |
+| --------: | ----------: | ---------: |
+| 8064 | 90.9 | 89.9 |
+| 4160 | 106.9 | 105.7 |
+| 1088 | 107.0 | 105.5 |
 
 In every raw case, the application receive count plus the separately reported
 drain count matched the submitted frame count. The wire rates use 11 samples
@@ -313,8 +311,8 @@ measurements.
 | Host software | Ubuntu 24.04.4 LTS; Linux 6.17.0-1014-nvidia |
 | GPU software | NVIDIA driver 580.142; CUDA Toolkit 13.1.0 in the benchmark container |
 | DAQIRI build | Release; `DAQIRI_ENGINE="dpdk ibverbs"` |
-| CPU placement | Dedicated isolated CPU placement for raw/RDMA pollers and workers. Socket worker and I/O-thread placement is stated with each scaling result. |
-| Transport setup | Raw/DPDK uses the physical ports directly; sockets and RoCE use a network-namespace wire loopback |
+| CPU placement | Dedicated isolated CPUs for RDMA pollers and workers. Socket worker and I/O-thread placement is stated with each scaling result. |
+| Transport setup | Sockets and RoCE use a network-namespace wire loopback |
 
 These I/O-only diagnostics isolate polling, batching, queue, and CPU-placement
 effects. They are not cross-host performance claims.
@@ -323,40 +321,9 @@ effects. They are not cross-host performance claims.
 
 | Stream / Protocol | Message size | Receive setup | Delivered <span class="unit">Gbps</span> |
 | ----------------- | -----------: | ------------- | -----------------------------------------: |
-| Raw Ethernet / GPUDirect (DPDK) | 8 KB | 1 RX queue | **98.7** |
 | Socket / RoCE | 8 KB | one receive queue, TX depth 512 | **96.4 ±0.1** |
 | Socket / TCP | 1 MiB | 4 RX workers | **97.7 ±0.2** |
 | Socket / UDP | 8 KiB | 4 RX workers | **64.7 ±0.7** |
-
-#### Raw Ethernet / GPUDirect throughput by payload size
-
-| Payload | App <span class="unit">Gbps</span> |
-| ------- | -----------------------------------: |
-| 8000 B | **98.7** |
-| 4096 B | 98.5 |
-| 1024 B | 97.1 |
-
-##### Paced small-packet throughput
-
-| Payload | Offered rate | App <span class="unit">Gbps</span> |
-| ------- | -----------: | -----------------------------------: |
-| 256 B | 50 Gbps | **46.1 ±0.1** |
-| 64 B  | 24.5 Gbps | **20.1 ±0.1** |
-
-Unpaced 256 B and 64 B transmission overruns the receive buffer. The paced rows
-are the highest offered rates with no reported DPDK hardware-buffer discards.
-
-##### CPU utilization at 8 KB
-
-Batch size is 10,240 and transmission is unpaced.
-
-| Core            | Busy% | Note                            |
-| --------------- | ----: | ------------------------------- |
-| Master          |  3.7% | Orchestration only, mostly idle |
-| TX queue poller |  ~92% | Poll-mode busy-spin             |
-| RX queue poller |  ~92% | Poll-mode busy-spin             |
-
-The GPU is a DMA target in this test (SM and memory-controller utilization ~0%).
 
 #### RoCE RC SEND throughput by message size
 
