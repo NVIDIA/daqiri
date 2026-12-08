@@ -152,6 +152,9 @@ runtime binding.
     `local`. The RDMA engine also enables local-write registration permission
     whenever `rdma_write` is selected. See
     [RDMA reads and writes](cpp.md#rdma-reads-and-writes).
+- **`zero_init`** requests a one-time zero fill during allocation of a DAQIRI-owned
+  `device` region. It defaults to `false`. DAQIRI completes initialization before
+  handing the buffers to the data path.
 - **`num_bufs`**: Number of buffers in this region. Higher values give more processing
   headroom but consume more memory (GPU BAR1 for `device`). Too low risks dropped packets
   on RX or a TX stall. For socket TCP and UDP RX queues, the smallest `num_bufs` among the
@@ -260,13 +263,13 @@ Socket-style streams use a `socket_config` block for endpoint role and addressin
 Endpoint addresses are URI strings. Supported schemes are `tcp://`, `udp://`, and
 `roce://` (`rdma://` is still accepted as a legacy alias).
 
-- **`socket_config.mode`**: Connection role.
+- **`socket_config.mode`**: Connection role or runtime socket profile.
   - type: `string`
-  - values: `client`, `server`
+  - values: `client`, `server`, `deferred`
 - **`socket_config.local_addr`**: Local bind endpoint, for example
   `tcp://127.0.0.1:6001`, `roce://10.100.3.1:4096`, or
   `roce://10.100.1.1` for a RoCE client whose source port is chosen by RDMA CM.
-  Required for server mode and RoCE client mode.
+  Required for server mode, deferred mode, and RoCE client mode.
 - **`socket_config.remote_addr`**: Remote peer endpoint, for example
   `udp://10.250.0.2:5021`. Required for TCP/UDP client mode. RoCE clients choose
   the peer in application code (for example by calling `rdma_connect_to_server`),
@@ -282,6 +285,35 @@ Linux TCP/UDP socket options are intentionally not configured in YAML. Apply the
 after connection setup with `socket_setsockopt(conn_id, level, optname, optval,
 optlen)`, using the numeric constants from the target system headers. The API is
 not supported for `roce://` endpoints.
+
+Use `mode: deferred` with a portless `local_addr` such as `udp://127.0.0.1` or
+`tcp://0.0.0.0` to initialize a profile without opening a socket. An application
+can open multiple sockets from one deferred profile and supply each local port
+at runtime. The profile's address is the default bind address. Each UDP socket
+or TCP connection gets its own bounded RX backlog using the profile's queue
+settings. UDP sockets opened with `socket_bind_udp()` use the profile's optional
+`remote_addr`. Use `socket_connect_udp()` to choose a peer for an individual
+runtime socket.
+See [Runtime TCP and UDP sockets](cpp.md#runtime-tcp-and-udp-sockets).
+
+```yaml
+daqiri:
+  cfg:
+    version: 1
+    stream_type: socket
+    master_core: -1
+    memory_regions:
+      - {name: DATA, kind: host, affinity: 0, num_bufs: 128, buf_size: 2048}
+    interfaces:
+      - name: runtime
+        address: 127.0.0.1
+        socket_config:
+          mode: deferred
+          local_addr: udp://127.0.0.1
+        rx:
+          queues:
+            - {name: RX, id: 0, cpu_core: -1, batch_size: 1, memory_regions: [DATA]}
+```
 
 For compatibility, a UDP server without `remote_addr` operates in a
 single-active-peer mode: each received datagram replaces the endpoint's current
@@ -347,8 +379,8 @@ TX queues on that interface are already in use.
   - type: `string`
 - **`batch_size`**: Maximum number of packets per batch passed to the application. Larger values
   increase throughput, and smaller values reduce latency. For `udp://` socket endpoints, one
-  `recvmmsg()` call returns up to this many datagrams; valid values are 1-32. UDP servers without
-  a configured `remote_addr` are limited to one datagram per burst. Required in indirect mode and
+  `recvmmsg()` call returns up to this many datagrams; valid values are 1-32. UDP sockets that learn
+  their reply peer are limited to one datagram per burst. Required in indirect mode and
   forbidden in direct mode. A raw ibverbs direct poll returns the packets currently ready,
   up to 256, without waiting; RDMA returns one connection completion per successful call.
   - type: `integer`

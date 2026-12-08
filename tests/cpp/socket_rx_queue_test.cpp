@@ -15,11 +15,13 @@
  * limitations under the License.
  */
 
+#include <arpa/inet.h>
 #include <atomic>
 #include <chrono>
 #include <future>
 #include <iostream>
 #include <memory>
+#include <poll.h>
 #include <sched.h>
 #include <sys/socket.h>
 #include <thread>
@@ -34,6 +36,34 @@ namespace daqiri {
 
 class SocketEngineQueueTestPeer {
  public:
+  static bool finish_runtime_tcp_send(uintptr_t id) {
+    auto& engine = static_cast<SocketEngine&>(EngineFactory::get_active_engine());
+    const auto socket = engine.find_runtime_socket(id);
+    return socket && socket->tcp && ::shutdown(socket->fd, SHUT_WR) == 0;
+  }
+
+  static bool runtime_tcp_has_queued_data_at_eof(uintptr_t id) {
+    auto& engine = static_cast<SocketEngine&>(EngineFactory::get_active_engine());
+    const auto socket = engine.find_runtime_socket(id);
+    if (!socket || !socket->tcp) {
+      return false;
+    }
+    const auto& queue = socket->tcp->rx_queue;
+    std::lock_guard<std::mutex> lock(queue->mutex);
+    return queue->end_of_stream && queue->queued_packets != 0;
+  }
+
+  static bool runtime_udp_queue_full(uintptr_t id) {
+    auto& engine = static_cast<SocketEngine&>(EngineFactory::get_active_engine());
+    const auto socket = engine.find_runtime_socket(id);
+    if (!socket || !socket->udp) {
+      return false;
+    }
+    const auto& queue = socket->udp->rx_queue_state;
+    std::lock_guard<std::mutex> lock(queue->mutex);
+    return queue->queued_packets == queue->max_packets;
+  }
+
   static bool roce_tx_timestamps() {
 #if DAQIRI_ENGINE_RDMA
     class TimestampRdmaEngine : public RdmaEngine {
@@ -355,6 +385,237 @@ class SocketEngineQueueTestPeer {
 
 }  // namespace daqiri
 
+namespace {
+
+using namespace daqiri;
+using namespace std::chrono_literals;
+
+std::string deferred_config(const char* scheme) {
+  return std::string(R"yaml(daqiri:
+  cfg:
+    version: 1
+    stream_type: socket
+    master_core: -1
+    memory_regions:
+      - {name: DATA, kind: host, affinity: 0, num_bufs: 1, buf_size: 2048}
+    interfaces:
+      - name: runtime
+        address: 127.0.0.1
+        socket_config:
+          mode: deferred
+          local_addr: )yaml") +
+         scheme + R"yaml(://127.0.0.1
+        rx:
+          queues:
+            - {name: RX, id: 0, cpu_core: -1, batch_size: 1, memory_regions: [DATA]}
+)yaml";
+}
+
+template <typename Predicate>
+bool wait_until(Predicate ready) {
+  const auto deadline = std::chrono::steady_clock::now() + 2s;
+  do {
+    if (ready()) {
+      return true;
+    }
+    std::this_thread::sleep_for(1ms);
+  } while (std::chrono::steady_clock::now() < deadline);
+  return false;
+}
+
+bool send_byte(uintptr_t conn_id, char value) {
+  auto* burst = create_tx_burst_params();
+  set_num_packets(burst, 1);
+  set_connection_id(burst, conn_id);
+  if (get_tx_packet_burst(burst) != Status::SUCCESS) {
+    free_tx_burst(burst);
+    return false;
+  }
+  *static_cast<char*>(get_packet_ptr(burst, 0)) = value;
+  set_packet_lengths(burst, 0, {1});
+  return send_tx_burst(burst) == Status::SUCCESS;
+}
+
+void free_received(BurstParams* burst) {
+  free_all_packets_and_burst_rx(burst);
+}
+
+using ReceivedBurst = std::unique_ptr<BurstParams, decltype(&free_received)>;
+
+ReceivedBurst receive_burst(uintptr_t conn_id) {
+  BurstParams* burst = nullptr;
+  wait_until([&] { return get_rx_burst(&burst, conn_id, false) == Status::SUCCESS; });
+  return ReceivedBurst(burst, &free_received);
+}
+
+bool contains_byte(const ReceivedBurst& burst, uintptr_t conn_id, char value) {
+  return burst && get_connection_id(burst.get()) == conn_id &&
+         get_packet_length(burst.get(), 0) == 1 &&
+         *static_cast<const char*>(get_packet_ptr(burst.get(), 0)) == value;
+}
+
+struct ShutdownOnExit {
+  ~ShutdownOnExit() {
+    daqiri::shutdown();
+  }
+};
+
+bool runtime_udp_lifecycle() {
+  if (daqiri_init_from_yaml_string(deferred_config("udp")) != Status::SUCCESS) {
+    return false;
+  }
+  const ShutdownOnExit cleanup;
+  uintptr_t first = 0, second = 0, other = 0;
+  uint16_t first_port = 0, second_port = 0, other_port = 0;
+  if (socket_bind_udp("", 0, &first, &first_port) != Status::SUCCESS ||
+      socket_bind_udp("", 0, &second, &second_port) != Status::SUCCESS || first_port == 0 ||
+      second_port == 0 || first_port == second_port ||
+      socket_bind_udp("", first_port, &other, &other_port) != Status::RESOURCE_IN_USE ||
+      other != 0 || other_port != 0) {
+    return false;
+  }
+
+  struct PeerSocket {
+    int fd = ::socket(AF_INET, SOCK_DGRAM, 0);
+    ~PeerSocket() {
+      if (fd >= 0) ::close(fd);
+    }
+    bool send_to(uint16_t port, char value) const {
+      sockaddr_in address{};
+      address.sin_family = AF_INET;
+      address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+      address.sin_port = htons(port);
+      return ::sendto(fd, &value, 1, 0, reinterpret_cast<sockaddr*>(&address), sizeof(address)) ==
+             1;
+    }
+  } peer;
+  if (peer.fd < 0 || !peer.send_to(first_port, 'a')) {
+    return false;
+  }
+  auto held = receive_burst(first);
+  if (!contains_byte(held, first, 'a') || !send_byte(first, 'b')) {
+    return false;
+  }
+  pollfd poll_peer{peer.fd, POLLIN, 0};
+  char reply = 0;
+  if (::poll(&poll_peer, 1, 2000) != 1 || ::recv(peer.fd, &reply, 1, MSG_DONTWAIT) != 1 ||
+      reply != 'b') {
+    return false;
+  }
+
+  if (!peer.send_to(first_port, 'c') ||
+      !wait_until([&] { return SocketEngineQueueTestPeer::runtime_udp_queue_full(first); }) ||
+      socket_close(first) != Status::SUCCESS || !contains_byte(held, first, 'a') ||
+      socket_close(first) != Status::INVALID_PARAMETER ||
+      socket_bind_udp("", first_port, &other, &other_port) != Status::SUCCESS ||
+      other_port != first_port || other == first || send_byte(first, 'x') ||
+      !peer.send_to(second_port, 'd') || !peer.send_to(other_port, 'e')) {
+    return false;
+  }
+
+  return contains_byte(receive_burst(second), second, 'd') &&
+         contains_byte(receive_burst(other), other, 'e') &&
+         socket_close(second) == Status::SUCCESS && socket_close(other) == Status::SUCCESS;
+}
+
+bool runtime_udp_connect() {
+  if (daqiri_init_from_yaml_string(deferred_config("udp")) != Status::SUCCESS) {
+    return false;
+  }
+  const ShutdownOnExit cleanup;
+  uintptr_t receiver = 0, connected = 0, unrelated = 0;
+  uint16_t receiver_port = 0, connected_port = 0, unrelated_port = 0;
+  if (socket_connect_udp("127.0.0.1", 0, "", 0, &connected, &connected_port) !=
+          Status::INVALID_PARAMETER ||
+      connected != 0 || connected_port != 0 ||
+      socket_bind_udp("", 0, &receiver, &receiver_port) != Status::SUCCESS ||
+      socket_connect_udp("127.0.0.1", receiver_port, "", 0, &connected, &connected_port) !=
+          Status::SUCCESS ||
+      socket_connect_udp("127.0.0.1", connected_port, "", 0, &unrelated, &unrelated_port) !=
+          Status::SUCCESS) {
+    return false;
+  }
+
+  // The connected socket can send before receiving, and Linux filters other peers.
+  return send_byte(connected, 'a') && contains_byte(receive_burst(receiver), receiver, 'a') &&
+         send_byte(unrelated, 'x') && send_byte(receiver, 'b') &&
+         contains_byte(receive_burst(connected), connected, 'b') &&
+         socket_close(unrelated) == Status::SUCCESS && socket_close(connected) == Status::SUCCESS &&
+         socket_close(receiver) == Status::SUCCESS;
+}
+
+bool runtime_tcp_lifecycle() {
+  if (daqiri_init_from_yaml_string(deferred_config("tcp")) != Status::SUCCESS) {
+    return false;
+  }
+  const ShutdownOnExit cleanup;
+  uintptr_t listener = 0, client = 0, accepted = 0, replacement = 0, source_probe = 0;
+  uint16_t listen_port = 0, source_port = 0, replacement_port = 0, requested_source_port = 0;
+  if (socket_listen_tcp("", 0, &listener, &listen_port) != Status::SUCCESS ||
+      socket_accept_tcp(listener, &accepted) != Status::NOT_READY ||
+      socket_listen_tcp("", listen_port, &replacement, &replacement_port) !=
+          Status::RESOURCE_IN_USE ||
+      socket_listen_tcp("", 0, &source_probe, &requested_source_port) != Status::SUCCESS ||
+      socket_close(source_probe) != Status::SUCCESS ||
+      socket_connect_tcp("127.0.0.1", listen_port, "", requested_source_port, &client,
+                         &source_port) != Status::SUCCESS ||
+      listen_port == 0 || source_port == 0 || source_port != requested_source_port ||
+      !wait_until([&] { return socket_accept_tcp(listener, &accepted) == Status::SUCCESS; }) ||
+      accepted == client || accepted == listener || socket_close(listener) != Status::SUCCESS ||
+      socket_accept_tcp(listener, &replacement) != Status::INVALID_PARAMETER) {
+    return false;
+  }
+
+  if (!send_byte(client, 'a') || !contains_byte(receive_burst(accepted), accepted, 'a') ||
+      !send_byte(accepted, 'b') || !contains_byte(receive_burst(client), client, 'b') ||
+      socket_listen_tcp("", listen_port, &replacement, &replacement_port) != Status::SUCCESS ||
+      replacement == listener || replacement_port != listen_port ||
+      socket_close(client) != Status::SUCCESS || socket_close(accepted) != Status::SUCCESS ||
+      socket_close(replacement) != Status::SUCCESS) {
+    return false;
+  }
+  return socket_connect_tcp("127.0.0.1", listen_port, "", 0, &client, &source_port) ==
+             Status::CONNECT_FAILURE &&
+         client == 0 && source_port == 0;
+}
+
+bool runtime_tcp_receive_eof() {
+  if (daqiri_init_from_yaml_string(deferred_config("tcp")) != Status::SUCCESS) {
+    return false;
+  }
+  const ShutdownOnExit cleanup;
+  uintptr_t listener = 0, client = 0, accepted = 0;
+  uint16_t listen_port = 0, client_port = 0;
+  BurstParams* burst = nullptr;
+  if (socket_listen_tcp("", 0, &listener, &listen_port) != Status::SUCCESS ||
+      socket_connect_tcp("127.0.0.1", listen_port, "", 0, &client, &client_port) !=
+          Status::SUCCESS ||
+      !wait_until([&] { return socket_accept_tcp(listener, &accepted) == Status::SUCCESS; }) ||
+      get_rx_burst(&burst, accepted, false) != Status::NULL_PTR || burst != nullptr ||
+      !send_byte(client, 'a') || !SocketEngineQueueTestPeer::finish_runtime_tcp_send(client) ||
+      !wait_until([&] {
+        return SocketEngineQueueTestPeer::runtime_tcp_has_queued_data_at_eof(accepted);
+      })) {
+    return false;
+  }
+
+  // The profile queue has no receive backlog for this runtime connection.
+  uint16_t profile_port = 0, profile_queue = 0;
+  if (socket_get_port_queue(accepted, &profile_port, &profile_queue) != Status::SUCCESS ||
+      get_rx_burst(&burst, profile_port, profile_queue) != Status::NULL_PTR || burst != nullptr ||
+      !contains_byte(receive_burst(accepted), accepted, 'a')) {
+    return false;
+  }
+
+  return get_rx_burst(&burst, accepted, false) == Status::END_OF_STREAM && burst == nullptr &&
+         get_rx_burst(&burst, accepted, false) == Status::END_OF_STREAM && burst == nullptr &&
+         send_byte(accepted, 'b') && contains_byte(receive_burst(client), client, 'b') &&
+         socket_close(accepted) == Status::SUCCESS && socket_close(client) == Status::SUCCESS &&
+         socket_close(listener) == Status::SUCCESS;
+}
+
+}  // namespace
+
 int main() {
   if (!daqiri::SocketEngineQueueTestPeer::roce_tx_timestamps()) {
     std::cerr << "RoCE socket engine did not delegate TX timestamps to RDMA\n";
@@ -406,6 +667,22 @@ int main() {
   }
   if (!daqiri::SocketEngineQueueTestPeer::udp_queue_is_bounded_by_packet_capacity()) {
     std::cerr << "UDP RX queue exceeded its packet capacity\n";
+    return 1;
+  }
+  if (!runtime_udp_lifecycle()) {
+    std::cerr << "Runtime UDP bind, traffic, close, or rebind failed\n";
+    return 1;
+  }
+  if (!runtime_udp_connect()) {
+    std::cerr << "Runtime UDP connect or peer filtering failed\n";
+    return 1;
+  }
+  if (!runtime_tcp_lifecycle()) {
+    std::cerr << "Runtime TCP bind, accept, traffic, or listener close failed\n";
+    return 1;
+  }
+  if (!runtime_tcp_receive_eof()) {
+    std::cerr << "Runtime TCP EOF did not follow queued data or preserve replies\n";
     return 1;
   }
   return 0;

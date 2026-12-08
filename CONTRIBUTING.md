@@ -45,10 +45,14 @@ find samples components -iname *.h -o -iname *.c -o -iname *.cpp -o -iname *.hpp
 - Write commit titles using imperative mood and [these rules](https://chris.beams.io/posts/git-commit/), and reference the Issue number corresponding to the PR. Following is the recommended format for commit texts:
 
 ```
-#<Issue Number> - <Commit Title>
+[#<Issue Number>] - <Commit Title>
 
 <Commit Body>
 ```
+
+Enclose the issue reference in square brackets so Git does not treat the title as
+a comment when composing or amending a commit in an editor with the default
+comment character (`#`).
 
 - Ensure that the build log is clean, meaning no warnings or errors should be present.
 
@@ -136,7 +140,7 @@ Every pull request to `NVIDIA/daqiri` is reviewed automatically by [Greptile](ht
 What Greptile is configured to flag (non-exhaustive — see `.greptile/config.json` and `.greptile/rules.md` for the full list):
 
 - Commits missing a `Signed-off-by:` trailer (DCO).
-- Commit titles that do not follow `#<Issue Number> - <Title>`.
+- Commit titles that do not follow `[#<Issue Number>] - <Title>`.
 - C/C++/CUDA changes that are not `clang-format` clean against the repo's `.clang-format`.
 - Code paths that allocate a `BurstParams` (`get_rx_burst`, `get_tx_burst`, `create_*_burst_params`) but miss a matching free on some exit path — this drains the mempool and causes silent NIC drops.
 - New engine logic that branches on engine type or reaches into engine-specific structs from `src/common*` instead of going through the `daqiri::Engine` virtual interface.
@@ -160,7 +164,7 @@ If you are adding a new project-wide convention, please update `.greptile/rules.
 
 * To sign off on a commit you simply use the `--signoff` (or `-s`) option when committing your changes:
 ```bash
-$ git commit -s -m "Add cool feature."
+$ git commit -s -m "[#42] - Add cool feature"
 ```
 This will append the following to your commit message:
 ```

@@ -6,7 +6,7 @@
     },
     {
       "path": "CONTRIBUTING.md",
-      "description": "Project contribution rules: mandatory local PR checks, clang-format, DCO sign-off, '#<Issue Number> - <Title>' commit format, prefer-CMake-over-ifdef policy, narrow PRs, and the fork-and-PR workflow."
+      "description": "Project contribution rules: mandatory local PR checks, clang-format, DCO sign-off, '[#<Issue Number>] - <Title>' commit format, prefer-CMake-over-ifdef policy, narrow PRs, and the fork-and-PR workflow."
     },
     {
       "path": "scripts/check_pr.sh",

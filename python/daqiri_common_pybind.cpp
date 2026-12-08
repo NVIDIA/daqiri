@@ -317,6 +317,8 @@ const char *status_to_string(Status status) {
     return "RESOURCE_IN_USE";
   case Status::ALREADY_EXISTS:
     return "ALREADY_EXISTS";
+  case Status::END_OF_STREAM:
+    return "END_OF_STREAM";
   }
   return "UNKNOWN";
 }
@@ -501,7 +503,8 @@ void bind_enums(py::module_ &m) {
       .value("CONNECT_FAILURE", Status::CONNECT_FAILURE)
       .value("INTERNAL_ERROR", Status::INTERNAL_ERROR)
       .value("RESOURCE_IN_USE", Status::RESOURCE_IN_USE)
-      .value("ALREADY_EXISTS", Status::ALREADY_EXISTS);
+      .value("ALREADY_EXISTS", Status::ALREADY_EXISTS)
+      .value("END_OF_STREAM", Status::END_OF_STREAM);
 
   py::enum_<RDMAOpCode>(m, "RDMAOpCode")
       .value("CONNECT", RDMAOpCode::CONNECT)
@@ -579,6 +582,7 @@ void bind_enums(py::module_ &m) {
   py::enum_<SocketMode>(m, "SocketMode")
       .value("CLIENT", SocketMode::CLIENT)
       .value("SERVER", SocketMode::SERVER)
+      .value("DEFERRED", SocketMode::DEFERRED)
       .value("INVALID", SocketMode::INVALID);
 
   py::enum_<FlowType>(m, "FlowType")
@@ -1606,6 +1610,60 @@ PYBIND11_MODULE(_daqiri, m) {
       "server_addr"_a, "server_port"_a);
   m.def("socket_setsockopt", &socket_setsockopt_from_python, "conn_id"_a,
         "level"_a, "optname"_a, "value"_a);
+
+  m.def(
+      "socket_bind_udp",
+      [](const std::string& local_addr, uint16_t local_port) {
+        uintptr_t conn_id = 0;
+        uint16_t bound_port = 0;
+        const Status status = socket_bind_udp(local_addr, local_port, &conn_id, &bound_port);
+        return py::make_tuple(status, conn_id, bound_port);
+      },
+      "local_addr"_a = "", "local_port"_a = 0);
+  m.def(
+      "socket_connect_udp",
+      [](const std::string& remote_addr, uint16_t remote_port, const std::string& local_addr,
+         uint16_t local_port) {
+        uintptr_t conn_id = 0;
+        uint16_t bound_port = 0;
+        const Status status = socket_connect_udp(remote_addr, remote_port, local_addr, local_port,
+                                                 &conn_id, &bound_port);
+        return py::make_tuple(status, conn_id, bound_port);
+      },
+      "remote_addr"_a, "remote_port"_a, "local_addr"_a = "", "local_port"_a = 0);
+  m.def(
+      "socket_listen_tcp",
+      [](const std::string& local_addr, uint16_t local_port) {
+        uintptr_t listener_id = 0;
+        uint16_t bound_port = 0;
+        const Status status = socket_listen_tcp(local_addr, local_port, &listener_id, &bound_port);
+        return py::make_tuple(status, listener_id, bound_port);
+      },
+      "local_addr"_a = "", "local_port"_a = 0);
+  m.def(
+      "socket_accept_tcp",
+      [](uintptr_t listener_id) {
+        uintptr_t conn_id = 0;
+        const Status status = socket_accept_tcp(listener_id, &conn_id);
+        return py::make_tuple(status, conn_id);
+      },
+      "listener_id"_a);
+  m.def(
+      "socket_connect_tcp",
+      [](const std::string& remote_addr, uint16_t remote_port, const std::string& local_addr,
+         uint16_t local_port) {
+        uintptr_t conn_id = 0;
+        uint16_t bound_port = 0;
+        Status status;
+        {
+          py::gil_scoped_release release;
+          status = socket_connect_tcp(remote_addr, remote_port, local_addr, local_port, &conn_id,
+                                      &bound_port);
+        }
+        return py::make_tuple(status, conn_id, bound_port);
+      },
+      "remote_addr"_a, "remote_port"_a, "local_addr"_a = "", "local_port"_a = 0);
+  m.def("socket_close", &socket_close, "socket_id"_a, py::call_guard<py::gil_scoped_release>());
 
   m.def(
       "rdma_connect_to_server",

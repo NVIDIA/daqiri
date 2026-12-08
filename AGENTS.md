@@ -49,6 +49,9 @@ CUDA architectures default to `80;90` (A100, H100), with `121` (GB10) added when
 
 ## Testing and benchmarks
 
+For CLI-driven bandwidth and latency baselines, follow the
+[perftest agent instructions](examples/perftest/AGENTS.md).
+
 Portable Python unit tests run without configuring or compiling DAQIRI:
 
 ```bash
@@ -81,11 +84,13 @@ Integration and performance verification is done via the benchmark executables i
 | `daqiri_example_dynamic_rx_flow` | `dynamic_rx_flow_example.cpp` | `daqiri_example_dynamic_rx_flow.yaml` — `flow_isolation: true` startup followed by runtime scalar queue steering, multi-queue RSS, and raw-engine decap/pop flow add/delete |
 | `daqiri_example_dynamic_resource` | `dynamic_resource_example.cpp` | Any ibverbs config with at least one RX queue and one single-region TX queue (for example `daqiri_bench_raw_hw_loopback_ibverbs.yaml`) — initializes without RX queues, repeatedly adds/removes the first RX queue's steering flow, and exercises runtime MR and RX/TX queue add/delete |
 | `daqiri_example_named_endpoints` | `named_endpoints_example.cpp` | `daqiri_example_named_endpoints_tx_rx.yaml` — raw ibverbs runtime named endpoints with inline Ethernet/IPv4/UDP headers and one gathered payload segment |
+| `daqiri_example_runtime_udp` | `runtime_udp_example.cpp` | `daqiri_example_runtime_udp.yaml` — Linux loopback UDP exchange with runtime bind, close, and rebind |
 | `daqiri_bench_raw_hds` | `raw_hds_bench.cpp` | `daqiri_bench_raw_tx_rx_hds.yaml` |
 | `daqiri_bench_raw_reorder_seq` | `raw_reorder_seq_bench.cpp` | `daqiri_bench_raw_tx_rx_reorder_seq_1024*.yaml`, `daqiri_bench_raw_rx_reorder_seq_*.yaml` |
 | `daqiri_bench_raw_reorder_quantize` | `raw_reorder_quantize_bench.cpp` | `daqiri_bench_raw_tx_rx_reorder_quantize_seq_batch.yaml` |
 | `daqiri_example_rdma_read_write` | `rdma_read_write_example.cpp` | `daqiri_example_rdma_read_write.yaml` — descriptor exchange, WRITE/READ verification, WRITE_IMM notification, acknowledgment |
 | `daqiri_bench_rdma` | `rdma_bench.cpp` | Canonical example: `daqiri_bench_rdma_tx_rx.yaml`. Generate Spark netns/cross-host client and server roles with `scripts/gen_daqiri_config.py socket-pair --transport roce`. |
+| `daqiri_bench_rdma_latency` | `rdma_latency_bench.cpp` | Paired direct RC SEND ping-pong using role YAML and prepared buffers. See [DAQIRI perftest](docs/benchmarks/perftest.md) for invocation and settings. |
 | `daqiri_bench_socket` | `socket_bench.cpp` | Canonical examples: `daqiri_bench_socket_{udp,tcp}_tx_rx.yaml`. Generate Spark netns/cross-host client and server roles with `scripts/gen_daqiri_config.py socket-pair`. |
 | `daqiri_pool_ring_bench` | `pool_ring_bench.cpp` | none — microbenchmark comparing `daqiri::Ring`/`daqiri::ObjectPool` vs DPDK `rte_ring`/`rte_mempool` (SPSC/MPMC, single/bulk, thread sweep). The `rte_*` comparison arm compiles only in a DPDK-enabled build; takes no YAML/CLI args |
 
@@ -214,7 +219,7 @@ The page scopes and conditional mapping live in `.claude/rules/docs-sync.md`. Th
 
 From `CONTRIBUTING.md`:
 - **DCO sign-off required** — every commit must have `Signed-off-by:` (use `git commit -s`). Unsigned commits will be rejected.
-- Commit titles in imperative mood, prefixed with the GitHub issue number: `#<Issue Number> - <Title>`.
+- Commit titles in imperative mood, prefixed with the GitHub issue number: `[#<Issue Number>] - <Title>`.
 - An issue must exist and be approved before coding.
 - Prefer toggling features via new CMake options (with backward-compatible defaults) rather than wrapping entire files in `#if` guards. Use `#if` only for minor in-file changes.
 - Keep PRs narrowly scoped — one concern per PR, dependencies noted in the description.
