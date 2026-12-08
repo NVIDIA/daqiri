@@ -5,6 +5,11 @@ hide:
 
 # Performance: DGX Spark
 
+Before benchmarking, tune the system using the
+[DGX Spark profile in the System Configuration guide](../tutorials/system_configuration.md#dgx-spark-profile).
+Verify that the PCIe Maximum Read Request Size (MRRS) is 4096 B on both test
+functions before starting DAQIRI perftest.
+
 This report covers DAQIRI receive performance in two configurations.
 [Cross-host measurements](#cross-host-benchmarks) include [I/O throughput](#raw-ethernet-gpudirect-ibverbs-throughput-by-payload-size),
 [I/O with GPU workloads](#two-link-receive-throughput-with-gpu-workloads), and
@@ -179,7 +184,8 @@ The Spark ran Ubuntu 24.04.4 LTS with Linux 6.17.0-1031-nvidia, NIC firmware
 28.51.1002, NVIDIA driver 610.43.02, and CUDA 13.1.80. Both NIC functions
 negotiated PCIe Gen5 x4. The test used jumbo frames and a Release build of
 DAQIRI 2026.11.0 with `DAQIRI_ENGINE="dpdk ibverbs"` at revision
-`130ada2`. Each measurement ran for 12 seconds after 2 seconds of warmup.
+`130ada2`. Both test functions used 4096 B MRRS. Each measurement ran for
+12 seconds after 2 seconds of warmup.
 
 Each of the two QSFP ports can negotiate 200 GbE. In this benchmark, DAQIRI
 uses one PCIe function per port, with the two functions on separate host links.
@@ -209,26 +215,22 @@ Combined wire throughput sums the median `rx_bytes_phy` rates on the two
 ports, counting each direction's traffic once. Combined application throughput
 sums the application receive rates across both ports.
 
-The baseline used host-pinned buffers, a batch of 256, one TX and one RX queue
-on each port, and separate application, TX poller, and RX poller cores. The
-PCIe maximum read request size (MRRS) was 512 B at baseline. A second run
-used the [DGX Spark 4096 B MRRS setting](../tutorials/system_configuration.md#step-3-maximize-the-nics-mrrs-via-a-systemd-unit)
-on the two test functions. The two-queue cases used the same 4096 B MRRS
-setting, with one TX poller and one RX poller per port and separate
-application cores per queue pair.
+The runs used host-pinned buffers, a batch of 256, one TX poller and one
+RX poller per port, and separate application cores per queue pair.
 
-| Engine | Queue pairs per port | Frame (B) | MRRS (B) | Combined wire (Gbps) | Combined app (Gbps) |
-| ------ | -------------------: | --------: | -------: | -------------------: | ------------------: |
-| ibverbs | 1 | 4160 | 512 | 164.0 | 162.3 |
-| ibverbs | 1 | 8064 | 4096 | 198.5 | 196.1 |
-| ibverbs | 2 | 4096 | 4096 | 205.4 | 202.6 |
-| ibverbs | 2 | 8192 | 4096 | **205.8** | **203.1** |
+| Queue pairs per port | Frame (B) | Combined wire (Gbps) | Combined app (Gbps) |
+| -------------------: | --------: | -------------------: | ------------------: |
+| 1 | 4160 | 167.1 | 165.3 |
+| 1 | 8064 | 198.5 | 196.1 |
+| 2 | 4096 | 205.4 | 202.6 |
+| 2 | 8192 | **205.8** | **203.1** |
 
-Both frame sizes cleared the target in two independent runs. Every retained
-one-second sample on all four counters exceeded 100 Gbps. The table shows
-the first run, which retained 11 samples per counter for 4096 B frames and
-10 per counter for 8192 B frames. The repeat with 8192 B frames measured
-205.7 Gbps combined on the wire and 203.1 Gbps combined at the application.
+Both two-queue cases cleared the target in two independent runs. Every
+retained one-second sample on all four counters exceeded 100 Gbps in those
+cases. The table shows the first run, which retained 11 samples per counter
+for 4096 B frames and 10 per counter for 8192 B frames. The repeat with
+8192 B frames measured 205.7 Gbps combined on the wire and 203.1 Gbps
+combined at the application.
 
 To reproduce the two-queue run, set MTU 9000 and MRRS 4096 B on the two
 test ports. Add `--dry-run` first to validate the generated configuration
@@ -251,18 +253,17 @@ and [`daqiri_bench_raw_tx_rx.yaml`](https://github.com/NVIDIA/daqiri/blob/main/e
 Raw ibverbs used one queue per direction, indirect polling, and GPU-accessible
 `host_pinned` buffers. The TX and RX pollers and application threads ran on
 separate CPU cores. Perftest warned that these cores were outside the kernel
-isolation mask. Both test ports had Ethernet pause enabled and their PCIe
-functions reported a 512 B maximum read request size.
+isolation mask. Both test ports had Ethernet pause enabled.
 
 | Frame (B) | Wire (Gbps) | App (Gbps) |
 | --------: | ----------: | ---------: |
-| 8064 | 90.9 | 89.9 |
-| 4160 | 106.9 | 105.7 |
-| 1088 | 107.0 | 105.5 |
+| 8064 | 101.3 | 100.4 |
+| 4160 | 101.8 | 100.6 |
+| 1088 | 97.8 | 96.5 |
 
 In every raw case, the application receive count plus the separately reported
-drain count matched the submitted frame count. The wire rates use 11 samples
-per case.
+drain count matched the submitted frame count. The wire rates use 10 or 11
+samples per case.
 
 #### Unidirectional socket and RoCE throughput
 
@@ -274,21 +275,23 @@ Application rates count message payload bytes, summed across receive queues.
 
 | Transport | Message | Queue pairs | Wire (Gbps) | App (Gbps) |
 | --------- | ------: | ----------: | ----------: | ---------: |
-| RoCE RC SEND | 8 KiB | 1 | 81.4 | 78.7 |
-| RoCE RC SEND | 64 KiB | 1 | 108.5 | 105.1 |
-| RoCE RC SEND | 1 MiB | 1 | 112.1 | 109.0 |
-| RoCE RC SEND | 8 MiB | 1 | 112.4 | 109.2 |
-| TCP | 1 MiB | 4 | 37.9 | 37.0 |
-| UDP | 8 KiB | 4 | 87.5 | 31.7 |
+| RoCE RC SEND | 8 KiB | 1 | 83.3 | 80.7 |
+| RoCE RC SEND | 64 KiB | 1 | 101.2 | 98.0 |
+| RoCE RC SEND | 1 MiB | 1 | 103.2 | 100.3 |
+| RoCE RC SEND | 8 MiB | 1 | 103.5 | 100.2 |
+| TCP | 1 MiB | 4 | 37.7 | 37.0 |
+| UDP | 8 KiB | 4 | 97.5 | 36.7 |
 
 RoCE used TX depth 128 and RX depth 32, with a direct server on CPU 6
 and an indirect client with batch 32, app CPU 5, and TX poller CPU 19.
-The receive and drain counts matched submissions in all four RoCE cases.
+For 64 KiB messages, the receiver accounted for 2,243,757 of 2,243,776
+submissions including drain. Receive and drain counts matched submissions
+for the other three sizes.
 
 TCP and UDP used a batch of 32 with server app cores 6, 8, 15, and 17
 and client app cores 5, 7, 9, and 16. TCP used 64 buffers per memory region.
-The TCP application received 52,959 of 52,960 submitted messages including
-drain. The unpaced UDP application received 5,813,567 of 15,390,144 submitted
+The TCP application received 52,927 of 52,928 submitted messages including
+drain. The unpaced UDP application received 6,720,843 of 17,521,504 submitted
 datagrams including drain, a deficit of about 62%.
 
 ### Historical 100 GbE cabled loopback
