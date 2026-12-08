@@ -24,6 +24,7 @@
 
 #include <array>
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <deque>
 #include <map>
@@ -570,6 +571,8 @@ class IbverbsEngine : public Engine {
                             FlowOpId* op_id) override;
   Status delete_flow_async(FlowId flow_id, FlowOpId* op_id) override;
   Status poll_flow_op(FlowOpResult* result) override;
+  Status pause_rx() override;
+  Status resume_rx() override;
   Status add_memory_region_async(const MemoryRegionConfig& config,
                                  const ExternalMemoryRegion* binding, ResourceOpId* op_id) override;
   Status delete_memory_region_async(const std::string& name, ResourceOpId* op_id) override;
@@ -816,6 +819,9 @@ class IbverbsEngine : public Engine {
 
   // ---- state ----
   std::atomic<bool> force_quit_{false};
+  std::atomic<bool> rx_paused_{false};
+  std::mutex rx_pause_mutex_;
+  std::condition_variable rx_pause_cv_;
 
   // One ibv_context + PD per opened device, keyed by device name.
   std::unordered_map<std::string, struct ibv_context*> ctx_map_;

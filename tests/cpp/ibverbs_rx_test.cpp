@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <array>
+#include <chrono>
+#include <future>
 #include <iostream>
 #include <stdexcept>
 #include "src/engines/ibverbs/daqiri_ibverbs_engine.h"
@@ -16,6 +18,67 @@ void require(bool ok, const char* message) {
 
 class IbverbsEngineRxTestPeer {
  public:
+  static void pause_lifecycle() {
+    IbverbsEngine engine;
+    require(engine.pause_rx() == Status::NOT_READY && engine.resume_rx() == Status::NOT_READY,
+            "uninitialized engine accepted RX lifecycle calls");
+    engine.initialized_ = true;
+    engine.cfg_.ifs_.resize(1);
+    auto& rx = engine.cfg_.ifs_[0].rx_;
+    rx.flow_isolation_ = false;
+    rx.queues_.emplace_back();
+    engine.static_flow_ids_.insert(1);
+    engine.port_steering_[0].rule_specs.push_back({});
+    engine.dynamic_flows_.emplace(2, IbverbsEngine::DynamicFlowEntry{});
+    for (int i = 0; i < 32; ++i) {
+      require(engine.pause_rx() == Status::SUCCESS && engine.pause_rx() == Status::SUCCESS &&
+                  engine.rx_paused_.load(),
+              "pause with installed flows is not idempotent");
+      require(engine.resume_rx() == Status::SUCCESS && engine.resume_rx() == Status::SUCCESS &&
+                  !engine.rx_paused_.load(),
+              "resume is not idempotent");
+    }
+    require(engine.dynamic_flows_.count(2) == 1 && engine.static_flow_ids_.count(1) == 1 &&
+                engine.port_steering_.at(0).rule_specs.size() == 1 &&
+                !engine.port_steering_.at(0).dropped,
+            "pause/resume modified installed steering");
+    engine.dynamic_flows_.clear();
+    engine.port_steering_.clear();
+
+    std::promise<bool> controls;
+    auto completed = controls.get_future();
+    std::thread caller;
+    std::future_status wait_status;
+    {
+      std::lock_guard<std::mutex> flow_guard(engine.flow_lock_);
+      std::lock_guard<std::recursive_mutex> resource_guard(engine.resource_lock_);
+      caller = std::thread([&] {
+        controls.set_value(engine.pause_rx() == Status::SUCCESS &&
+                           engine.resume_rx() == Status::SUCCESS);
+      });
+      wait_status = completed.wait_for(std::chrono::seconds(2));
+    }
+    caller.join();
+    require(wait_status == std::future_status::ready && completed.get(),
+            "pause/resume depended on steering or resource locks");
+
+    // Queue changes stop and restart workers without clearing the paused state.
+    // Start paused so this regression requires no NIC or simulated CQ.
+    for (int i = 0; i < 4; ++i) {
+      require(engine.pause_rx() == Status::SUCCESS, "pause before restart failed");
+      auto queue = std::make_unique<IbvRxQueue>();
+      queue->running = true;
+      auto* q = queue.get();
+      engine.rx_queues_.push_back(std::move(queue));
+      q->worker = std::thread([&engine, q] { engine.rx_worker({q}); });
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+      engine.stop_workers();
+      require(engine.rx_paused_.load(), "worker restart cleared pause state");
+    }
+    engine.shutdown();
+    require(!engine.rx_paused_.load(), "shutdown retained paused state");
+  }
+
   static void geometry() {
     IbverbsEngine engine;
     detail::RawVerbsApi verbs{};
@@ -168,6 +231,7 @@ int main() {
   try {
     daqiri::IbverbsEngineRxTestPeer::geometry();
     daqiri::IbverbsEngineRxTestPeer::failed_add_cleanup();
+    daqiri::IbverbsEngineRxTestPeer::pause_lifecycle();
     for (bool direct : {false, true}) {
       for (bool error_first : {false, true}) {
         daqiri::IbverbsEngineRxTestPeer::error_credits(direct, error_first);

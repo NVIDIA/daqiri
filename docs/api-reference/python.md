@@ -745,6 +745,19 @@ daqiri.print_stats()
 daqiri.shutdown()
 ```
 
+DAQIRI starts with RX polling enabled; pausing requires an explicit `pause_rx()`
+call. No initial `resume_rx()` call is needed.
+
+`pause_rx()` and `resume_rx()` are idempotent. The GIL is held for the duration
+of each call, not for the time RX remains paused. Python threads continue with
+normal GIL scheduling after the call returns. A successful call acknowledges the
+request without waiting for workers to pause or resume polling.
+RX steering and runtime flow operations continue normally while paused.
+Coordinate quiet intervals with the sender, since packets can accumulate or
+drop while workers are paused and enabled link flow control can throttle the
+sender. Other engines return `Status.NOT_SUPPORTED`.
+[C++ RX pause contract](cpp.md#pausing-and-resuming-rx-workers)
+
 ## GIL Behavior
 
 The bindings release the Python GIL around blocking or long-running DAQIRI
@@ -790,6 +803,7 @@ The workflow sections above show the common call order and ownership rules.
 | `parse_network_config_from_yaml_file(yaml_path)` | `(Status, NetworkConfig)` |
 | `get_engine_type()` | `EngineType` |
 | `shutdown()` | `None` |
+| `pause_rx()` / `resume_rx()` | Return `Status` and pause/resume raw ibverbs RX workers during idle intervals. |
 | `print_stats()` | `None` |
 
 ### String and Type Helpers
