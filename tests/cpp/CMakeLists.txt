@@ -7,7 +7,7 @@ target_include_directories(daqiri_init_validation_test PRIVATE ${PROJECT_SOURCE_
 
 if(NOT BUILD_SHARED_LIBS AND UNIX AND NOT APPLE)
   set(DAQIRI_TEST_STATIC_LIBS daqiri::daqiri)
-  foreach(engine IN ITEMS dpdk socket rdma ibverbs)
+  foreach(engine IN ITEMS dpdk socket rdma ibverbs pcie)
     if(TARGET daqiri_${engine})
       list(APPEND DAQIRI_TEST_STATIC_LIBS daqiri_${engine})
     endif()

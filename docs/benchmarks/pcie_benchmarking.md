@@ -95,7 +95,9 @@ external 3rd-party device source.
 
 Software loopback pairs RX and TX queues by queue ID. In `both` mode the
 benchmark requires at least one RX queue and fails if any RX queue receives
-zero packets.
+zero packets. With verification enabled, the high 16 bits of each loopback
+payload's sequence field carry its source TX queue ID. RX checks this ID as
+well as the payload pattern.
 
 The final TX and RX lines report packets, bytes, bursts, backpressure, validation
 errors, elapsed time, and application throughput. Software-loopback numbers
@@ -184,6 +186,8 @@ daqiri:
 ```
 
 Each queue must reference one distinct, DAQIRI-owned `device` memory region.
+PCIe initialization rejects external memory bindings even for regions declared
+with `owned: true`.
 Regions cannot be shared between queues, directions, or interfaces. Multiple
 queues provide independent DMA pipelines and separate destination/source memory
 regions; queue selection is performed by the application API and never by a
@@ -244,6 +248,8 @@ inspection. Confirm the device quiesces before tearing down its mappings.
 ## Buffer ownership and CUDA ordering
 
 The 3rd-party device and application must never access the same slot concurrently.
+RX frees return slots to the RX worker, which republishes credits in queue-local
+batches with one doorbell per published batch.
 
 - RX ownership is free → 3rd-party device-owned → completed → application-owned → free.
   DAQIRI returns the slot to the 3rd-party device only after `free_packet()` or an RX

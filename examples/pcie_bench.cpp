@@ -56,6 +56,7 @@ struct BenchConfig {
   uint32_t payload_size = 4096;
   uint32_t hold_rx_bursts = 4;
   bool verify = true;
+  bool software_loopback = false;
   bool mixed_packet_frees = true;
 };
 
@@ -147,6 +148,15 @@ void validate_bench_geometry(const BenchConfig& bench, const daqiri::NetworkConf
   if (!found_interface) {
     throw std::runtime_error("pcie_bench.interface_name does not name a configured interface");
   }
+}
+
+// Reuse the 64-bit test sequence field so loopback still accepts 8-byte payloads.
+constexpr int kLoopbackQueueShift = 48;
+constexpr uint64_t kLoopbackSequenceMask = (uint64_t{1} << kLoopbackQueueShift) - 1;
+
+uint64_t loopback_sequence(uint16_t queue_id, uint64_t sequence) {
+  return (static_cast<uint64_t>(queue_id) << kLoopbackQueueShift) |
+         (sequence & kLoopbackSequenceMask);
 }
 
 uint8_t pattern_byte(uint64_t sequence, size_t offset) {
@@ -249,7 +259,10 @@ void tx_worker(const BenchConfig& cfg, int port_id, uint16_t queue_id, std::atom
     bool populate_failed = false;
     for (int64_t i = 0; i < packet_count; ++i) {
       if (cfg.verify) {
-        fill_payload(payload, sequence++);
+        const uint64_t payload_sequence =
+            cfg.software_loopback ? loopback_sequence(queue_id, sequence) : sequence;
+        fill_payload(payload, payload_sequence);
+        ++sequence;
         const auto cuda_status = cudaMemcpy(daqiri::get_packet_ptr(burst, static_cast<int>(i)),
                                             payload.data(), payload.size(), cudaMemcpyHostToDevice);
         if (cuda_status != cudaSuccess) {
@@ -349,6 +362,12 @@ void rx_worker(const BenchConfig& cfg, int port_id, uint16_t queue_id, std::atom
         } else {
           std::cerr << "RX payload validation failed for sequence " << sequence << '\n';
         }
+        burst_failed = true;
+        break;
+      }
+      if (cfg.software_loopback && (sequence >> kLoopbackQueueShift) != queue_id) {
+        std::cerr << "RX queue " << queue_id << " received a payload from TX queue "
+                  << (sequence >> kLoopbackQueueShift) << '\n';
         burst_failed = true;
         break;
       }
@@ -457,8 +476,9 @@ int main(int argc, char** argv) {
     std::cerr << "Failed to parse DAQIRI config\n";
     return 1;
   }
-  const bool require_rx_traffic =
-      mode == "both" && network_config.common_.loopback_ == daqiri::LoopbackType::LOOPBACK_TYPE_SW;
+  cfg.software_loopback =
+      network_config.common_.loopback_ == daqiri::LoopbackType::LOOPBACK_TYPE_SW;
+  const bool require_rx_traffic = mode == "both" && cfg.software_loopback;
   if (mode == "tx") {
     for (auto& interface : network_config.ifs_) {
       interface.rx_.queues_.clear();

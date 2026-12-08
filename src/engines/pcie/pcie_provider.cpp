@@ -836,7 +836,8 @@ class SoftwareLoopbackProvider final : public Provider {
               rx_region->direction != DAQIRI_PCIE_DIRECTION_RX ||
               tx_slot >= tx_region->slot_count || rx_slot >= rx_region->slot_count) {
             status = DAQIRI_PCIE_COMPLETION_BAD_DESCRIPTOR;
-          } else if (length > tx_region->slot_stride || length > rx_region->slot_stride) {
+          } else if (length > tx_region->slot_stride || length > rx_region->slot_stride ||
+                     length > entry_length(rx)) {
             status = DAQIRI_PCIE_COMPLETION_LENGTH_ERROR;
           } else if (length != 0) {
             auto* src = static_cast<uint8_t*>(tx_region->gpu_base) +

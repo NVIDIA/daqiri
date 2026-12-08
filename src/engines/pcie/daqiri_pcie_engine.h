@@ -93,8 +93,7 @@ class PcieEngine final : public Engine {
   bool initialize_cuda_ordering(QueueState& queue);
   bool register_region(InterfaceState& state, QueueState& queue);
   bool post_initial_rx_slots(QueueState& queue);
-  bool post_rx_slot(QueueState& queue, uint32_t slot_id);
-  void retry_deferred_rx_slots(QueueState& queue);
+  void repost_rx_credits(QueueState& queue);
   bool flush_remote_writes(QueueState& queue);
   void rx_worker_loop(QueueState* queue);
   void tx_worker_loop(QueueState* queue);
@@ -102,7 +101,7 @@ class PcieEngine final : public Engine {
   void process_rx_completions(QueueState& queue);
   void process_tx_completions(QueueState& queue);
   bool publish_rx_burst(QueueState& queue, size_t count);
-  bool release_packet(BurstParams* burst, int pkt);
+  void release_packets(BurstParams* burst, size_t first, size_t count);
   void reclaim_unsent_tx(BurstParams* burst);
   void mark_unhealthy(InterfaceState& state, const std::string& reason);
   void delete_burst(BurstParams* burst);

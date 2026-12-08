@@ -970,6 +970,12 @@ static Status daqiri_init_impl(NetworkConfig& config, const MemoryRegionBindings
     return Status::INVALID_PARAMETER;
   }
 
+  if (config.common_.stream_type == StreamType::PCIE && !bindings.empty()) {
+    DAQIRI_LOG_ERROR(
+        "PCIe streams require DAQIRI-owned buffers and reject external memory bindings");
+    return Status::INVALID_PARAMETER;
+  }
+
 #if !DAQIRI_ENABLE_PCIE
   if (config.common_.stream_type == StreamType::PCIE) {
     DAQIRI_LOG_ERROR(

@@ -549,68 +549,38 @@ bool PcieEngine::post_initial_rx_slots(QueueState& queue) {
   return true;
 }
 
-bool PcieEngine::post_rx_slot(QueueState& queue, uint32_t slot_id) {
+void PcieEngine::repost_rx_credits(QueueState& queue) {
   InterfaceState& state = *queue.interface;
   std::lock_guard<std::mutex> slot_lock(queue.slot_mutex);
-  if (slot_id >= queue.owners.size() || queue.owners[slot_id] != SlotOwner::APPLICATION) {
-    return false;
+  if (queue.deferred_slots.empty() || !state.active.load(std::memory_order_acquire)) {
+    return;
   }
-  if (!state.active.load(std::memory_order_acquire)) {
-    queue.owners[slot_id] = SlotOwner::FREE;
-    return true;
-  }
-  const uint64_t sequence = queue.next_sequence++;
-  queue.expected_sequence[slot_id] = sequence;
-  queue.owners[slot_id] = SlotOwner::REPOST;
-  const auto entry = make_entry(state.epoch, sequence, queue.region.region_id, slot_id,
-                                static_cast<uint32_t>(queue.payload_size));
-  std::lock_guard<std::mutex> provider_lock(state.provider_mutex);
-  if (!state.active.load(std::memory_order_acquire)) {
-    queue.owners[slot_id] = SlotOwner::FREE;
-    return true;
-  }
-  const auto result = state.provider->post_rx_available(queue.queue_id, &entry, 1);
-  if (result == pcie::PostResult::NOT_PUBLISHED) {
-    queue.deferred_slots.push_back(slot_id);
-    rx_backpressure_.fetch_add(1, std::memory_order_relaxed);
-    return true;
-  }
-  queue.owners[slot_id] = SlotOwner::DEVICE;
-  if (result == pcie::PostResult::DOORBELL_FAILED) {
-    mark_unhealthy(state, state.provider->last_error());
-  }
-  return true;
-}
 
-void PcieEngine::retry_deferred_rx_slots(QueueState& queue) {
-  InterfaceState& state = *queue.interface;
+  std::array<daqiri_pcie_ring_entry, kCompletionPollBatch> entries;
+  const size_t count = std::min(entries.size(), queue.deferred_slots.size());
+  for (size_t i = 0; i < count; ++i) {
+    const uint32_t slot = queue.deferred_slots[i];
+    entries[i] = make_entry(state.epoch, queue.expected_sequence[slot], queue.region.region_id,
+                            slot, static_cast<uint32_t>(queue.payload_size));
+  }
+
+  std::lock_guard<std::mutex> provider_lock(state.provider_mutex);
   if (!state.active.load(std::memory_order_acquire)) {
     return;
   }
-  std::lock_guard<std::mutex> slot_lock(queue.slot_mutex);
-  while (!queue.deferred_slots.empty()) {
-    const uint32_t slot = queue.deferred_slots.front();
-    if (slot >= queue.owners.size() || queue.owners[slot] != SlotOwner::REPOST) {
-      mark_unhealthy(state, "deferred RX credit has invalid slot ownership");
-      return;
-    }
-    const auto entry =
-        make_entry(state.epoch, queue.expected_sequence[slot], queue.region.region_id, slot,
-                   static_cast<uint32_t>(queue.payload_size));
-    std::lock_guard<std::mutex> provider_lock(state.provider_mutex);
-    if (!state.active.load(std::memory_order_acquire)) {
-      return;
-    }
-    const auto result = state.provider->post_rx_available(queue.queue_id, &entry, 1);
-    if (result == pcie::PostResult::NOT_PUBLISHED) {
-      return;
-    }
-    queue.owners[slot] = SlotOwner::DEVICE;
+  const auto result = state.provider->post_rx_available(queue.queue_id, entries.data(), count);
+  if (result == pcie::PostResult::NOT_PUBLISHED) {
+    rx_backpressure_.fetch_add(1, std::memory_order_relaxed);
+    return;
+  }
+
+  // The ring owns the entire batch after publication, even if the kick failed.
+  for (size_t i = 0; i < count; ++i) {
+    queue.owners[queue.deferred_slots.front()] = SlotOwner::DEVICE;
     queue.deferred_slots.pop_front();
-    if (result == pcie::PostResult::DOORBELL_FAILED) {
-      mark_unhealthy(state, state.provider->last_error());
-      return;
-    }
+  }
+  if (result == pcie::PostResult::DOORBELL_FAILED) {
+    mark_unhealthy(state, state.provider->last_error());
   }
 }
 
@@ -666,7 +636,7 @@ void PcieEngine::rx_worker_loop(QueueState* queue) {
     if (!state.active.load(std::memory_order_acquire)) {
       break;
     }
-    retry_deferred_rx_slots(*queue);
+    repost_rx_credits(*queue);
     if (!provider_is_healthy(state)) {
       break;
     }
@@ -1069,39 +1039,50 @@ Status PcieEngine::set_packet_tx_time(BurstParams* burst, int idx, uint64_t time
   return Status::NOT_SUPPORTED;
 }
 
-bool PcieEngine::release_packet(BurstParams* burst, int pkt) {
+void PcieEngine::release_packets(BurstParams* burst, size_t first, size_t count) {
   auto* storage = burst_storage(burst);
   if (storage == nullptr || storage->queue == nullptr || storage->queue->interface == nullptr ||
-      pkt < 0 || pkt >= static_cast<int>(storage->slots.size())) {
-    return false;
+      first >= storage->slots.size()) {
+    return;
   }
   std::lock_guard<std::mutex> storage_lock(storage->mutex);
-  if (storage->released[pkt] != 0 || storage->submitted) {
-    return false;
+  if (storage->submitted) {
+    return;
   }
+
   QueueState& queue = *storage->queue;
   InterfaceState& state = *queue.interface;
-  const uint32_t slot = storage->slots[pkt];
-  if (storage->rx) {
-    if (!post_rx_slot(queue, slot)) {
-      mark_unhealthy(state, "RX credit ring rejected a returned application slot");
-      return false;
+  std::lock_guard<std::mutex> slot_lock(queue.slot_mutex);
+  const bool repost_rx = storage->rx && state.active.load(std::memory_order_acquire);
+  const size_t end = first + std::min(count, storage->slots.size() - first);
+  for (size_t i = first; i < end; ++i) {
+    if (storage->released[i] != 0) {
+      continue;
     }
-  } else {
-    std::lock_guard<std::mutex> slot_lock(queue.slot_mutex);
+    const uint32_t slot = storage->slots[i];
     if (slot >= queue.owners.size() || queue.owners[slot] != SlotOwner::APPLICATION) {
-      return false;
+      mark_unhealthy(state, "returned PCIe slot has invalid ownership");
+      return;
     }
-    queue.owners[slot] = SlotOwner::FREE;
-    queue.free_slots.push_back(slot);
+    if (repost_rx) {
+      queue.expected_sequence[slot] = queue.next_sequence++;
+      queue.owners[slot] = SlotOwner::REPOST;
+      queue.deferred_slots.push_back(slot);
+    } else {
+      queue.owners[slot] = SlotOwner::FREE;
+      if (!storage->rx) {
+        queue.free_slots.push_back(slot);
+      }
+    }
+    storage->released[i] = 1;
+    storage->pointers[i] = nullptr;
   }
-  storage->released[pkt] = 1;
-  storage->pointers[pkt] = nullptr;
-  return true;
 }
 
 void PcieEngine::free_packet(BurstParams* burst, int pkt) {
-  (void)release_packet(burst, pkt);
+  if (pkt >= 0) {
+    release_packets(burst, static_cast<size_t>(pkt), 1);
+  }
 }
 
 void PcieEngine::free_packet_segment(BurstParams* burst, int seg, int pkt) {
@@ -1111,11 +1092,8 @@ void PcieEngine::free_packet_segment(BurstParams* burst, int seg, int pkt) {
 }
 
 void PcieEngine::free_all_segment_packets(BurstParams* burst, int seg) {
-  if (seg != 0 || burst == nullptr) {
-    return;
-  }
-  for (size_t i = 0; i < burst->hdr.hdr.num_pkts; ++i) {
-    (void)release_packet(burst, static_cast<int>(i));
+  if (seg == 0 && burst != nullptr) {
+    release_packets(burst, 0, burst->hdr.hdr.num_pkts);
   }
 }
 
@@ -1125,11 +1103,8 @@ void PcieEngine::free_all_packets(BurstParams* burst) {
 
 void PcieEngine::reclaim_unsent_tx(BurstParams* burst) {
   auto* storage = burst_storage(burst);
-  if (storage == nullptr || storage->rx || storage->submitted) {
-    return;
-  }
-  for (size_t i = 0; i < storage->slots.size(); ++i) {
-    (void)release_packet(burst, static_cast<int>(i));
+  if (storage != nullptr && !storage->rx) {
+    release_packets(burst, 0, storage->slots.size());
   }
 }
 
@@ -1302,7 +1277,6 @@ void PcieEngine::shutdown() {
             "DMA-BUF descriptors, and GPU allocations will be retained for process safety",
             state->name);
       } else {
-        state->epoch = reset_epoch;
         DAQIRI_LOG_WARN("PCIe provider '{}' required a device reset to stop DMA", state->name);
       }
     }
