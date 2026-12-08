@@ -445,6 +445,8 @@ flow before requesting queue removal.
 match criteria. This sequence may be omitted, and a queues-only RX config can add DPDK RX
 flows later with the dynamic flow API. For Raw Ethernet on the DPDK and ibverbs engines,
 RX flows can also perform hardware VLAN pop or tunnel decapsulation before queue delivery.
+On ibverbs, supply an RX match for a transform rule. VLAN push and pop require mlx5
+support for non-root NIC steering tables.
 
 - **`name`**: Flow name.
   - type: `string`

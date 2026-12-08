@@ -791,6 +791,24 @@ class IbverbsEngine : public Engine {
   };
   using RssDestinationPtr = std::shared_ptr<RssDestination>;
 
+  struct FlowTransforms {
+    explicit FlowTransforms(const detail::RawVerbsApi* api) : verbs(api) {}
+    ~FlowTransforms();
+
+    const detail::RawVerbsApi* verbs;
+    std::vector<struct mlx5dv_dr_action*> actions;
+    struct mlx5dv_dr_table* table = nullptr;
+    struct mlx5dv_dr_matcher* matcher = nullptr;
+    struct mlx5dv_dr_rule* rule = nullptr;
+    struct mlx5dv_dr_action* jump = nullptr;
+    struct mlx5dv_dr_action* tag = nullptr;
+  };
+
+  bool prepare_flow_transforms(int port, const char* name, struct mlx5dv_dr_domain* domain,
+                               const std::vector<FlowAction>& actions, FlowId flow_id,
+                               struct mlx5dv_dr_action* destination,
+                               std::unique_ptr<FlowTransforms>& transforms);
+
   // ---- dynamic RX flow lifecycle ----
   enum class DynamicFlowState { ACTIVE, DELETING };
   struct DynamicFlowEntry {
@@ -801,8 +819,7 @@ class IbverbsEngine : public Engine {
     struct mlx5dv_dr_rule* rule = nullptr;
     struct mlx5dv_dr_action* tag_action = nullptr;
     RssDestinationPtr rss_destination;
-    std::vector<struct mlx5dv_dr_action*> reformat_actions;
-    std::vector<std::vector<uint8_t>> reformat_buffers;
+    std::unique_ptr<FlowTransforms> transforms;
     DynamicFlowState state = DynamicFlowState::ACTIVE;
   };
   const InterfaceConfig* find_interface_config(int port) const;
@@ -887,8 +904,7 @@ class IbverbsEngine : public Engine {
     std::vector<struct mlx5dv_dr_matcher*> matchers;
     std::vector<struct mlx5dv_dr_rule*> rules;
     std::vector<struct mlx5dv_dr_action*> tag_actions;  // per-flow MARK tag actions
-    std::vector<struct mlx5dv_dr_action*> reformat_actions;
-    std::vector<std::vector<uint8_t>> reformat_buffers;
+    std::vector<std::unique_ptr<FlowTransforms>> transforms;
     // Non-root tables used by first-DMA reorder plans and the actions that
     // jump/drop within them.  Rules and matchers still live in the common
     // vectors above so drop/allow and teardown preserve dependency ordering.
@@ -906,6 +922,7 @@ class IbverbsEngine : public Engine {
       RssDestinationPtr rss_destination;
       size_t value_sz = 0;  // bytes of `value` in use
       uint64_t value[64];   // up to full fte_match_param (512 B)
+      struct mlx5dv_dr_action* child_destination = nullptr;
     };
     std::vector<RuleSpec> rule_specs;
     std::unordered_map<std::string, std::weak_ptr<RssDestination>> rss_destinations;
@@ -955,8 +972,7 @@ class IbverbsEngine : public Engine {
                              struct mlx5dv_dr_action* destination_action, uint16_t primary_queue,
                              const RssDestinationPtr& rss_destination, int priority, FlowId flow_id,
                              const char* desc, DynamicFlowEntry* dynamic_entry,
-                             const std::vector<struct mlx5dv_dr_action*>& reformats =
-                                 std::vector<struct mlx5dv_dr_action*>{},
+                             const std::vector<FlowAction>& transforms = {},
                              struct mlx5dv_dr_action* terminal_action = nullptr);
   Status resolve_rx_destination(int port, PortSteering& st, const FlowAction& queue_action,
                                 bool inner, struct mlx5dv_dr_action** action,
@@ -986,8 +1002,7 @@ class IbverbsEngine : public Engine {
     struct mlx5dv_dr_table* table = nullptr;
     std::vector<struct mlx5dv_dr_matcher*> matchers;
     std::vector<struct mlx5dv_dr_rule*> rules;
-    std::vector<struct mlx5dv_dr_action*> reformat_actions;
-    std::vector<std::vector<uint8_t>> reformat_buffers;
+    std::vector<std::unique_ptr<FlowTransforms>> transforms;
   };
   std::map<int, TxPortSteering> tx_port_steering_;
 
