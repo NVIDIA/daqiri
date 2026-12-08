@@ -149,6 +149,8 @@ add_library(daqiri_common
   logging.cpp
   net_neighbor.cpp
   net_pause.cpp
+  pcap_replay.cpp
+  pcap_replay_core.cpp
 )
 if(DAQIRI_ENABLE_OTEL_METRICS)
   target_sources(daqiri_common PRIVATE metrics.cpp)

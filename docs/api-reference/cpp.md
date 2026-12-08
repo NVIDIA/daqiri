@@ -274,6 +274,46 @@ daqiri::free_all_segment_packets(burst, seg);
 daqiri::free_rx_burst(burst);
 ```
 
+## Pausing and resuming RX workers
+
+Use `pause_rx()` to let raw `ibverbs` RX workers sleep during
+application-controlled idle intervals, reducing CPU use. The request applies to
+all dedicated RX workers across the active engine's receive interfaces and
+queues. Call `resume_rx()` when the application is ready to receive again.
+
+DAQIRI starts with RX polling enabled. Pausing is opt-in: no initial
+`resume_rx()` call is needed after `daqiri_init()`, and idle traffic does not
+automatically pause polling.
+
+Both calls return `Status` and are idempotent. The workers sleep on a
+condition variable at their next polling boundary. `SUCCESS` acknowledges the
+request without waiting for workers to pause or resume polling. TX and caller-driven
+direct polling continue normally. Other engines return `NOT_SUPPORTED`.
+
+Static, dynamic and implicit catch-all rules stay installed during a pause.
+Scalar and batch RX flow additions and flow deletion work normally while
+paused. New rules steer traffic as soon as the normal flow operation completes.
+Shutdown and runtime queue changes also work while paused.
+
+Coordinate with the sender to keep traffic quiet while workers are paused.
+Pausing leaves queued packets in place. Incoming packets can accumulate and
+drop once RX resources fill. Enabled link flow control can throttle the sender.
+Caller-owned bursts may be processed and freed normally while workers are
+paused. Finish any asynchronous GPU consumers before freeing their buffers.
+
+Applications can process or discard published bursts with `get_rx_burst()` and
+`free_all_packets_and_burst_rx()`, including while indirect workers are paused.
+Receive buffers can also contain packets that an RX worker has not yet made
+available to the application. Resuming the workers lets them collect these
+packets and finish partially filled bursts.
+A positive RX `timeout_us` lets partial indirect bursts become visible. With
+zero timeout they can remain hidden until more packets arrive.
+`NOT_READY` is therefore not proof that the whole receive path
+is empty. For reliable receive-session boundaries, use a packet-level epoch,
+expected count or sender completion watermark: dynamic flow IDs are reused.
+Deleting and recreating an RX queue after releasing its flows and held bursts
+provides a stronger reset through the resource lifecycle.
+
 ## Dynamic RX Flows
 
 Raw Ethernet RX flows can be added and deleted after `daqiri_init()` on the
@@ -962,6 +1002,40 @@ writes raw or pcap output with the synchronous API, the asynchronous API, or bot
 to send real Ethernet/IPv4/UDP frames out of a NIC and receive them back through a
 hardware RX port.
 
+### Replaying UDP from a PCAP file
+
+Initialize DAQIRI for raw Ethernet before calling the replay API from
+`<daqiri/pcap_replay.h>`. Select a static, single-region host-backed TX queue
+and give the replay call exclusive use of it.
+Use the queue's owning thread for direct TX. The result reports submissions and
+any skipped records or TX failures. Before engine shutdown, wait for the TX
+queue to drain to give the final submissions time to complete.
+
+```cpp
+#include <daqiri/daqiri.h>
+#include <daqiri/pcap_replay.h>
+
+// After initializing DAQIRI for raw Ethernet:
+daqiri::PcapReplayOptions options;
+options.capture_path = "udp-capture.pcap";
+options.interface_name = "tx_port";
+options.queue_id = 0;
+options.timing = daqiri::PcapReplayTiming::CAPTURE;
+options.speed = 2;
+options.overrides.dst_ip = {{192, 0, 2, 20}};
+options.overrides.dst_port = 5000;
+
+const auto result = daqiri::replay_pcap(options);
+const auto drain = daqiri::wait_for_tx_idle(5000);
+// Check result.status, result.error, and drain before shutting down.
+```
+
+Use `PcapReplayTiming::CAPTURE_HARDWARE` to schedule transmission on a NIC with
+`tx.accurate_send: true` and a synchronized clock. Either capture timing mode
+can use the file's original future epoch timestamps with `use_capture_epoch`.
+See [Capture and Replay UDP Traffic](../tutorials/pcap-replay.md) for supported
+builds, CLI usage, and timing requirements.
+
 ### Writing Raw Packets to S3
 
 Build with `DAQIRI_ENABLE_S3=ON` to upload raw packet objects through AWS SDK
@@ -1104,6 +1178,7 @@ workflow sections above show the common call order and ownership rules.
 | `get_engine_type()` | Return the active engine type after initialization. |
 | `get_engine_type(config)` | Return the engine type selected by a config object. |
 | `shutdown()` | Stop DAQIRI and release engine-owned resources. |
+| `pause_rx()` / `resume_rx()` | Pause/resume raw ibverbs RX workers during idle intervals. See [Pausing and resuming RX workers](#pausing-and-resuming-rx-workers). |
 | `print_stats()` | Print engine statistics. |
 
 ### Burst Metadata

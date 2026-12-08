@@ -51,6 +51,7 @@
 #include "src/daqiri_pool.h"
 
 #include <daqiri/logging.hpp>
+#include <daqiri/pcap_replay.h>
 
 #include "src/rdma/raw_api.h"
 
@@ -5116,6 +5117,15 @@ void IbverbsEngine::rx_worker(std::vector<IbvRxQueue*> group) {
 
   while (leader->running.load(std::memory_order_relaxed) &&
          !force_quit_.load(std::memory_order_relaxed)) {
+    if (rx_paused_.load(std::memory_order_acquire)) {
+      std::unique_lock<std::mutex> lock(rx_pause_mutex_);
+      rx_pause_cv_.wait(lock, [this, leader] {
+        return !rx_paused_.load(std::memory_order_acquire) ||
+               !leader->running.load(std::memory_order_relaxed) ||
+               force_quit_.load(std::memory_order_relaxed);
+      });
+      continue;
+    }
     for (auto* q : group) {
       if (q->direct_reorder) {
         direct_poll_queue(q);
@@ -5142,9 +5152,14 @@ void IbverbsEngine::rx_worker(std::vector<IbvRxQueue*> group) {
 }
 
 void IbverbsEngine::stop_workers() {
-  for (auto& q : rx_queues_) {
-    q->running.store(false, std::memory_order_release);
+  {
+    // Publish the wait predicate under its mutex to avoid a missed stop notification.
+    std::lock_guard<std::mutex> lock(rx_pause_mutex_);
+    for (auto& q : rx_queues_) {
+      q->running.store(false, std::memory_order_release);
+    }
   }
+  rx_pause_cv_.notify_all();
   for (auto& q : tx_queues_) {
     q->running.store(false, std::memory_order_release);
   }
@@ -7934,20 +7949,27 @@ void IbverbsEngine::print_stats() {
   }
 }
 
+Status IbverbsEngine::pause_rx() {
+  if (!initialized_) return Status::NOT_READY;
+  std::lock_guard<std::mutex> lock(rx_pause_mutex_);
+  rx_paused_.store(true, std::memory_order_release);
+  return Status::SUCCESS;
+}
+
+Status IbverbsEngine::resume_rx() {
+  if (!initialized_) return Status::NOT_READY;
+  {
+    std::lock_guard<std::mutex> lock(rx_pause_mutex_);
+    rx_paused_.store(false, std::memory_order_release);
+  }
+  rx_pause_cv_.notify_all();
+  return Status::SUCCESS;
+}
+
 void IbverbsEngine::shutdown() {
   force_quit_.store(true, std::memory_order_relaxed);
-  for (auto& q : rx_queues_) {
-    q->running = false;
-    if (q->worker.joinable()) {
-      q->worker.join();
-    }
-  }
-  for (auto& q : tx_queues_) {
-    q->running = false;
-    if (q->compl_worker.joinable()) {
-      q->compl_worker.join();
-    }
-  }
+  stop_workers();
+  rx_paused_.store(false, std::memory_order_release);
   {
     std::lock_guard<std::mutex> guard(tx_timestamp_mutex_);
     tx_timestamp_requests_.clear();
@@ -9040,6 +9062,52 @@ BurstParams* IbverbsEngine::create_tx_burst_params() {
   burst->hdr.hdr.burst_flags = IBV_TX_BURST_FLAG;
   init_burst_segment_arrays(burst);
   return burst;
+}
+
+Status IbverbsEngine::resolve_pcap_replay_target(const PcapReplayOptions& options,
+                                                 PcapReplayTarget& target, std::string& error) {
+  std::lock_guard<std::recursive_mutex> guard(resource_lock_);
+  const auto interface = std::find_if(cfg_.ifs_.begin(), cfg_.ifs_.end(), [&](const auto& intf) {
+    return intf.name_ == options.interface_name || intf.address_ == options.interface_name;
+  });
+  if (interface == cfg_.ifs_.end()) {
+    error = "unknown TX interface " + options.interface_name;
+    return Status::INVALID_PARAMETER;
+  }
+  const auto& tx = interface->tx_;
+  const auto config = std::find_if(tx.queues_.begin(), tx.queues_.end(), [&](const auto& item) {
+    return item.common_.id_ == options.queue_id;
+  });
+  const auto* queue = find_tx_queue(interface->port_id_, options.queue_id);
+  if (config == tx.queues_.end() || queue == nullptr) {
+    error =
+        "no active TX queue " + std::to_string(options.queue_id) + " on " + options.interface_name;
+    return Status::INVALID_PARAMETER;
+  }
+  if (options.timing == PcapReplayTiming::CAPTURE_HARDWARE &&
+      (!queue->accurate_send || !queue->send_scheduling)) {
+    error =
+        "hardware capture timing requires tx.accurate_send: true and a NIC with timed-send support";
+    return Status::NOT_SUPPORTED;
+  }
+  if (queue->num_segs != 1) {
+    error = "PCAP replay requires a single-region TX queue";
+    return Status::NOT_SUPPORTED;
+  }
+  const auto& region = cfg_.mrs_.at(queue->mr_name);
+  if (region.kind_ != MemoryKind::HOST && region.kind_ != MemoryKind::HOST_PINNED &&
+      region.kind_ != MemoryKind::HUGE) {
+    error = "PCAP replay requires a host-backed TX memory region";
+    return Status::NOT_SUPPORTED;
+  }
+  if (!tx.flows_.empty() || config->pacing_mbps_ != 0 || queue->insert_eth_src) {
+    error = "PCAP replay requires TX without transforms, tx_eth_src, or hardware pacing";
+    return Status::NOT_SUPPORTED;
+  }
+  const auto batch_limit = std::min<size_t>(
+      {static_cast<size_t>(queue->batch_size), queue->num_slots, region.num_bufs_});
+  target = {interface->port_id_, region.buf_size_, batch_limit};
+  return Status::SUCCESS;
 }
 
 bool IbverbsEngine::is_tx_burst_available(BurstParams* burst) {

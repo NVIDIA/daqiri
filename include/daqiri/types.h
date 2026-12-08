@@ -31,6 +31,7 @@
 #include <linux/udp.h>
 #include <netinet/in.h>
 #include <cuda_runtime.h>
+#include <daqiri/status.h>
 
 namespace daqiri {
 
@@ -74,27 +75,6 @@ struct ReorderMissingInfo {
   uint32_t missing_packet_count = 0;
   uint32_t bitmap_word_count = 0;
   const uint64_t* bitmap = nullptr;
-};
-
-/**
- * @brief Return status codes from communication with the NIC
- *
- */
-enum class Status {
-  SUCCESS,
-  NULL_PTR,
-  NO_FREE_BURST_BUFFERS,
-  NO_FREE_PACKET_BUFFERS,
-  NOT_READY,
-  INVALID_PARAMETER,
-  NO_SPACE_AVAILABLE,
-  NOT_SUPPORTED,
-  GENERIC_FAILURE,
-  CONNECT_FAILURE,
-  INTERNAL_ERROR,
-  RESOURCE_IN_USE,
-  ALREADY_EXISTS,
-  END_OF_STREAM,
 };
 
 // A timestamp request outlives the TX burst metadata consumed by send_tx_burst.

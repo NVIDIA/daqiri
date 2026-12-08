@@ -1860,6 +1860,12 @@ Status Engine::wait_for_tx_idle(uint32_t timeout_ms) {
   return Status::NOT_SUPPORTED;
 }
 
+Status Engine::resolve_pcap_replay_target(const PcapReplayOptions&, PcapReplayTarget&,
+                                          std::string& error) {
+  error = "PCAP replay requires the raw ibverbs engine";
+  return Status::NOT_SUPPORTED;
+}
+
 Status Engine::resolve_ipv4_mac(int port, uint32_t dst_host, char* mac, uint32_t timeout_ms) {
   if (mac == nullptr) {
     return Status::NULL_PTR;

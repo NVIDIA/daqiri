@@ -1,6 +1,13 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+add_executable(daqiri_pcap_replay_test pcap_replay_test.cpp
+  ${PROJECT_SOURCE_DIR}/src/pcap_replay_core.cpp)
+target_compile_features(daqiri_pcap_replay_test PRIVATE cxx_std_17)
+target_include_directories(daqiri_pcap_replay_test PRIVATE
+  ${PROJECT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/include)
+add_test(NAME daqiri_pcap_replay_test COMMAND daqiri_pcap_replay_test)
+
 add_executable(daqiri_init_validation_test daqiri_init_validation_test.cpp)
 target_compile_features(daqiri_init_validation_test PRIVATE cxx_std_17)
 target_include_directories(daqiri_init_validation_test PRIVATE ${PROJECT_SOURCE_DIR})
@@ -117,6 +124,21 @@ if(TARGET daqiri_ibverbs)
     endif()
     add_test(NAME daqiri_${test}_test COMMAND daqiri_${test}_test)
   endforeach()
+  set_tests_properties(daqiri_ibverbs_rx_test PROPERTIES TIMEOUT 30)
+  # A hardware platform probe, deliberately not registered as a hardware-free CTest.
+  add_executable(daqiri_rx_pause_control ../platform/rx_pause_control.cpp)
+  target_compile_features(daqiri_rx_pause_control PRIVATE cxx_std_17)
+  target_include_directories(daqiri_rx_pause_control PRIVATE ${PROJECT_SOURCE_DIR})
+  if(NOT BUILD_SHARED_LIBS AND UNIX AND NOT APPLE)
+    target_link_libraries(daqiri_rx_pause_control PRIVATE
+      "-Wl,--start-group" ${DAQIRI_TEST_STATIC_LIBS} "-Wl,--end-group" ${DAQIRI_YAML_TARGET})
+  else()
+    if(UNIX AND NOT APPLE)
+      target_link_options(daqiri_rx_pause_control PRIVATE "LINKER:--no-as-needed")
+    endif()
+    target_link_libraries(daqiri_rx_pause_control PRIVATE
+      daqiri_ibverbs daqiri::daqiri ${DAQIRI_YAML_TARGET})
+  endif()
   if(DAQIRI_ENABLE_S3)
     find_program(DAQIRI_TEST_PYTHON python3 REQUIRED)
     add_test(NAME daqiri_null_s3_writer_test

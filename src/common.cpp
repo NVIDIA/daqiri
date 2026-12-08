@@ -849,6 +849,16 @@ void shutdown() {
   metrics::shutdown();
 }
 
+Status pause_rx() {
+  ASSERT_DAQIRI_ENGINE_INITIALIZED();
+  return g_daqiri_engine->pause_rx();
+}
+
+Status resume_rx() {
+  ASSERT_DAQIRI_ENGINE_INITIALIZED();
+  return g_daqiri_engine->resume_rx();
+}
+
 Status clone_tx_burst(const BurstParams* source, uint32_t shared_segment_mask,
                       BurstParams** clone) {
   ASSERT_DAQIRI_ENGINE_INITIALIZED();

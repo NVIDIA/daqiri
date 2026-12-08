@@ -24,6 +24,7 @@
 
 #include <array>
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <deque>
 #include <map>
@@ -522,6 +523,8 @@ class IbverbsEngine : public Engine {
   // TX construction / header fill (implemented in the TX milestone)
   Status get_tx_packet_burst(BurstParams* burst) override;
   Status get_tx_packet_burst_checked(BurstParams* burst) override;
+  Status resolve_pcap_replay_target(const PcapReplayOptions& options, PcapReplayTarget& target,
+                                    std::string& error) override;
   Status resolve_ipv4_mac(int port, uint32_t dst_host, char* mac, uint32_t timeout_ms) override;
   Status set_eth_header(BurstParams* burst, int idx, char* dst_addr) override;
   Status set_ipv4_header(BurstParams* burst, int idx, int ip_len, uint8_t proto,
@@ -568,6 +571,8 @@ class IbverbsEngine : public Engine {
                             FlowOpId* op_id) override;
   Status delete_flow_async(FlowId flow_id, FlowOpId* op_id) override;
   Status poll_flow_op(FlowOpResult* result) override;
+  Status pause_rx() override;
+  Status resume_rx() override;
   Status add_memory_region_async(const MemoryRegionConfig& config,
                                  const ExternalMemoryRegion* binding, ResourceOpId* op_id) override;
   Status delete_memory_region_async(const std::string& name, ResourceOpId* op_id) override;
@@ -814,6 +819,9 @@ class IbverbsEngine : public Engine {
 
   // ---- state ----
   std::atomic<bool> force_quit_{false};
+  std::atomic<bool> rx_paused_{false};
+  std::mutex rx_pause_mutex_;
+  std::condition_variable rx_pause_cv_;
 
   // One ibv_context + PD per opened device, keyed by device name.
   std::unordered_map<std::string, struct ibv_context*> ctx_map_;
