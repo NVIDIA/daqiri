@@ -158,6 +158,28 @@ def test_eight_interface_pairs_allocate_unique_connections_and_queues(
         assert 32 * (args.rx_depth + args.tx_depth // args.batch_size) <= topology.ROCE_BURST_SLOTS
 
 
+@pytest.mark.parametrize("bidirectional", [False, True])
+def test_roce_interface_pairs_respect_local_connection_limit(frontend, raw_ports, monkeypatch,
+                                                            bidirectional):
+    topology = importlib.import_module("daqiri_config.perftest")
+    monkeypatch.setattr(topology, "run_ip", lambda *_: [
+        {"ifname": f"p{i}", "addr_info": [{"local": f"192.0.2.{i + 1}"}]} for i in range(16)
+    ])
+    command = ["bw", "--transport", "roce", "--topology", "same-host"]
+    for i in range(0, 16, 2):
+        command += ["--interface-pair", f"p{i},p{i + 1}"]
+    if bidirectional:
+        command.append("--bidirectional")
+
+    args = frontend.parse_args([*command, "--queues", "8"])
+    frontend.resolve(args)
+    document = frontend.build_config(args, 0, hardware=False, rtt=False)
+    assert len(document["perftest"]["lanes"]) == 128
+
+    with pytest.raises(frontend.ConfigError, match="requires 144 local connections.*at most 128"):
+        frontend.resolve(frontend.parse_args([*command, "--queues", "9"]))
+
+
 @pytest.mark.parametrize("transport", ["tcp", "udp", "roce"])
 def test_pair_ip_selection_and_repeated_addresses(frontend, raw_ports, monkeypatch, transport):
     topology = importlib.import_module("daqiri_config.perftest")

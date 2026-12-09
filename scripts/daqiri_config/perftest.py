@@ -27,6 +27,8 @@ IBVERBS_DEFAULT_RX_BUFFER_MIN = 1024
 SOCKET_PAYLOAD_FIELD_MAX = 65535
 WORKER_LENGTH_MAX = 2**31 - 1
 ROCE_MAX_WR = 1024
+# One RX/TX ring pair per local connection (RdmaEngine::MAX_RDMA_CONNECTIONS).
+ROCE_MAX_CONNECTIONS = 128
 ROCE_DEFAULT_REGION_BYTES = 256 * 1024**2  # 4096 buffers of 64 KiB.
 # A single receive occupies one of the engine's shared TX burst slots.
 # Keep this capacity in sync with RdmaEngine::setup_pools_and_rings().
@@ -436,6 +438,11 @@ def resolve(args) -> list[str]:
                 args.local_route = True
                 if all(ipaddress.IPv4Address(x).is_loopback for x in (local, peer)):
                     break
+
+    connection_count = len(args.endpoints) * args.queues
+    if args.roce and connection_count > ROCE_MAX_CONNECTIONS:
+        raise ConfigError(f"RoCE layout requires {connection_count} local connections, "
+                          f"but the engine supports at most {ROCE_MAX_CONNECTIONS}. Reduce --queues.")
 
     largest_size = max(args.sizes)
     roce_buffers = max(1, ROCE_DEFAULT_REGION_BYTES // largest_size)

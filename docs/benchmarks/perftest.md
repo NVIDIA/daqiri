@@ -54,7 +54,9 @@ use distinct, non-loopback IPv4 addresses on RoCE-capable interfaces. A RoCE
 pair can use two IP addresses on the same netdev for a local smoke test.
 Pairs that use different netdevs need an RDMA CM route between the two
 addresses on the host. The first endpoint opens the connection to the second,
-including in bidirectional mode.
+including in bidirectional mode. The RoCE engine has 128 local connection
+slots. Each queue uses one slot on each side, so a same-host run with eight
+pairs supports up to eight queues per pair.
 For example, this command creates two sets of TCP connections on loopback.
 
 ```bash
