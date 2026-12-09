@@ -55,5 +55,49 @@ daqiri:
     daqiri::shutdown();
     return 1;
   }
-  return status == daqiri::Status::INTERNAL_ERROR ? 0 : 1;
+  if (status != daqiri::Status::INTERNAL_ERROR) {
+    return 1;
+  }
+
+  const std::string pcie_config = R"yaml(daqiri:
+  cfg:
+    version: 1
+    stream_type: pcie
+    loopback: sw
+    master_core: 0
+    memory_regions:
+      - name: GPU
+        kind: device
+        owned: true
+        affinity: 0
+        num_bufs: 1
+        buf_size: 4096
+    interfaces:
+      - name: pcie0
+        address: loopback
+        rx:
+          queues:
+            - name: rx0
+              id: 0
+              cpu_core: 0
+              batch_size: 1
+              memory_regions: [GPU]
+)yaml";
+  daqiri::NetworkConfig parsed;
+  if (daqiri::parse_network_config_from_yaml_string(pcie_config, parsed) !=
+      daqiri::Status::SUCCESS) {
+    return 1;
+  }
+  // Rejection must precede engine resolution and external pointer validation.
+  parsed.common_.engine_type = daqiri::EngineType::UNKNOWN;
+  alignas(256) char buffer[4096]{};
+  const daqiri::MemoryRegionBindings bindings{{"GPU", {buffer, sizeof(buffer)}}};
+  const auto bound_status = daqiri::daqiri_init(parsed, bindings);
+  if (bound_status == daqiri::Status::SUCCESS) {
+    daqiri::shutdown();
+  }
+  return bound_status == daqiri::Status::INVALID_PARAMETER &&
+                 parsed.common_.engine_type == daqiri::EngineType::UNKNOWN
+             ? 0
+             : 1;
 }

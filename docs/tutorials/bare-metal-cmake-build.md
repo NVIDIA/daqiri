@@ -284,6 +284,7 @@ need to enable a specific feature or adjust the build for a particular host.
 | `BUILD_TESTING` | `ON` | Builds and registers the hardware-free C++ tests under `tests/cpp/` with CTest. Set to `OFF` to omit test targets from a production-only build. |
 | `DAQIRI_ENABLE_GDS` | `OFF` | Enables cuFile-backed burst file writes from CUDA device memory. Enable only on systems with a working GDS runtime. |
 | `DAQIRI_ENABLE_OTEL_METRICS` | `OFF` | Enables OpenTelemetry metrics instrumentation. Applications still configure the SDK reader/exporter. |
+| `DAQIRI_ENABLE_PCIE` | `OFF` | Builds the experimental PCIe stream and its benchmark. See [PCIe / GPUDirect Benchmarking](../benchmarks/pcie_benchmarking.md). |
 | `DAQIRI_ENABLE_S3` | `OFF` | Enables AWS SDK-backed asynchronous raw packet writes to S3-compatible object stores. |
 | `DAQIRI_REORDER_GPU_PROFILE` | `OFF` | Adds CUDA event timing around reorder kernels. Enable only while profiling. |
 | `DAQIRI_PREFER_SYSTEM_YAML_CPP` | `OFF` | Prefer a system `yaml-cpp` instead of the vendored submodule. Keep `OFF` when a conda/miniforge environment is on `PATH`. |

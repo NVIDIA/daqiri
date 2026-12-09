@@ -19,6 +19,7 @@ ARG DAQIRI_BASE_TARGET=dpdk
 ARG DAQIRI_ENGINE="dpdk ibverbs"
 ARG DAQIRI_BUILD_PYTHON=OFF
 ARG DAQIRI_ENABLE_S3=OFF
+ARG DAQIRI_ENABLE_PCIE=OFF
 ARG BUILD_SHARED_LIBS=ON
 ARG DAQIRI_ENABLE_OTEL_METRICS=OFF
 ARG AWS_SDK_CPP_VERSION=1.11.822
@@ -304,6 +305,7 @@ FROM ${DAQIRI_BASE_TARGET} AS daqiri-build
 ARG DAQIRI_ENGINE
 ARG DAQIRI_BUILD_PYTHON
 ARG DAQIRI_ENABLE_S3
+ARG DAQIRI_ENABLE_PCIE
 ARG BUILD_SHARED_LIBS
 ARG DAQIRI_ENABLE_OTEL_METRICS
 
@@ -314,7 +316,11 @@ RUN rm -rf build
 # Docker builds have no NVIDIA driver injection. The config checks use no CUDA
 # calls, but their linked libdaqiri still requires the driver library to load.
 # Expose the toolkit stub under its SONAME only for these checks, then remove it.
-RUN cmake -S . -B build \
+RUN DAQIRI_CMAKE_ENGINE="${DAQIRI_ENGINE}" \
+    && if [[ "${DAQIRI_CMAKE_ENGINE}" == "__daqiri_no_optional_engines__" ]]; then \
+         DAQIRI_CMAKE_ENGINE=""; \
+       fi \
+    && cmake -S . -B build \
       -DCMAKE_BUILD_TYPE=Release \
       -DCMAKE_INSTALL_PREFIX=/opt/daqiri \
       -DCMAKE_CUDA_ARCHITECTURES=all-major \
@@ -322,7 +328,8 @@ RUN cmake -S . -B build \
       -DDAQIRI_BUILD_PYTHON=${DAQIRI_BUILD_PYTHON} \
       -DDAQIRI_ENABLE_OTEL_METRICS=${DAQIRI_ENABLE_OTEL_METRICS} \
       -DDAQIRI_ENABLE_S3=${DAQIRI_ENABLE_S3} \
-      -DDAQIRI_ENGINE="${DAQIRI_ENGINE}" \
+      -DDAQIRI_ENABLE_PCIE=${DAQIRI_ENABLE_PCIE} \
+      -DDAQIRI_ENGINE="${DAQIRI_CMAKE_ENGINE}" \
     && cmake --build build -j "$(nproc)" \
     && cuda_stub_dir="$(mktemp -d)" \
     && ln -s /usr/local/cuda/lib64/stubs/libcuda.so "${cuda_stub_dir}/libcuda.so.1" \
