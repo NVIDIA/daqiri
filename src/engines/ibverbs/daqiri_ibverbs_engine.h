@@ -804,10 +804,10 @@ class IbverbsEngine : public Engine {
     struct mlx5dv_dr_action* tag = nullptr;
   };
 
-  bool prepare_flow_transforms(int port, const char* name, struct mlx5dv_dr_domain* domain,
-                               const std::vector<FlowAction>& actions, FlowId flow_id,
-                               struct mlx5dv_dr_action* destination,
-                               std::unique_ptr<FlowTransforms>& transforms);
+  Status prepare_flow_transforms(int port, const char* name, struct mlx5dv_dr_domain* domain,
+                                 const std::vector<FlowAction>& actions, FlowId flow_id,
+                                 struct mlx5dv_dr_action* destination,
+                                 std::unique_ptr<FlowTransforms>& transforms);
 
   // ---- dynamic RX flow lifecycle ----
   enum class DynamicFlowState { ACTIVE, DELETING };
@@ -966,14 +966,14 @@ class IbverbsEngine : public Engine {
                                          struct ibv_context* ctx, bool initialize_flex,
                                          PortSteering** steering);
 
-  bool create_dr_rule_locked(int port, PortSteering& st, uint16_t criteria,
-                             struct mlx5dv_flow_match_parameters* mask,
-                             struct mlx5dv_flow_match_parameters* value,
-                             struct mlx5dv_dr_action* destination_action, uint16_t primary_queue,
-                             const RssDestinationPtr& rss_destination, int priority, FlowId flow_id,
-                             const char* desc, DynamicFlowEntry* dynamic_entry,
-                             const std::vector<FlowAction>& transforms = {},
-                             struct mlx5dv_dr_action* terminal_action = nullptr);
+  Status create_dr_rule_locked(int port, PortSteering& st, uint16_t criteria,
+                               struct mlx5dv_flow_match_parameters* mask,
+                               struct mlx5dv_flow_match_parameters* value,
+                               struct mlx5dv_dr_action* destination_action, uint16_t primary_queue,
+                               const RssDestinationPtr& rss_destination, int priority,
+                               FlowId flow_id, const char* desc, DynamicFlowEntry* dynamic_entry,
+                               const std::vector<FlowAction>& transforms = {},
+                               struct mlx5dv_dr_action* terminal_action = nullptr);
   Status resolve_rx_destination(int port, PortSteering& st, const FlowAction& queue_action,
                                 bool inner, struct mlx5dv_dr_action** action,
                                 uint16_t* primary_queue, RssDestinationPtr* rss_destination);

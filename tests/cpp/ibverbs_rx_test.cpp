@@ -83,16 +83,16 @@ class IbverbsEngineRxTestPeer {
   static void transform_rule_levels() {
     static int root_rules;
     static int child_rules;
-    static bool reject_child;
+    static int child_error;
     root_rules = child_rules = 0;
-    reject_child = true;
+    child_error = EOPNOTSUPP;
     auto* root = reinterpret_cast<mlx5dv_dr_table*>(1);
     auto* tir = reinterpret_cast<mlx5dv_dr_action*>(1);
     detail::RawVerbsApi verbs{};
     verbs.dv_dr_table_create = [](mlx5dv_dr_domain*, uint32_t level) {
       require(level == 1, "VLAN child table must be non-root");
-      if (reject_child) {
-        errno = EOPNOTSUPP;
+      if (child_error != 0) {
+        errno = child_error;
         return static_cast<mlx5dv_dr_table*>(nullptr);
       }
       return reinterpret_cast<mlx5dv_dr_table*>(2);
@@ -154,13 +154,17 @@ class IbverbsEngineRxTestPeer {
     mlx5dv_flow_match_parameters empty{};
     FlowAction pop{};
     pop.type_ = FlowType::VLAN_POP;
-    require(!engine.create_dr_rule_locked(0, steering, 1, &empty, &empty, tir, 0, {}, 3, 101, "pop",
-                                          nullptr, {pop}) &&
+    require(engine.create_dr_rule_locked(0, steering, 1, &empty, &empty, tir, 0, {}, 3, 101, "pop",
+                                         nullptr, {pop}) == Status::NOT_SUPPORTED &&
                 root_rules == 0,
             "unsupported VLAN steering must fail before publishing a root rule");
-    reject_child = false;
+    child_error = EPERM;
     require(engine.create_dr_rule_locked(0, steering, 1, &empty, &empty, tir, 0, {}, 3, 101, "pop",
-                                         nullptr, {pop}),
+                                         nullptr, {pop}) == Status::GENERIC_FAILURE,
+            "permission errors must retain their existing failure status");
+    child_error = 0;
+    require(engine.create_dr_rule_locked(0, steering, 1, &empty, &empty, tir, 0, {}, 3, 101, "pop",
+                                         nullptr, {pop}) == Status::SUCCESS,
             "matched VLAN-pop rule failed");
     require(engine.drop_all_traffic(0) == Status::SUCCESS &&
                 engine.allow_all_traffic(0) == Status::SUCCESS && child_rules == 1 &&
@@ -171,13 +175,13 @@ class IbverbsEngineRxTestPeer {
     decap.type_ = FlowType::TUNNEL_DECAP;
     decap.tunnel_.type_ = TunnelType::VXLAN;
     require(engine.create_dr_rule_locked(0, steering, 1, &empty, &empty, tir, 0, {}, 3, 0, "decap",
-                                         nullptr, {decap}) &&
+                                         nullptr, {decap}) == Status::SUCCESS &&
                 root_rules == 3,
             "tunnel decap rule failed");
 
     // EtherType-only eCPRI matches need no parser object. An unsupported child
     // table must reject both installers before either can publish a root rule.
-    reject_child = true;
+    child_error = EOPNOTSUPP;
     auto& intf = engine.cfg_.ifs_.emplace_back();
     intf.port_id_ = 0;
     intf.rx_.queues_.emplace_back().common_.id_ = 0;
@@ -193,17 +197,20 @@ class IbverbsEngineRxTestPeer {
     static_flow.id_ = 101;
     static_flow.match_.type_ = FlowMatchType::ECPRI;
     static_flow.actions_ = {pop, FlowAction{}};
-    require(engine.install_port_flows() == Status::GENERIC_FAILURE && root_rules == 3,
+    require(engine.install_port_flows() == Status::NOT_SUPPORTED && root_rules == 3,
             "static eCPRI VLAN pop bypassed the child table");
     FlowRuleConfig dynamic_flow{};
     dynamic_flow.name_ = "dynamic eCPRI pop";
     dynamic_flow.match_ = static_flow.match_;
     dynamic_flow.actions_ = static_flow.actions_;
-    IbverbsEngine::DynamicFlowEntry entry;
-    require(engine.install_flow_rule_locked(0, steering, intf, dynamic_flow, 101, 3, &entry) ==
-                    Status::GENERIC_FAILURE &&
-                root_rules == 3,
-            "dynamic eCPRI VLAN pop bypassed the child table");
+    engine.initialized_ = true;
+    FlowOpId op_id = 0;
+    FlowOpResult result;
+    require(engine.add_rx_flow_async(0, dynamic_flow, &op_id) == Status::SUCCESS && op_id != 0,
+            "dynamic eCPRI VLAN pop must reach asynchronous completion");
+    require(engine.poll_flow_op(&result) == Status::SUCCESS && result.op_id_ == op_id &&
+                result.status_ == Status::NOT_SUPPORTED && result.flow_id_ == 0 && root_rules == 3,
+            "dynamic eCPRI VLAN pop must report unsupported steering without a flow ID");
   }
 
   static void geometry() {

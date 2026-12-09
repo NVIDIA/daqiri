@@ -948,8 +948,10 @@ stays on one queue; balanced packet totals require enough distinct, reasonably
 balanced tuples. Multi-queue RSS is unsupported for eCPRI and reorder-owned
 flows, and hardware creation errors are returned rather than falling back to a
 single queue. Use ordered `actions` when a raw DPDK or raw ibverbs dynamic rule needs hardware
-VLAN pop or VXLAN/GRE/NVGRE decapsulation before the final queue action. Static TX
-encapsulation/push rules are configured in YAML under `tx.flows`.
+VLAN pop or VXLAN/GRE/NVGRE decapsulation before the final queue action. On raw
+ibverbs, the async completion reports `NOT_SUPPORTED` for VLAN rules if the mlx5
+provider reports that non-root NIC steering is unsupported. Configure static TX
+encapsulation and VLAN push under `tx.flows` in YAML.
 
 ## Constants
 

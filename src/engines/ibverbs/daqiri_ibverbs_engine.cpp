@@ -16,6 +16,7 @@
  */
 
 #include "src/engines/ibverbs/daqiri_ibverbs_engine.h"
+#include "src/engine_init_status.h"
 #include "src/engines/ibverbs/mlx5_prm_min.h"
 #include "src/kernels.h"
 #include "src/net_neighbor.h"
@@ -2048,11 +2049,11 @@ IbverbsEngine::FlowTransforms::~FlowTransforms() {
   }
 }
 
-bool IbverbsEngine::prepare_flow_transforms(int port, const char* name,
-                                            struct mlx5dv_dr_domain* domain,
-                                            const std::vector<FlowAction>& actions, FlowId flow_id,
-                                            struct mlx5dv_dr_action* destination,
-                                            std::unique_ptr<FlowTransforms>& transforms) {
+Status IbverbsEngine::prepare_flow_transforms(int port, const char* name,
+                                              struct mlx5dv_dr_domain* domain,
+                                              const std::vector<FlowAction>& actions,
+                                              FlowId flow_id, struct mlx5dv_dr_action* destination,
+                                              std::unique_ptr<FlowTransforms>& transforms) {
   const bool uses_vlan = std::any_of(actions.begin(), actions.end(), [](const FlowAction& action) {
     return action.type_ == FlowType::VLAN_PUSH || action.type_ == FlowType::VLAN_POP;
   });
@@ -2083,7 +2084,7 @@ bool IbverbsEngine::prepare_flow_transforms(int port, const char* name,
         std::vector<uint8_t> header;
         if (encap && !build_tunnel_encap_buffer(action, header)) {
           DAQIRI_LOG_ERROR("Flow '{}' on port {} could not build tunnel headers", name, port);
-          return false;
+          return Status::GENERIC_FAILURE;
         }
         const auto type = encap ? MLX5DV_FLOW_ACTION_PACKET_REFORMAT_TYPE_L2_TO_L2_TUNNEL
                                 : MLX5DV_FLOW_ACTION_PACKET_REFORMAT_TYPE_L2_TUNNEL_TO_L2;
@@ -2093,18 +2094,18 @@ bool IbverbsEngine::prepare_flow_transforms(int port, const char* name,
         break;
       }
       default:
-        return false;
+        return Status::GENERIC_FAILURE;
     }
     if (hw_action == nullptr) {
       DAQIRI_LOG_ERROR("Flow '{}' on port {} could not create mlx5 transform action: {}", name,
                        port, strerror(errno));
-      return false;
+      return Status::GENERIC_FAILURE;
     }
     transforms->actions.push_back(hw_action);
   }
 
   if (!uses_vlan) {
-    return true;
+    return Status::SUCCESS;
   }
 
   // Native VLAN actions require a non-root table. Keep the original match and
@@ -2112,9 +2113,10 @@ bool IbverbsEngine::prepare_flow_transforms(int port, const char* name,
   auto& child = *transforms;
   child.table = verbs_->dv_dr_table_create(domain, 1);
   if (child.table == nullptr) {
+    const int error = errno;
     DAQIRI_LOG_ERROR("VLAN flow '{}' on port {} requires a non-root mlx5 steering table: {}", name,
-                     port, strerror(errno));
-    return false;
+                     port, strerror(error));
+    return error == EOPNOTSUPP ? Status::NOT_SUPPORTED : Status::GENERIC_FAILURE;
   }
   // With no criteria, the child matcher and rule need no match data.
   struct mlx5dv_flow_match_parameters match{};
@@ -2122,7 +2124,7 @@ bool IbverbsEngine::prepare_flow_transforms(int port, const char* name,
   if (child.matcher == nullptr) {
     DAQIRI_LOG_ERROR("VLAN flow '{}' on port {} could not create child matcher: {}", name, port,
                      strerror(errno));
-    return false;
+    return Status::GENERIC_FAILURE;
   }
   auto child_actions = child.actions;
   if (flow_id != 0) {
@@ -2130,7 +2132,7 @@ bool IbverbsEngine::prepare_flow_transforms(int port, const char* name,
     if (child.tag == nullptr) {
       DAQIRI_LOG_ERROR("VLAN flow '{}' on port {} could not create tag: {}", name, port,
                        strerror(errno));
-      return false;
+      return Status::GENERIC_FAILURE;
     }
     child_actions.push_back(child.tag);
   }
@@ -2143,25 +2145,25 @@ bool IbverbsEngine::prepare_flow_transforms(int port, const char* name,
   if (child.rule == nullptr) {
     DAQIRI_LOG_ERROR("VLAN flow '{}' on port {} could not install child rule: {}", name, port,
                      strerror(errno));
-    return false;
+    return Status::GENERIC_FAILURE;
   }
   child.jump = verbs_->dv_dr_action_create_dest_table(child.table);
   if (child.jump == nullptr) {
     DAQIRI_LOG_ERROR("VLAN flow '{}' on port {} could not create table jump: {}", name, port,
                      strerror(errno));
-    return false;
+    return Status::GENERIC_FAILURE;
   }
   const int sync = verbs_->dv_dr_domain_sync(
       domain, MLX5DV_DR_DOMAIN_SYNC_FLAGS_SW | MLX5DV_DR_DOMAIN_SYNC_FLAGS_HW);
   if (sync != 0) {
     DAQIRI_LOG_ERROR("VLAN flow '{}' on port {} could not sync child table: {}", name, port,
                      strerror(sync));
-    return false;
+    return Status::GENERIC_FAILURE;
   }
-  return true;
+  return Status::SUCCESS;
 }
 
-bool IbverbsEngine::create_dr_rule_locked(
+Status IbverbsEngine::create_dr_rule_locked(
     int port, PortSteering& st, uint16_t criteria, struct mlx5dv_flow_match_parameters* mask,
     struct mlx5dv_flow_match_parameters* value, struct mlx5dv_dr_action* destination_action,
     uint16_t primary_queue, const RssDestinationPtr& rss_destination, int priority, FlowId flow_id,
@@ -2171,12 +2173,13 @@ bool IbverbsEngine::create_dr_rule_locked(
       terminal_action != nullptr ? terminal_action : destination_action;
   if (terminal == nullptr) {
     DAQIRI_LOG_ERROR("Flow '{}' on port {} has no terminal steering action", desc, port);
-    return false;
+    return Status::GENERIC_FAILURE;
   }
   std::unique_ptr<FlowTransforms> transforms;
-  if (!prepare_flow_transforms(port, desc, st.domain, flow_actions, flow_id, terminal,
-                               transforms)) {
-    return false;
+  if (const Status status = prepare_flow_transforms(port, desc, st.domain, flow_actions, flow_id,
+                                                    terminal, transforms);
+      status != Status::SUCCESS) {
+    return status;
   }
   const bool uses_child = transforms && transforms->jump != nullptr;
 
@@ -2184,7 +2187,7 @@ bool IbverbsEngine::create_dr_rule_locked(
       verbs_->dv_dr_matcher_create(st.table, priority, criteria, mask);
   if (matcher == nullptr) {
     DAQIRI_LOG_CRITICAL("dr_matcher_create failed (port {} {}): {}", port, desc, strerror(errno));
-    return false;
+    return Status::GENERIC_FAILURE;
   }
 
   struct mlx5dv_dr_action* tag_action = nullptr;
@@ -2195,7 +2198,7 @@ bool IbverbsEngine::create_dr_rule_locked(
       DAQIRI_LOG_CRITICAL("dr_action_create_tag({}) failed (port {} {}): {}", flow_id, port, desc,
                           strerror(errno));
       verbs_->dv_dr_matcher_destroy(matcher);
-      return false;
+      return Status::GENERIC_FAILURE;
     }
     actions.push_back(tag_action);
   }
@@ -2215,7 +2218,7 @@ bool IbverbsEngine::create_dr_rule_locked(
       verbs_->dv_dr_action_destroy(tag_action);
     }
     verbs_->dv_dr_matcher_destroy(matcher);
-    return false;
+    return Status::GENERIC_FAILURE;
   }
 
   if (dynamic_entry != nullptr) {
@@ -2227,7 +2230,7 @@ bool IbverbsEngine::create_dr_rule_locked(
     dynamic_entry->rss_destination = rss_destination;
     dynamic_entry->transforms = std::move(transforms);
     dynamic_entry->state = DynamicFlowState::ACTIVE;
-    return true;
+    return Status::SUCCESS;
   }
 
   st.matchers.push_back(matcher);
@@ -2245,7 +2248,7 @@ bool IbverbsEngine::create_dr_rule_locked(
   spec.value_sz = std::min(value->match_sz, sizeof(spec.value));
   memcpy(spec.value, value->match_buf, spec.value_sz);
   st.rule_specs.push_back(spec);
-  return true;
+  return Status::SUCCESS;
 }
 
 Status IbverbsEngine::install_flow_rule_locked(int port, PortSteering& st,
@@ -2323,13 +2326,12 @@ Status IbverbsEngine::install_flow_rule_locked(int port, PortSteering& st,
     DEVX_SET(fte_match_set_misc4, m4_value, prog_sample_field_value_0,
              mt.flex_item_match_.val_ & mt.flex_item_match_.mask_);
 
-    const bool ok =
-        create_dr_rule_locked(port, st, MLX5_DR_MATCH_CRITERIA_OUTER | MLX5_DR_MATCH_CRITERIA_MISC4,
-                              reinterpret_cast<struct mlx5dv_flow_match_parameters*>(&mask),
-                              reinterpret_cast<struct mlx5dv_flow_match_parameters*>(&value),
-                              destination_action, primary_queue, rss_destination, priority, flow_id,
-                              flow.name_.c_str(), dynamic_entry, actions, terminal_action);
-    return ok ? Status::SUCCESS : Status::GENERIC_FAILURE;
+    return create_dr_rule_locked(
+        port, st, MLX5_DR_MATCH_CRITERIA_OUTER | MLX5_DR_MATCH_CRITERIA_MISC4,
+        reinterpret_cast<struct mlx5dv_flow_match_parameters*>(&mask),
+        reinterpret_cast<struct mlx5dv_flow_match_parameters*>(&value), destination_action,
+        primary_queue, rss_destination, priority, flow_id, flow.name_.c_str(), dynamic_entry,
+        actions, terminal_action);
   }
 
   if (mt.type_ == FlowMatchType::ECPRI) {
@@ -2343,12 +2345,10 @@ Status IbverbsEngine::install_flow_rule_locked(int port, PortSteering& st,
       return Status::GENERIC_FAILURE;
     }
     return create_dr_rule_locked(
-               port, st, criteria, reinterpret_cast<struct mlx5dv_flow_match_parameters*>(&mask),
-               reinterpret_cast<struct mlx5dv_flow_match_parameters*>(&value), destination_action,
-               primary_queue, rss_destination, priority, flow_id, flow.name_.c_str(), dynamic_entry,
-               actions, terminal_action)
-               ? Status::SUCCESS
-               : Status::GENERIC_FAILURE;
+        port, st, criteria, reinterpret_cast<struct mlx5dv_flow_match_parameters*>(&mask),
+        reinterpret_cast<struct mlx5dv_flow_match_parameters*>(&value), destination_action,
+        primary_queue, rss_destination, priority, flow_id, flow.name_.c_str(), dynamic_entry,
+        actions, terminal_action);
   }
 
   DrMatchParam mask{}, value{};
@@ -2450,12 +2450,11 @@ Status IbverbsEngine::install_flow_rule_locked(int port, PortSteering& st,
     return Status::INVALID_PARAMETER;
   }
 
-  const bool ok = create_dr_rule_locked(
+  return create_dr_rule_locked(
       port, st, criteria, reinterpret_cast<struct mlx5dv_flow_match_parameters*>(&mask),
       reinterpret_cast<struct mlx5dv_flow_match_parameters*>(&value), destination_action,
       primary_queue, rss_destination, priority, flow_id, flow.name_.c_str(), dynamic_entry, actions,
       terminal_action);
-  return ok ? Status::SUCCESS : Status::GENERIC_FAILURE;
 }
 
 bool IbverbsEngine::probe_send_scheduling(struct ibv_context* ctx) {
@@ -3212,12 +3211,13 @@ Status IbverbsEngine::install_port_flows() {
                  mt.flex_item_match_.mask_);
         DEVX_SET(fte_match_set_misc4, m4_val, prog_sample_field_value_0,
                  mt.flex_item_match_.val_ & mt.flex_item_match_.mask_);
-        if (!add_rule(MLX5_DR_MATCH_CRITERIA_OUTER | MLX5_DR_MATCH_CRITERIA_MISC4,
-                      reinterpret_cast<struct mlx5dv_flow_match_parameters*>(&fmask),
-                      reinterpret_cast<struct mlx5dv_flow_match_parameters*>(&fval),
-                      destination_action, rss_destination, prio++, fl.id_, fl.name_.c_str(),
-                      actions)) {
-          return Status::GENERIC_FAILURE;
+        if (const Status status = add_rule(
+                MLX5_DR_MATCH_CRITERIA_OUTER | MLX5_DR_MATCH_CRITERIA_MISC4,
+                reinterpret_cast<struct mlx5dv_flow_match_parameters*>(&fmask),
+                reinterpret_cast<struct mlx5dv_flow_match_parameters*>(&fval), destination_action,
+                rss_destination, prio++, fl.id_, fl.name_.c_str(), actions);
+            status != Status::SUCCESS) {
+          return status;
         }
         DAQIRI_LOG_INFO(
             "Flow '{}' (flex item {}) -> queue {} (port {}): udp_dst={} sample==0x{:x}/0x{:x}",
@@ -3240,11 +3240,12 @@ Status IbverbsEngine::install_port_flows() {
                 reinterpret_cast<uint8_t*>(eval.buf), &ecrit) != Status::SUCCESS) {
           return Status::GENERIC_FAILURE;
         }
-        if (!add_rule(ecrit, reinterpret_cast<struct mlx5dv_flow_match_parameters*>(&emask),
-                      reinterpret_cast<struct mlx5dv_flow_match_parameters*>(&eval),
-                      destination_action, rss_destination, prio++, fl.id_, fl.name_.c_str(),
-                      actions)) {
-          return Status::GENERIC_FAILURE;
+        if (const Status status = add_rule(
+                ecrit, reinterpret_cast<struct mlx5dv_flow_match_parameters*>(&emask),
+                reinterpret_cast<struct mlx5dv_flow_match_parameters*>(&eval), destination_action,
+                rss_destination, prio++, fl.id_, fl.name_.c_str(), actions);
+            status != Status::SUCCESS) {
+          return status;
         }
         DAQIRI_LOG_INFO(
             "Flow '{}' (eCPRI) -> queue {} (port {}): msg_type={}(matched={}) id={}(matched={})",
@@ -3355,11 +3356,12 @@ Status IbverbsEngine::install_port_flows() {
         DAQIRI_LOG_WARN("Flow '{}' has no supported match field; skipping", fl.name_);
         continue;
       }
-      if (!add_rule(crit, reinterpret_cast<struct mlx5dv_flow_match_parameters*>(&mask),
-                    reinterpret_cast<struct mlx5dv_flow_match_parameters*>(&val),
-                    destination_action, rss_destination, prio++, fl.id_, fl.name_.c_str(),
-                    actions)) {
-        return Status::GENERIC_FAILURE;
+      if (const Status status = add_rule(
+              crit, reinterpret_cast<struct mlx5dv_flow_match_parameters*>(&mask),
+              reinterpret_cast<struct mlx5dv_flow_match_parameters*>(&val), destination_action,
+              rss_destination, prio++, fl.id_, fl.name_.c_str(), actions);
+          status != Status::SUCCESS) {
+        return status;
       }
       DAQIRI_LOG_INFO("Flow '{}' -> queue {} (port {}): udp_src={} udp_dst={} ipv4_len={}",
                       fl.name_, primary_queue, port, mt.udp_src_, mt.udp_dst_, mt.ipv4_len_);
@@ -3377,10 +3379,12 @@ Status IbverbsEngine::install_port_flows() {
       mask.match_sz = sizeof(mask.buf);
       val.match_sz = sizeof(val.buf);
       IbvRxQueue* dest = by_id.begin()->second;
-      if (!add_rule(0, reinterpret_cast<struct mlx5dv_flow_match_parameters*>(&mask),
-                    reinterpret_cast<struct mlx5dv_flow_match_parameters*>(&val), dest->dr_action,
-                    nullptr, kIbverbsCatchAllPriority, 0, "catch-all")) {
-        return Status::GENERIC_FAILURE;
+      if (const Status status =
+              add_rule(0, reinterpret_cast<struct mlx5dv_flow_match_parameters*>(&mask),
+                       reinterpret_cast<struct mlx5dv_flow_match_parameters*>(&val),
+                       dest->dr_action, nullptr, kIbverbsCatchAllPriority, 0, "catch-all");
+          status != Status::SUCCESS) {
+        return status;
       }
       DAQIRI_LOG_INFO("DevX catch-all flow -> queue {} (port {})", dest->queue_id, port);
     }
@@ -3483,9 +3487,10 @@ Status IbverbsEngine::install_tx_flows() {
       st.matchers.push_back(matcher);
 
       std::unique_ptr<FlowTransforms> transforms;
-      if (!prepare_flow_transforms(port, fl.name_.c_str(), st.domain, flow_config_actions(fl), 0,
-                                   nullptr, transforms)) {
-        return Status::GENERIC_FAILURE;
+      if (const Status status = prepare_flow_transforms(
+              port, fl.name_.c_str(), st.domain, flow_config_actions(fl), 0, nullptr, transforms);
+          status != Status::SUCCESS) {
+        return status;
       }
       if (!transforms) {
         DAQIRI_LOG_ERROR("TX flow '{}' on port {} has no transform action", fl.name_, port);
@@ -4356,12 +4361,18 @@ void IbverbsEngine::initialize() {
   }
 
   // All RX queues (and their TIRs) now exist -- install per-port flow steering.
-  if (install_port_flows() != Status::SUCCESS) {
+  if (const Status status = install_port_flows(); status != Status::SUCCESS) {
     DAQIRI_LOG_CRITICAL("Failed to install RX flow steering");
+    if (status == Status::NOT_SUPPORTED) {
+      detail::EngineInitStatus::report_failure(status);
+    }
     return;
   }
-  if (install_tx_flows() != Status::SUCCESS) {
+  if (const Status status = install_tx_flows(); status != Status::SUCCESS) {
     DAQIRI_LOG_CRITICAL("Failed to install TX flow steering");
+    if (status == Status::NOT_SUPPORTED) {
+      detail::EngineInitStatus::report_failure(status);
+    }
     return;
   }
 
