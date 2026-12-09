@@ -225,6 +225,7 @@ class Lane {
         pair_id(node["pair_id"].as<int>(0)),
         name(node["interface"].as<std::string>()),
         netdev(node["netdev"].as<std::string>("")),
+        tcp_rx_shares_app_cpu(node["tcp_rx_shares_app_cpu"].as<bool>(false)),
         qid_(node["qid"].as<int>()),
         cpu_(node["cpu"].as<int>()),
         rx_app_cpu_(node["rx_app_cpu"].as<int>(cpu_)),
@@ -521,6 +522,7 @@ class Lane {
   const int pair_id;
   const std::string name;
   const std::string netdev;
+  const bool tcp_rx_shares_app_cpu;
 
  private:
   struct FreeRx {
@@ -897,12 +899,19 @@ class Bandwidth {
       std::this_thread::yield();
     }
     const uint64_t end = phase.start + phase.duration;
+    const bool wait_for_tcp_rx =
+        cfg_.tcp && !cfg_.bidirectional && rx && !tx && lane.tcp_rx_shares_app_cpu;
     while (!stopping_ && now_ns() < end) {
       bool active = false;
       if (rx || cfg_.roce) active = lane.poll_bandwidth(result.rx, rx);
       if (rx) lane.refill();
       if (tx) active = lane.send_bandwidth(result.tx) || active;
-      if (!active && !cfg_.roce) std::this_thread::yield();
+      if (!active && wait_for_tcp_rx) {
+        // Let a co-located TCP I/O thread refill the receive queue.
+        std::this_thread::sleep_for(100us);
+      } else if (!active && !cfg_.roce) {
+        std::this_thread::yield();
+      }
     }
     while (!stopping_ && (rx || cfg_.roce) && now_ns() < end + ns(kDrainTime)) {
       const bool active = lane.poll_bandwidth(result.rx_drain, rx);

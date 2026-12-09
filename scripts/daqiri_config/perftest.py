@@ -706,6 +706,10 @@ def build_config(args, case: int, *, hardware: bool, rtt: bool,
                     # Perftest sends without WAIT WQEs.
                     section["accurate_send"] = True
                 if direction == "rx":
+                    if args.transport == "tcp":
+                        # SocketEngine takes its I/O CPU from the first RX queue.
+                        io_cpu = section["queues"][0].get("cpu_core")
+                        lane["tcp_rx_shares_app_cpu"] = io_cpu == lane.get("rx_app_cpu", lane["cpu"])
                     if hardware:
                         section["hardware_timestamps"] = True
                     if args.raw and args.topology != "sw-loopback":

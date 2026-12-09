@@ -629,6 +629,15 @@ def test_cpu_defaults_respect_affinity_and_warn_about_isolation(frontend, monkey
     assert notices == ["IPv4 loopback endpoints use the local kernel path"] + ([warning] if warning else [])
 
 
+def test_tcp_receive_lane_cpu_sharing(frontend):
+    args = frontend.parse_args(["bw", "--transport", "tcp", *LOCAL_STREAM, "--queues", "2",
+                               "--app-cores", "4,5,6,7", "--rx-cores", "4,8,9,7"])
+    frontend.resolve(args)
+    document = frontend.build_config(args, 0, hardware=False, rtt=False)
+    lanes = document["perftest"]["lanes"]
+    assert [lane["tcp_rx_shares_app_cpu"] for lane in lanes] == [True, False, False, True]
+
+
 @pytest.mark.parametrize("test, priority", [("lat", "0"), ("lat", "99"), ("bw", "80")])
 def test_invalid_realtime_priority(frontend, test, priority):
     with pytest.raises(SystemExit):
