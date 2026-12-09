@@ -802,6 +802,7 @@ The workflow sections above show the common call order and ownership rules.
 | `parse_network_config_from_yaml_string(yaml_string)` | `(Status, NetworkConfig)` |
 | `parse_network_config_from_yaml_file(yaml_path)` | `(Status, NetworkConfig)` |
 | `get_engine_type()` | `EngineType` |
+| `get_stream_type()` | `StreamType`. Returns `StreamType.INVALID` while uninitialized. |
 | `shutdown()` | `None` |
 | `pause_rx()` / `resume_rx()` | Return `Status` and pause/resume raw ibverbs RX workers during idle intervals. |
 | `print_stats()` | `None` |
@@ -984,7 +985,7 @@ encapsulation and VLAN push under `tx.flows` in YAML.
 | `Direction` | `RX`, `TX`, `TX_RX` |
 | `BufferLocation` | `CPU`, `GPU`, `CPU_GPU_SPLIT` |
 | `MemoryKind` | `HOST`, `HOST_PINNED`, `HUGE`, `DEVICE`, `NULL_MR`, `INVALID` |
-| `StreamType` | `RAW`, `SOCKET`, `INVALID` |
+| `StreamType` | `RAW`, `SOCKET`, `PCIE` (experimental), `INVALID` |
 | `QueuePollMode` | `INDIRECT`, `DIRECT`, `INVALID` |
 | `TxBufferMode` | `CYCLIC`, `SHARED` |
 | `LoopbackType` | `DISABLED`, `LOOPBACK_TYPE_SW`, `LOOPBACK_TYPE_HW` |
