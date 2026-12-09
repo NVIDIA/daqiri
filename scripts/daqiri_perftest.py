@@ -121,9 +121,9 @@ def interface_list(value: str) -> tuple[str, ...]:
 def interface_pair(value: str) -> tuple[str, str]:
     interfaces = interface_list(value)
     if len(interfaces) != 2:
-        raise argparse.ArgumentTypeError("expected CLIENT,SERVER")
-    client, server = interfaces
-    return client, server
+        raise argparse.ArgumentTypeError("expected FIRST,SECOND")
+    first, second = interfaces
+    return first, second
 
 
 def parse_args(argv: list[str] | None = None):
@@ -138,8 +138,9 @@ def parse_args(argv: list[str] | None = None):
     parser.add_argument("--client-interface")
     parser.add_argument("--server-interface")
     parser.add_argument("--interface-pair", action="append", type=interface_pair,
-                        metavar="CLIENT,SERVER",
-                        help="repeatable interface pair for local same-host raw ibverbs bandwidth")
+                        metavar="FIRST,SECOND",
+                        help="up to eight pairs for local bandwidth (TCP, UDP, raw ibverbs, RoCE); "
+                             "use INTERFACE@IP to select an IPv4 address on an IP transport")
     parser.add_argument("--physical-port-group", action="append", type=interface_list,
                         metavar="INTERFACE[,INTERFACE...]",
                         help="override physical counter discovery with one group per physical port")
@@ -461,6 +462,12 @@ def settings(args, *, for_peer: bool = False) -> dict:
             [args.interfaces[f"pair{i}_{role}"].name for role in ("client", "server")]
             for i in range(1, len(args.interface_pair) + 1)
         ]
+        if args.endpoint_addresses:
+            del result["client_address"], result["server_address"]
+            result["interface_pair_addresses"] = [
+                [args.endpoint_addresses[f"pair{i}_{role}"] for role in ("client", "server")]
+                for i in range(1, len(args.interface_pair) + 1)
+            ]
     # Older peers can still match the settings of an unpaced run.
     if args.pacing_gbps or not for_peer:
         result["requested_pacing_gbps"] = args.pacing_gbps
@@ -702,7 +709,8 @@ def print_configuration(report):
         print(f"  TX pacing      requested {rate:,} Gbps per TX queue{unpaced}")
     if report.get("control"):
         print(f"  Control        {report['control']} (peer timeout {report['peer_timeout']} s)")
-    print(f"  IP addresses   client {settings['client_address']}, server {settings['server_address']}")
+    if "interface_pair_addresses" not in settings:
+        print(f"  IP addresses   client {settings['client_address']}, server {settings['server_address']}")
     if settings["transport"] == "raw":
         print(f"  UDP flow base  {settings['server_port']}")
     elif settings["transport"] == "roce":
@@ -836,15 +844,26 @@ def path_label(args, counters, measurements, local_route) -> str:
         return ("NIC hardware loopback (PHY counters flat)" if valid and
                 all(x.get(name) == 0 for x in valid for name in PHY_PACKETS)
                 else "NIC hardware loopback (PHY counter check unavailable or nonzero)")
-    if local_route:
+    if local_route and (not args.interface_pair or len(args.local_pairs) == len(args.interface_pair)):
         return "local kernel path"
     if args.interface_pair:
-        required = {(row["netdev"], "tx_packets_phy" if row["kind"] == "submitted"
-                     else "rx_packets_phy") for row in measurements}
-        observed = {(netdev, name) for port in counters for netdev in port["member_interfaces"]
-                    for name in PHY_PACKETS if port["phy_packet_delta"].get(name)}
-        return ("physical path verified by directional PHY counters" if required <= observed
+        # The snapshots enclose the whole worker run. A few control packets can
+        # move PHY counters even when the data path is local. A wire port must
+        # account for at least the measured application bytes of its members.
+        port_for_netdev = {name: port["physical_port"] for port in counters
+                           for name in port["member_interfaces"]}
+        required = {}
+        for row in measurements:
+            if row["pair_id"] not in args.local_pairs:
+                name = "tx_bytes_phy" if row["kind"] == "submitted" else "rx_bytes_phy"
+                key = (port_for_netdev.get(row["netdev"]), name)
+                required[key] = required.get(key, 0) + row["bytes"]
+        observed = {(port["physical_port"], name): delta or 0 for port in counters
+                    for name, delta in port["phy_byte_delta"].items()}
+        verified = all(observed.get(key, 0) >= volume for key, volume in required.items())
+        wire = ("physical path verified by directional PHY counters" if verified
                 else "wire path unverified")
+        return f"includes local kernel traffic, {wire} for other pairs" if local_route else wire
     directions = {m["direction"] for m in measurements}
     for direction in directions:
         direction_roles = direction.split("->")
@@ -893,8 +912,20 @@ def main(argv=None) -> int:
                 for path in configs:
                     print(path.read_text(), end="")
                 return 0
-            if args.interface_pair and not args.physical_port_group:
-                args.counter_groups = physical_port_groups(args.interfaces)
+            if args.interface_pair:
+                test_ports = {key: args.interfaces[key] for key, _, pair_id in args.endpoints
+                              if pair_id not in args.local_pairs and args.interfaces[key].bdf}
+                if not args.physical_port_group:
+                    try:
+                        args.counter_groups = physical_port_groups(test_ports)
+                    except ConfigError as exc:
+                        notices.append(str(exc))
+                        warn(str(exc))
+                        args.counter_groups = {}
+                else:
+                    active_names = {intf.name for intf in test_ports.values()}
+                    args.counter_groups = {identity: members for identity, members in args.counter_groups.items()
+                                           if active_names.intersection(members)}
             worker = executable(args, "daqiri_perftest_worker", "examples")
             print(f"{args.transport} {args.topology} {args.role} ports "
                   f"{', '.join(role + '=' + intf.name for role, intf in args.interfaces.items()) or 'none'}",
@@ -999,7 +1030,10 @@ def main(argv=None) -> int:
                     if args.raw:
                         result["frame_size"] = frame_size(args, size)
                     if args.interface_pair:
-                        result["wire_bandwidth"] = wire_bandwidth(counters)
+                        wire_netdevs = {row["netdev"] for row in measurements
+                                        if row["pair_id"] not in args.local_pairs}
+                        sampled = {name for port in counters for name in port["member_interfaces"]}
+                        result["wire_bandwidth"] = wire_bandwidth(counters if wire_netdevs <= sampled else [])
                         result["window"] = results[0]["window"]
                     for sample in samples:
                         sample["size_kind"] = args.size_kind

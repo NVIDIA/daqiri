@@ -39,11 +39,12 @@ def frontend(monkeypatch):
 @pytest.fixture
 def raw_ports(frontend, monkeypatch):
     topology = importlib.import_module("daqiri_config.perftest")
-    ports = {f"p{i}": topology.Interface(f"p{i}", f"0000:03:00.{i}", f"02:00:00:00:00:0{i + 1}")
-             for i in range(4)}
+    ports = {f"p{i}": topology.Interface(f"p{i}", f"0000:03:{i // 8:02x}.{i % 8}",
+                                         f"02:00:00:00:00:{i + 1:02x}")
+             for i in range(16)}
     ports["p0-alias"] = ports["p0"]
     ports["p0-other"] = topology.Interface("p0-other", ports["p0"].bdf, ports["p0"].mac)
-    ports.update({port.bdf: port for port in list(ports.values())[:4]})
+    ports.update({ports[f"p{i}"].bdf: ports[f"p{i}"] for i in range(16)})
 
     def resolve(name, **_):
         if name not in ports:
@@ -93,8 +94,8 @@ def test_invalid_resolved_interface_pairs(frontend, raw_ports, pair, match):
     (["--role", "client"], "requires local"),
     (["--topology", "hw-loopback"], "requires local"),
     (["--engine", "dpdk"], "requires local"),
-    (["--transport", "roce"], "requires local"),
-    (["--interface-pair", "p0,p1"], "at most two"),
+    (["--transport", "roce"], "--engine applies to raw"),
+    (["--interface-pair", "p0,p1"] * 7, "at most 8"),
     (["--server-port", "65529", "--queues", "2"], "port range exceeds"),
     (["--physical-port-group", "p0,p1", "--physical-port-group", "p0,p3"], "exactly once"),
 ])
@@ -108,6 +109,76 @@ def test_interface_pairs_reject_latency_and_duplicates_across_pairs(frontend, ra
         frontend.resolve(frontend.parse_args(["lat", *RAW_PAIRS]))
     with pytest.raises(frontend.ConfigError, match="distinct"):
         frontend.resolve(frontend.parse_args(["bw", *RAW_PAIRS[:-1], "p2,p0"]))
+
+
+@pytest.mark.parametrize("transport", ["raw", "tcp", "udp", "roce"])
+def test_eight_interface_pairs_allocate_unique_connections_and_queues(
+        frontend, raw_ports, monkeypatch, transport):
+    topology = importlib.import_module("daqiri_config.perftest")
+    ips = [f"192.0.2.{i + 1}" for i in range(16)]
+
+    def run_ip(*args):
+        if args[1] == "address":
+            return [{"ifname": f"p{i}", "addr_info": [{"local": ip}]} for i, ip in enumerate(ips)]
+        return [{"type": "local", "dev": "lo"}]
+
+    monkeypatch.setattr(topology, "run_ip", run_ip)
+    command = ["bw", "--topology", "same-host", "--transport", transport, "--queues", "2",
+               "--bidirectional", "--sizes", "64,128"]
+    if transport == "raw":
+        command += ["--engine", "ibverbs"]
+    for i in range(0, 16, 2):
+        first = f"p{i}" if transport == "raw" else f"p{i}@{ips[i]}"
+        command += ["--interface-pair", f"{first},p{i + 1}"]
+    args = frontend.parse_args(command)
+    frontend.resolve(args)
+
+    ports = set()
+    for case in range(2):
+        document = frontend.build_config(args, case, hardware=False, rtt=False)
+        interfaces = document["daqiri"]["cfg"]["interfaces"]
+        lanes = document["perftest"]["lanes"]
+        assert len(lanes) == 32
+        assert len({(lane["netdev"], lane["queue"]) for lane in lanes}) == 32
+        assert len({intf["name"] for intf in interfaces}) == (32 if transport in ("tcp", "udp") else 16)
+        if transport == "raw":
+            selected = {lane["tx_udp_port"] for lane in lanes}
+            assert len(selected) == 32
+        else:
+            selected = {lane["server_port"] for lane in lanes}
+            assert len(selected) == (8 if transport == "roce" else 16)
+            for lane in lanes:
+                first = (lane["pair_id"] - 1) * 2
+                client, server = ips[first:first + 2]
+                assert (lane["local_ip"], lane["peer_ip"]) == (
+                    (client, server) if lane["role"] == "client" else (server, client))
+        assert ports.isdisjoint(selected)
+        ports.update(selected)
+    if transport == "roce":
+        assert 32 * (args.rx_depth + args.tx_depth // args.batch_size) <= topology.ROCE_BURST_SLOTS
+
+
+@pytest.mark.parametrize("transport", ["tcp", "udp", "roce"])
+def test_pair_ip_selection_and_repeated_addresses(frontend, raw_ports, monkeypatch, transport):
+    topology = importlib.import_module("daqiri_config.perftest")
+    monkeypatch.setattr(topology, "run_ip", lambda *_: [
+        {"ifname": "p0", "addr_info": [{"local": "127.0.0.1"}, {"local": "127.0.0.2"}]},
+    ])
+    command = ["bw", "--transport", transport, "--topology", "same-host"]
+    with pytest.raises(frontend.ConfigError, match="needs an explicit IPv4 address"):
+        frontend.resolve(frontend.parse_args([*command, "--interface-pair", "p0,p0"]))
+    with pytest.raises(frontend.ConfigError, match="IPv4 address assigned"):
+        frontend.resolve(frontend.parse_args([*command, "--interface-pair", "p0@127.0.0.3,p0@127.0.0.1"]))
+    pairs = ["--interface-pair", "p0@127.0.0.1,p0@127.0.0.1"] * 2
+    if transport == "roce":
+        with pytest.raises(frontend.ConfigError, match="distinct, non-loopback"):
+            frontend.resolve(frontend.parse_args([*command, *pairs]))
+    else:
+        args = frontend.parse_args([*command, *pairs])
+        frontend.resolve(args)
+        assert args.local_pairs == {1, 2}
+        with pytest.raises(frontend.ConfigError, match="port ranges overlap"):
+            frontend.resolve(frontend.parse_args([*command, *pairs, "--client-port", "18516"]))
 
 
 @pytest.mark.parametrize("bidirectional", [False, True])
@@ -214,12 +285,14 @@ def test_multi_pair_bandwidth_report_samples_each_physical_port_once(
             names.append(name)
             self.name, self.physical_port, self.members = name, physical_port, members
             self.proc = None
-            self.before = {"tx_packets_phy": 0, "rx_packets_phy": 0}
+            self.before = dict.fromkeys((*frontend.PHY_PACKETS, *frontend.PHY_BYTES), 0)
             self.rows = [(3_000_000_000, "tx_bytes_phy", 1e9),
                          (3_000_000_000, "rx_bytes_phy", 2e9)]
 
     monkeypatch.setattr(frontend, "Monitor", Monitor)
-    monkeypatch.setattr(frontend, "phy_counters", lambda _: {"tx_packets_phy": 4, "rx_packets_phy": 5})
+    monkeypatch.setattr(frontend, "phy_counters", lambda _: {
+        "tx_packets_phy": 40, "rx_packets_phy": 50, "tx_bytes_phy": 40000, "rx_bytes_phy": 50000,
+    })
     monkeypatch.setattr(frontend.subprocess, "run", lambda *_, **__: subprocess.CompletedProcess([], 0))
     _, participants = frontend.run_case(args, Path("worker"), path, output, None, False, 0)
     measurements, _, counters = frontend.collect(args, participants, 1024, False)
@@ -240,6 +313,8 @@ def test_multi_pair_bandwidth_report_samples_each_physical_port_once(
     assert "Aggregate wire throughput" in capsys.readouterr().out
     del counters[0]["stable_gbps_samples"]["rx_bytes_phy"]
     assert frontend.wire_bandwidth(counters) == {"tx_gbps": 16, "rx_gbps": None}
+    counters[0]["phy_byte_delta"]["tx_bytes_phy"] = 100
+    assert frontend.path_label(args, counters, measurements, False) == "wire path unverified"
 
 
 def test_socket_queue_pairs_have_distinct_ports_and_regions(frontend):

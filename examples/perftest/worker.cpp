@@ -229,6 +229,10 @@ class Lane {
         cpu_(node["cpu"].as<int>()),
         rx_app_cpu_(node["rx_app_cpu"].as<int>(cpu_)),
         server_port_(node["server_port"].as<uint16_t>()),
+        server_ip_(pair_id ? node[server ? "local_ip" : "peer_ip"].as<std::string>()
+                           : settings.server_ip),
+        client_ip_(pair_id ? node[server ? "peer_ip" : "local_ip"].as<std::string>()
+                           : settings.client_ip),
         rx_flow_id_(node["rx_flow_id"].as<daqiri::FlowId>(0)),
         cfg_(settings),
         packet_(cfg_.tx_buffer_bytes()) {
@@ -311,22 +315,20 @@ class Lane {
     do {
       Status status;
       if (cfg_.roce) {
-        status = server
-                     ? daqiri::rdma_get_server_conn_id(cfg_.server_ip, server_port_, &connection_)
-                     : daqiri::rdma_connect_to_server(cfg_.server_ip, server_port_, cfg_.client_ip,
-                                                      &connection_);
+        status = server ? daqiri::rdma_get_server_conn_id(server_ip_, server_port_, &connection_)
+                        : daqiri::rdma_connect_to_server(server_ip_, server_port_, client_ip_,
+                                                         &connection_);
       } else {
-        status = server
-                     ? daqiri::socket_get_server_conn_id(cfg_.server_ip, server_port_, &connection_)
-                     : daqiri::socket_connect_to_server(cfg_.server_ip, server_port_,
-                                                        cfg_.client_ip, &connection_);
+        status = server ? daqiri::socket_get_server_conn_id(server_ip_, server_port_, &connection_)
+                        : daqiri::socket_connect_to_server(server_ip_, server_port_, client_ip_,
+                                                           &connection_);
       }
       if (status == Status::SUCCESS) {
         uint16_t port_id = 0, queue_id = 0;
         status = cfg_.roce ? daqiri::rdma_get_port_queue(connection_, &port_id, &queue_id)
                            : daqiri::socket_get_port_queue(connection_, &port_id, &queue_id);
         check(status, "resolve connection");
-        if (queue_id != qid_ || (!cfg_.roce && (port < 0 || port_id != port))) {
+        if (queue_id != qid_ || ((!cfg_.roce || pair_id) && (port < 0 || port_id != port))) {
           throw std::runtime_error("connection resolved to an unexpected interface or queue");
         }
         if (cfg_.tcp) {
@@ -743,6 +745,7 @@ class Lane {
 
   int qid_, cpu_, rx_app_cpu_;
   uint16_t server_port_, port_id_ = 0;
+  const std::string server_ip_, client_ip_;
   daqiri::FlowId rx_flow_id_;
   const Settings& cfg_;
   std::optional<daqiri::RawUdpEndpointConfig> sender_config_;

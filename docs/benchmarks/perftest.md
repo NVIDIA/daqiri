@@ -8,7 +8,7 @@ Use `daqiri_perftest` to compare bandwidth and latency with a consistent command
 | --- | --- |
 | `hw-loopback` | Raw ibverbs with `--interface <netdev>`. The NIC returns packets internally on the selected port. |
 | `sw-loopback` | Raw DPDK, one queue pair and no interface argument. DAQIRI returns packets in software. |
-| `same-host --role local` | For raw Ethernet, provide two cabled interfaces with `--client-interface` and `--server-interface`. Raw ibverbs bandwidth also accepts up to two `--interface-pair` options. For IP transports, provide both IPv4 addresses and optionally the two netdevs to verify address assignment. |
+| `same-host --role local` | For bandwidth over TCP, UDP, raw ibverbs, or RoCE, provide up to eight `--interface-pair` options. The single-pair syntax uses `--client-interface` and `--server-interface` for raw Ethernet, or both IPv4 addresses and optionally the netdevs for IP transports. |
 | `same-host` or `two-host` with paired roles | Run once per peer. For raw Ethernet, specify each local `--interface`, the other side’s `--peer-mac`, and the server’s TCP `--control IP:PORT`. For IP transports, specify both IPv4 addresses on each side. Optionally specify the local `--interface` to check address assignment. |
 
 Raw interface arguments accept a netdev or PCI BDF. Use a netdev name when several netdevs map to the same BDF. Paired IP tests use the server address and TCP port 18500 for control by default. Start the server first, then the client with matching test settings. Run each command in its existing network namespace when applicable. Linux can route two local IPs through its local path. Use the directional physical-port counters to confirm a cabled path.
@@ -29,36 +29,53 @@ sudo daqiri_perftest bw --transport raw --engine ibverbs --topology hw-loopback 
   --interface eth1 --queues 2 --sizes 64,1024,4096 --json ibverbs-bw.json
 ```
 
-### Same-host raw ibverbs bandwidth across both Spark PCIe links
+### Same-host bandwidth with multiple interface pairs
 
-Cable the two physical ports together and use one `--interface-pair CLIENT,SERVER`
-per logical interface pair. Supply every endpoint with this option. The
-endpoints must resolve to distinct netdevs and PCI BDFs. Each pair gets `--queues` queues
-per active direction. Traffic flows from client to server by default.
-`--bidirectional` adds simultaneous server-to-client traffic on every pair.
-All lanes share one measurement window per size. Each pair and size case has
-its own UDP steering range starting from `--server-port`.
+Repeat `--interface-pair FIRST,SECOND` up to eight times. By default the first
+endpoint sends and the second receives. With `--bidirectional`, both endpoints
+send and receive simultaneously. Each pair gets `--queues` queues per active
+direction, and all lanes share one measurement window per size.
+
+For raw ibverbs, use netdev names or PCI BDFs for cabled endpoints. Each
+endpoint must resolve to a distinct netdev and PCI BDF. Each pair and size
+has its own UDP steering range starting from `--server-port`.
 
 ```bash
 daqiri_perftest bw --transport raw --engine ibverbs --topology same-host \
-  --interface-pair enp1s0f0np0,enP2p1s0f1np1 \
-  --interface-pair enP2p1s0f0np0,enp1s0f1np1 \
+  --interface-pair eth1,eth2 --interface-pair eth3,eth4 \
   --bidirectional --queues 2 --packet-size 8192 --batch-size 256 \
-  --seconds 25 --json spark-four-interfaces.json
+  --seconds 25 --json raw-multi-pair.json
+```
+
+For TCP, UDP, or RoCE, use a netdev with one IPv4 address, or select a specific
+assigned address with `INTERFACE@IP`. Each pair and size uses a separate port
+range. TCP and UDP can reuse a local netdev and address across pairs. RoCE pairs
+use distinct, non-loopback IPv4 addresses on RoCE-capable interfaces. A RoCE
+pair can use two IP addresses on the same netdev for a local smoke test.
+Pairs that use different netdevs need an RDMA CM route between the two
+addresses on the host. The first endpoint opens the connection to the second,
+including in bidirectional mode.
+For example, this command creates two sets of TCP connections on loopback.
+
+```bash
+daqiri_perftest bw --transport tcp --topology same-host \
+  --interface-pair lo@127.0.0.1,lo@127.0.0.1 \
+  --interface-pair lo@127.0.0.1,lo@127.0.0.1 \
+  --bidirectional --queues 2 --message-size 1024
 ```
 
 Explicit `--app-cores`, `--tx-cores`, and `--rx-cores` lists follow the order
-of the pair options. Within each pair, list the server's queues in ascending
-order, then the client's. With two pairs and two queues, supply one CPU value
+of the pair options. Within each pair, list the second endpoint's queues in
+ascending order, then the first endpoint's. With two pairs and two queues, supply one CPU value
 or eight values per list. For one-way traffic, the lists still have one entry
 per lane. The TX and RX pollers use only the entries for their active lanes.
 
 The launcher groups physical counters by the kernel's `phys_switch_id` and
 `phys_port_name`. When those identifiers are unavailable or ambiguous for the
 test setup, pass one `--physical-port-group INTERFACE[,INTERFACE...]` per
-physical port. Include each test interface exactly once. For the Spark example,
-the explicit groups would be `--physical-port-group enp1s0f0np0,enP2p1s0f0np0`
-and `--physical-port-group enp1s0f1np1,enP2p1s0f1np1`.
+physical port. Include each PCI-backed test interface exactly once. Group
+interfaces together only when they expose counters for the same physical port.
+Application bandwidth remains available when physical counters cannot be grouped.
 
 ## Control the workload
 
