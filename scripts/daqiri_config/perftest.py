@@ -18,6 +18,7 @@ from .core import ConfigError
 from .profiles import RAW_MAX_FRAME_SIZE, UDP_IPV4_HEADER_SIZE
 
 ROLES = ("server", "client")
+MAX_INTERFACE_PAIRS = 8  # Two interfaces per pair, up to MAX_INTERFACES in raw ibverbs.
 MAC = re.compile(r"(?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}")
 BDF = re.compile(r"(?:[0-9a-fA-F]{4}:)?[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-7]")
 MEMORY_KINDS = ("host", "host_pinned", "device", "huge")
@@ -26,6 +27,8 @@ IBVERBS_DEFAULT_RX_BUFFER_MIN = 1024
 SOCKET_PAYLOAD_FIELD_MAX = 65535
 WORKER_LENGTH_MAX = 2**31 - 1
 ROCE_MAX_WR = 1024
+# One RX/TX ring pair per local connection (RdmaEngine::MAX_RDMA_CONNECTIONS).
+ROCE_MAX_CONNECTIONS = 128
 ROCE_DEFAULT_REGION_BYTES = 256 * 1024**2  # 4096 buffers of 64 KiB.
 # A single receive occupies one of the engine's shared TX burst slots.
 # Keep this capacity in sync with RdmaEngine::setup_pools_and_rings().
@@ -93,6 +96,97 @@ def resolve_interface(value: str, sysfs: Path = Path("/sys"), raw: bool = False)
     if raw and (not bdf or not MAC.fullmatch(mac)):
         raise ConfigError(f"{value} must be a PCI-backed Ethernet interface")
     return Interface(value, bdf, mac)
+
+
+def physical_port_groups(interfaces: dict[str, Interface],
+                         sysfs: Path = Path("/sys")) -> dict[str, list[str]]:
+    groups = {}
+    for name in dict.fromkeys(interface.name for interface in interfaces.values()):
+        path = sysfs / "class/net" / name
+        try:
+            switch = (path / "phys_switch_id").read_text().strip()
+            port = (path / "phys_port_name").read_text().strip()
+        except OSError:
+            switch = port = ""
+        if not switch or not port:
+            raise ConfigError(f"cannot identify the physical port for {name}; "
+                              "specify --physical-port-group for each physical port")
+        groups.setdefault(f"{switch}/{port}", []).append(name)
+    return groups
+
+
+def explicit_port_groups(args) -> dict[str, list[str]]:
+    groups = {f"group{i}": [resolve_interface(value, raw=True).name for value in group]
+              for i, group in enumerate(args.physical_port_group, 1)}
+    names = [name for group in groups.values() for name in group]
+    if len(names) != len(set(names)) or set(names) != {
+        intf.name for intf in args.interfaces.values() if intf.bdf
+    }:
+        raise ConfigError("--physical-port-group must list every PCI-backed test interface exactly once")
+    return groups
+
+
+def resolve_interface_pairs(args, warnings: list[str]) -> None:
+    args.endpoints = [(f"pair{pair_id}_{role}", role, pair_id)
+                      for pair_id in range(1, len(args.interface_pair) + 1) for role in ROLES]
+    requested = [value for first, second in args.interface_pair for value in (second, first)]
+    addresses = {} if args.raw else {
+        row["ifname"]: {entry["local"] for entry in row.get("addr_info", [])}
+        for row in run_ip("-4", "address", "show")
+    }
+    args.interfaces = {}
+    for (key, _, _), value in zip(args.endpoints, requested):
+        netdev, separator, address = value.partition("@") if not args.raw else (value, "", "")
+        interface = resolve_interface(netdev, raw=args.raw)
+        args.interfaces[key] = interface
+        if args.raw:
+            continue
+        candidates = addresses.get(interface.name, set())
+        if not separator:
+            if len(candidates) != 1:
+                raise ConfigError(f"{interface.name} needs an explicit IPv4 address (INTERFACE@IP)")
+            address, = candidates
+        if address not in candidates:
+            raise ConfigError(f"{address!r} is not an IPv4 address assigned to {interface.name}")
+        args.endpoint_addresses[key] = address
+
+    interfaces = args.interfaces.values()
+    if args.raw and (len({x.name for x in interfaces}) != len(interfaces)
+                     or len({x.bdf for x in interfaces}) != len(interfaces)):
+        raise ConfigError("--interface-pair requires distinct netdevs and PCI BDFs for raw Ethernet")
+    if args.roce:
+        ips = list(args.endpoint_addresses.values())
+        if len(set(ips)) != len(ips) or any(ipaddress.IPv4Address(ip).is_loopback for ip in ips):
+            raise ConfigError("RoCE interface pairs require distinct, non-loopback IPv4 addresses")
+    if args.physical_port_group:
+        args.counter_groups = explicit_port_groups(args)
+
+    if not args.raw and not args.roce:
+        for key, role, pair_id in args.endpoints:
+            peer_role = "client" if role == "server" else "server"
+            local = args.endpoint_addresses[key]
+            peer = args.endpoint_addresses[f"pair{pair_id}_{peer_role}"]
+            if uses_local_route(local, peer, key, args.interfaces[key], warnings):
+                args.local_pairs.add(pair_id)
+        args.local_route = bool(args.local_pairs)
+
+
+def uses_local_route(local: str, peer: str, role: str,
+                     interface: Interface | None, warnings: list[str]) -> bool:
+    if all(ipaddress.IPv4Address(x).is_loopback for x in (local, peer)):
+        warnings.append("IPv4 loopback endpoints use the local kernel path")
+        return True
+    try:
+        route = run_ip("-4", "route", "get", peer, "from", local)[0]
+    except (ConfigError, IndexError) as exc:
+        warnings.append(f"cannot verify {role} route: {exc}")
+        return False
+    if route.get("type") == "local" or route.get("dev") == "lo":
+        warnings.append(f"{role} route to {peer} stays in the local kernel")
+        return True
+    if interface and route.get("dev") != interface.name:
+        raise ConfigError(f"{role} route to {peer} uses {route.get('dev')}, expected {interface.name}")
+    return False
 
 
 def socket_interfaces(args, roles: tuple[str, ...], warnings: list[str]) -> dict[str, Interface]:
@@ -168,11 +262,31 @@ def raw_directions(args, role: str, rtt: bool) -> tuple[bool, bool]:
     return role == "client" or both, role == "server" or both
 
 
+def pair_case_index(args, case: int, pair_id: int | None) -> int:
+    return ((pair_id or 1) - 1) * len(args.sizes) + case
+
+
+def validate_socket_pair_bindings(args) -> None:
+    bindings = {}
+    # Every size advances both port bases by the same queue count. Check
+    # simultaneous binds in the first case since each case runs separately.
+    for endpoint, role, pair_id in args.endpoints:
+        address = args.endpoint_addresses[endpoint]
+        first_port = getattr(args, f"{role}_port") + pair_case_index(args, 0, pair_id) * args.queues
+        for port in range(first_port, first_port + args.queues):
+            binding = (address, port)
+            if binding in bindings:
+                raise ConfigError(f"socket bind address {address}:{port} is shared by "
+                                  f"{bindings[binding]} and {endpoint}")
+            bindings[binding] = endpoint
+
+
 def resolve_cpus(args, warnings: list[str]) -> None:
     allowed = os.sched_getaffinity(0)
     isolated = isolated_cpus()
     usable = allowed & isolated
-    lane_count = args.queues * len(args.roles)
+    lane_roles = [role for _, role, _ in args.endpoints for _ in range(args.queues)]
+    lane_count = len(lane_roles)
     layout = {"app_cores": range(lane_count)}
     if args.test == "bw" and args.transport == "tcp" and args.bidirectional:
         layout["rx_app_cores"] = range(lane_count)
@@ -185,8 +299,8 @@ def resolve_cpus(args, warnings: list[str]) -> None:
         name = f"{direction}_cores"
         if getattr(args, f"{direction}_poll") == "indirect":
             if args.raw:
-                layout[name] = [i for i in range(lane_count) if raw_directions(
-                    args, args.roles[i // args.queues], paired_latency)[index]]
+                layout[name] = [i for i, role in enumerate(lane_roles)
+                                if raw_directions(args, role, paired_latency)[index]]
             else:
                 # Linux socket TX runs on the caller's application core.
                 layout[name] = range(lane_count) if args.roce or direction == "rx" else ()
@@ -252,6 +366,23 @@ def resolve(args) -> list[str]:
     args.raw = args.transport == "raw"
     args.roce = args.transport == "roce"
     args.local_route = False
+    args.local_pairs = set()
+    args.endpoint_addresses = {}
+    if args.interface_pair:
+        if (args.test, args.topology, args.role) != ("bw", "same-host", "local") or (
+            args.raw and args.engine != "ibverbs"
+        ):
+            raise ConfigError("--interface-pair requires local same-host bandwidth using TCP, UDP, "
+                              "raw ibverbs, or RoCE")
+        if any(value is not None for value in
+               (args.interface, args.client_interface, args.server_interface)):
+            raise ConfigError("--interface-pair cannot be combined with legacy interface flags")
+        if len(args.interface_pair) > MAX_INTERFACE_PAIRS:
+            raise ConfigError(f"at most {MAX_INTERFACE_PAIRS} interface pairs are supported")
+        if not args.raw and (args.client_address or args.server_address):
+            raise ConfigError("set IPv4 addresses in --interface-pair as INTERFACE@IP")
+    elif args.physical_port_group:
+        raise ConfigError("--physical-port-group requires --interface-pair")
     if args.raw and not args.engine:
         raise ConfigError("raw Ethernet requires --engine ibverbs or --engine dpdk")
     if not args.raw and args.engine:
@@ -288,7 +419,7 @@ def resolve(args) -> list[str]:
         raise ConfigError("--peer-mac applies to raw Ethernet")
     if args.raw and args.role != "local" and not (args.peer_mac and MAC.fullmatch(args.peer_mac)):
         raise ConfigError("paired raw Ethernet requires a valid --peer-mac")
-    if not args.raw and not (args.client_address and args.server_address):
+    if not args.raw and not args.interface_pair and not (args.client_address and args.server_address):
         raise ConfigError("set --client-address and --server-address")
     args.client_address = args.client_address or "192.0.2.1"
     args.server_address = args.server_address or "192.0.2.2"
@@ -299,7 +430,10 @@ def resolve(args) -> list[str]:
             raise ConfigError("paired raw Ethernet requires a separate IPv4 --control address:port")
         args.control = (args.server_address, 18500)
     args.roles = ROLES if args.role == "local" else (args.role,)
-    if args.raw:
+    args.endpoints = [(role, role, None) for role in args.roles]
+    if args.interface_pair:
+        resolve_interface_pairs(args, warnings)
+    elif args.raw:
         if args.topology == "sw-loopback":
             args.interfaces = {role: Interface("loopback", mac=f"02:00:00:00:00:0{i}")
                                for i, role in enumerate(ROLES, 1)}
@@ -319,21 +453,15 @@ def resolve(args) -> list[str]:
         for role in args.roles:
             local = getattr(args, f"{role}_address")
             peer = args.client_address if role == "server" else args.server_address
-            if all(ipaddress.IPv4Address(x).is_loopback for x in (local, peer)):
-                warnings.append("IPv4 loopback endpoints use the local kernel path")
+            if uses_local_route(local, peer, role, args.interfaces.get(role), warnings):
                 args.local_route = True
-                break
-            try:
-                route = run_ip("-4", "route", "get", peer, "from", local)[0]
-            except (ConfigError, IndexError) as exc:
-                warnings.append(f"cannot verify {role} route: {exc}")
-                continue
-            if route.get("type") == "local" or route.get("dev") == "lo":
-                warnings.append(f"{role} route to {peer} stays in the local kernel")
-                args.local_route = True
-            elif role in args.interfaces and route.get("dev") != args.interfaces[role].name:
-                raise ConfigError(f"{role} route to {peer} uses {route.get('dev')}, "
-                                  f"expected {args.interfaces[role].name}")
+                if all(ipaddress.IPv4Address(x).is_loopback for x in (local, peer)):
+                    break
+
+    connection_count = len(args.endpoints) * args.queues
+    if args.roce and connection_count > ROCE_MAX_CONNECTIONS:
+        raise ConfigError(f"RoCE layout requires {connection_count} local connections, "
+                          f"but the engine supports at most {ROCE_MAX_CONNECTIONS}. Reduce --queues.")
 
     largest_size = max(args.sizes)
     roce_buffers = max(1, ROCE_DEFAULT_REGION_BYTES // largest_size)
@@ -350,16 +478,23 @@ def resolve(args) -> list[str]:
         raise ConfigError("UDP supports batch sizes up to 32")
     tx_batch = 1 if args.tx_poll == "direct" else args.batch_size
     default_tx_depth = 128
+    if args.roce and args.test == "bw":
+        rx_roles = ("server", "client") if args.bidirectional else ("server",)
+        tx_roles = ("server", "client") if args.bidirectional else ("client",)
+        rx_lanes = args.queues * sum(role in rx_roles for _, role, _ in args.endpoints)
+        tx_lanes = args.queues * sum(role in tx_roles for _, role, _ in args.endpoints)
     if args.roce and not args.tx_mr:
         default_tx_depth = min(default_tx_depth, max(roce_buffers, tx_batch))
+    if args.roce and args.interface_pair:
+        rx_reserve = max(ROCE_BURST_SLOTS // 2, rx_lanes * (args.rx_depth or 1))
+        tx_budget = max(1, (ROCE_BURST_SLOTS - rx_reserve) // tx_lanes)
+        default_tx_depth = min(default_tx_depth, tx_budget * tx_batch)
     args.tx_depth = args.tx_depth or default_tx_depth
     if args.roce and max(args.tx_depth, args.rx_depth or 0, args.batch_size) > ROCE_MAX_WR:
         raise ConfigError("RoCE queue depths and batch size must not exceed 1024")
     if args.roce and args.tx_poll == "indirect" and args.batch_size > args.tx_depth:
         raise ConfigError("RoCE batch size exceeds TX depth")
     if args.roce and args.test == "bw":
-        rx_lanes = args.queues * sum(role == "server" or args.bidirectional for role in args.roles)
-        tx_lanes = args.queues * sum(role == "client" or args.bidirectional for role in args.roles)
         tx_slots = tx_lanes * (args.tx_depth // tx_batch)
         rx_limit = min(ROCE_MAX_WR, (ROCE_BURST_SLOTS - tx_slots) // rx_lanes) if rx_lanes else ROCE_MAX_WR
         if rx_limit < 1 or (args.rx_depth and args.rx_depth > rx_limit):
@@ -434,14 +569,18 @@ def resolve(args) -> list[str]:
     ):
         raise ConfigError("software loopback returns TX storage and requires matching RX/TX layouts")
 
-    port_count = args.queues * len(args.sizes)
+    pair_count = len(args.interface_pair) if args.interface_pair else 1
+    case_count = len(args.sizes) * pair_count
+    port_count = args.queues * case_count
     if args.raw:
         data_ports = [(args.server_port, 2 * port_count)]
     elif args.roce:
-        data_ports = [(args.server_port, len(args.sizes))]
+        data_ports = [(args.server_port, case_count)]
     else:
         data_ports = [(args.server_port, port_count), (args.client_port, port_count)]
-        if args.client_address == args.server_address and max(args.client_port, args.server_port) < (
+        if args.interface_pair:
+            validate_socket_pair_bindings(args)
+        elif args.client_address == args.server_address and max(args.client_port, args.server_port) < (
             min(args.client_port, args.server_port) + port_count
         ):
             raise ConfigError("client and server port ranges overlap on the same IP")
@@ -472,18 +611,22 @@ def build_config(args, case: int, *, hardware: bool, rtt: bool,
 
     lanes = []
     interfaces = {}
-    for role_index, role in enumerate(args.roles):
+    for endpoint_index, (endpoint, role, pair_id) in enumerate(args.endpoints):
         server = role == "server"
         other = "client" if server else "server"
-        local = getattr(args, f"{role}_address")
-        peer = getattr(args, f"{other}_address")
-        interface = args.interfaces.get(role)
-        peer_interface = args.interfaces.get(other)
+        peer_endpoint = f"pair{pair_id}_{other}" if pair_id else other
+        local = args.endpoint_addresses.get(endpoint, getattr(args, f"{role}_address"))
+        peer = args.endpoint_addresses.get(peer_endpoint, getattr(args, f"{other}_address"))
+        interface = args.interfaces.get(endpoint)
+        peer_interface = args.interfaces.get(peer_endpoint)
+        pair_case = pair_case_index(args, case, pair_id)
+        flow_base = args.server_port + pair_case * args.queues * 2
+        flow_offset = case * args.queues * len(args.endpoints) if pair_id else 0
         for queue in range(args.queues):
-            lane_index = role_index * args.queues + queue
+            lane_index = endpoint_index * args.queues + queue
             loopback = args.topology in ("hw-loopback", "sw-loopback")
-            name = ("loopback" if loopback else (role if args.raw or args.roce
-                                                else f"{role}_{queue}"))
+            name = ("loopback" if loopback else (endpoint if args.raw or args.roce
+                                                else f"{endpoint}_{queue}"))
             qid = queue if args.raw or args.roce else 0
             raw_transmits, raw_receives = raw_directions(args, role, args.test == "lat" and rtt)
             if args.topology == "hw-loopback" and server:
@@ -491,11 +634,11 @@ def build_config(args, case: int, *, hardware: bool, rtt: bool,
                 # uses each direction. The two logical ends share one PCI function.
                 if raw_transmits:
                     qid += args.queues
-            port_index = case * args.queues + queue
-            server_port = args.server_port + (case if args.roce else port_index)
+            port_index = pair_case * args.queues + queue
+            server_port = args.server_port + (pair_case if args.roce else port_index)
             client_port = args.client_port + port_index
             local_port, peer_port = (server_port, client_port) if server else (client_port, server_port)
-            flow_base = args.server_port + case * args.queues * 2
+            flow_id = 1 + flow_offset + lane_index
             forward_port = flow_base + queue
             reverse_port = forward_port + args.queues
             tx_flow, rx_flow = ((reverse_port, forward_port) if server
@@ -503,21 +646,23 @@ def build_config(args, case: int, *, hardware: bool, rtt: bool,
             lane = {"role": role, "queue": queue, "qid": qid, "interface": name,
                     "cpu": args.app_cores[lane_index], "server_port": server_port,
                     "tx_udp_port": tx_flow, "local_ip": local, "peer_ip": peer}
+            if pair_id:
+                lane.update(pair_id=pair_id, netdev=interface.name)
             if args.rx_app_cores:
                 lane["rx_app_cpu"] = args.rx_app_cores[lane_index]
             if args.raw:
                 lane.update(src_mac=interface.mac, dst_mac=(peer_interface.mac if peer_interface
                                                               else args.peer_mac),
-                            rx_flow_id=0 if loopback and args.engine == "dpdk" else 1 + lane_index)
+                            rx_flow_id=0 if loopback and args.engine == "dpdk" else flow_id)
             lanes.append(lane)
             if name not in interfaces:
                 intf = {"name": name, "address": ((interface.bdf or interface.name)
                                                  if args.raw else local)}
                 if not args.raw:
-                    endpoint = f"{args.transport}://{local}"
+                    uri = f"{args.transport}://{local}"
                     if not args.roce or server:
-                        endpoint += f":{local_port}"
-                    intf["socket_config"] = {"mode": role, "local_addr": endpoint}
+                        uri += f":{local_port}"
+                    intf["socket_config"] = {"mode": role, "local_addr": uri}
                     if args.roce:
                         intf["roce_config"] = {"transport_mode": "RC"}
                     else:
@@ -531,7 +676,7 @@ def build_config(args, case: int, *, hardware: bool, rtt: bool,
                 if args.raw and not enabled:
                     continue
                 region_specs = [
-                    dict(asdict(region), name=f"{role}_{queue}_{direction}_{index}", access=["local"])
+                    dict(asdict(region), name=f"{endpoint}_{queue}_{direction}_{index}", access=["local"])
                     for index, region in enumerate(getattr(args, f"{direction}_mr"))
                 ]
                 if direction == "tx":
@@ -540,7 +685,7 @@ def build_config(args, case: int, *, hardware: bool, rtt: bool,
                             region["zero_init"] = True
                 lane[direction] = region_specs
                 config["memory_regions"].extend(region_specs)
-                q = {"name": f"{role}_{direction}_{queue}", "id": qid}
+                q = {"name": f"{endpoint}_{direction}_{queue}", "id": qid}
                 if not args.roce:
                     q["memory_regions"] = [region["name"] for region in region_specs]
                 if direction == "tx" and args.pacing_gbps:
@@ -566,7 +711,7 @@ def build_config(args, case: int, *, hardware: bool, rtt: bool,
                     if args.raw and args.topology != "sw-loopback":
                         section["flow_isolation"] = True
                         section.setdefault("flows", []).append(
-                            dict(name=f"{role}_{queue}", id=1 + lane_index,
+                            dict(name=f"{endpoint}_{queue}", id=flow_id,
                                  match={"udp_src": rx_flow, "udp_dst": rx_flow},
                                  action={"type": "queue", "id": qid})
                         )

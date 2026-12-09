@@ -1317,6 +1317,11 @@ bool validate_network_config(const NetworkConfig& config) {
   const bool tunnel_supported_engine = config.common_.engine_type == EngineType::DPDK ||
                                        config.common_.engine_type == EngineType::IBVERBS;
 
+  if (config.common_.stream_type == StreamType::RAW && config.ifs_.size() > MAX_INTERFACES) {
+    DAQIRI_LOG_ERROR("Raw Ethernet supports at most {} interfaces", MAX_INTERFACES);
+    pass = false;
+  }
+
   if (config.common_.loopback_ == LoopbackType::LOOPBACK_TYPE_HW &&
       (config.common_.stream_type != StreamType::RAW ||
        config.common_.engine_type != EngineType::IBVERBS)) {
