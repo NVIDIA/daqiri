@@ -105,7 +105,10 @@ class IbverbsEngineRxTestPeer {
               "VLAN setup changed the root match or child catch-all");
       return reinterpret_cast<mlx5dv_dr_matcher*>(table);
     };
-    verbs.dv_dr_action_create_pop_vlan = [] { return reinterpret_cast<mlx5dv_dr_action*>(2); };
+    verbs.dv_dr_action_create_pop_vlan = [] {
+      require(child_error == 0, "VLAN actions must wait for a non-root table");
+      return reinterpret_cast<mlx5dv_dr_action*>(2);
+    };
     verbs.dv_dr_action_create_tag = [](uint32_t id) {
       require(id == 101, "VLAN setup changed the flow tag");
       return reinterpret_cast<mlx5dv_dr_action*>(3);
@@ -179,9 +182,16 @@ class IbverbsEngineRxTestPeer {
                 root_rules == 3,
             "tunnel decap rule failed");
 
+    child_error = EOPNOTSUPP;
+    require(engine.create_dr_rule_locked(0, steering, 1, &empty, &empty, tir, 0, {}, 3, 101,
+                                         "mixed VXLAN decap and VLAN pop", nullptr,
+                                         {decap, pop}) == Status::NOT_SUPPORTED &&
+                root_rules == 3 && child_rules == 1,
+            "mixed VXLAN and VLAN rules must report an unsupported child table before creating "
+            "actions");
+
     // EtherType-only eCPRI matches need no parser object. An unsupported child
     // table must reject both installers before either can publish a root rule.
-    child_error = EOPNOTSUPP;
     auto& intf = engine.cfg_.ifs_.emplace_back();
     intf.port_id_ = 0;
     intf.rx_.queues_.emplace_back().common_.id_ = 0;

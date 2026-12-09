@@ -2057,6 +2057,18 @@ Status IbverbsEngine::prepare_flow_transforms(int port, const char* name,
   const bool uses_vlan = std::any_of(actions.begin(), actions.end(), [](const FlowAction& action) {
     return action.type_ == FlowType::VLAN_PUSH || action.type_ == FlowType::VLAN_POP;
   });
+  if (uses_vlan) {
+    // Check non-root steering before creating actions, including tunnel
+    // reformats that also require non-root steering when combined with VLAN.
+    transforms = std::make_unique<FlowTransforms>(verbs_);
+    transforms->table = verbs_->dv_dr_table_create(domain, 1);
+    if (transforms->table == nullptr) {
+      const int error = errno;
+      DAQIRI_LOG_ERROR("VLAN flow '{}' on port {} requires a non-root mlx5 steering table: {}",
+                       name, port, strerror(error));
+      return error == EOPNOTSUPP ? Status::NOT_SUPPORTED : Status::GENERIC_FAILURE;
+    }
+  }
   for (const auto& action : actions) {
     if (!flow_action_is_transform(action)) {
       continue;
@@ -2108,16 +2120,7 @@ Status IbverbsEngine::prepare_flow_transforms(int port, const char* name,
     return Status::SUCCESS;
   }
 
-  // Native VLAN actions require a non-root table. Keep the original match and
-  // priority at the root and execute the actions only for traffic it forwards.
   auto& child = *transforms;
-  child.table = verbs_->dv_dr_table_create(domain, 1);
-  if (child.table == nullptr) {
-    const int error = errno;
-    DAQIRI_LOG_ERROR("VLAN flow '{}' on port {} requires a non-root mlx5 steering table: {}", name,
-                     port, strerror(error));
-    return error == EOPNOTSUPP ? Status::NOT_SUPPORTED : Status::GENERIC_FAILURE;
-  }
   // With no criteria, the child matcher and rule need no match data.
   struct mlx5dv_flow_match_parameters match{};
   child.matcher = verbs_->dv_dr_matcher_create(child.table, 0, 0, &match);
