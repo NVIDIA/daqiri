@@ -222,13 +222,19 @@ class Lane {
   Lane(const Settings& settings, const YAML::Node& node)
       : server(node["role"].as<std::string>() == "server"),
         queue(node["queue"].as<int>()),
+        pair_id(node["pair_id"].as<int>(0)),
+        name(node["interface"].as<std::string>()),
+        netdev(node["netdev"].as<std::string>("")),
         qid_(node["qid"].as<int>()),
         cpu_(node["cpu"].as<int>()),
         rx_app_cpu_(node["rx_app_cpu"].as<int>(cpu_)),
         server_port_(node["server_port"].as<uint16_t>()),
+        server_ip_(pair_id ? node[server ? "local_ip" : "peer_ip"].as<std::string>()
+                           : settings.server_ip),
+        client_ip_(pair_id ? node[server ? "peer_ip" : "local_ip"].as<std::string>()
+                           : settings.client_ip),
         rx_flow_id_(node["rx_flow_id"].as<daqiri::FlowId>(0)),
         cfg_(settings),
-        name_(node["interface"].as<std::string>()),
         packet_(cfg_.tx_buffer_bytes()) {
     for (const auto& region : node["tx"]) {
       tx_.emplace_back(region);
@@ -250,8 +256,9 @@ class Lane {
     }
     if (cfg_.named_sender && !tx_.empty()) {
       auto& sender = sender_config_.emplace();
-      sender.name_ = "perftest-" + node["role"].as<std::string>() + "-" + std::to_string(queue);
-      sender.interface_ = name_;
+      sender.name_ =
+          "perftest-" + name + "-" + node["role"].as<std::string>() + "-" + std::to_string(queue);
+      sender.interface_ = name;
       sender.dst_mac_ = node["dst_mac"].as<std::string>();
       sender.src_ipv4_ = node["local_ip"].as<std::string>();
       sender.dst_ipv4_ = node["peer_ip"].as<std::string>();
@@ -293,9 +300,9 @@ class Lane {
   }
 
   void connect() {
-    const int port = daqiri::get_port_id(name_);
+    const int port = daqiri::get_port_id(name);
     if (cfg_.raw) {
-      if (port < 0) throw std::runtime_error("DAQIRI did not initialize " + name_);
+      if (port < 0) throw std::runtime_error("DAQIRI did not initialize " + name);
       port_id_ = port;
       if (sender_config_) {
         check(daqiri::add_endpoint(*sender_config_, &sender_id_), "add named sender");
@@ -308,22 +315,20 @@ class Lane {
     do {
       Status status;
       if (cfg_.roce) {
-        status = server
-                     ? daqiri::rdma_get_server_conn_id(cfg_.server_ip, server_port_, &connection_)
-                     : daqiri::rdma_connect_to_server(cfg_.server_ip, server_port_, cfg_.client_ip,
-                                                      &connection_);
+        status = server ? daqiri::rdma_get_server_conn_id(server_ip_, server_port_, &connection_)
+                        : daqiri::rdma_connect_to_server(server_ip_, server_port_, client_ip_,
+                                                         &connection_);
       } else {
-        status = server
-                     ? daqiri::socket_get_server_conn_id(cfg_.server_ip, server_port_, &connection_)
-                     : daqiri::socket_connect_to_server(cfg_.server_ip, server_port_,
-                                                        cfg_.client_ip, &connection_);
+        status = server ? daqiri::socket_get_server_conn_id(server_ip_, server_port_, &connection_)
+                        : daqiri::socket_connect_to_server(server_ip_, server_port_, client_ip_,
+                                                           &connection_);
       }
       if (status == Status::SUCCESS) {
         uint16_t port_id = 0, queue_id = 0;
         status = cfg_.roce ? daqiri::rdma_get_port_queue(connection_, &port_id, &queue_id)
                            : daqiri::socket_get_port_queue(connection_, &port_id, &queue_id);
         check(status, "resolve connection");
-        if (queue_id != qid_ || (!cfg_.roce && (port < 0 || port_id != port))) {
+        if (queue_id != qid_ || ((!cfg_.roce || pair_id) && (port < 0 || port_id != port))) {
           throw std::runtime_error("connection resolved to an unexpected interface or queue");
         }
         if (cfg_.tcp) {
@@ -338,9 +343,9 @@ class Lane {
       std::this_thread::sleep_for(10ms);
     } while (now_ns() < deadline);
     if (cfg_.roce && cfg_.hardware) {
-      throw TimestampUnavailable("RoCE setup with hardware RX timestamps failed on " + name_);
+      throw TimestampUnavailable("RoCE setup with hardware RX timestamps failed on " + name);
     }
-    throw std::runtime_error("connection timed out on " + name_);
+    throw std::runtime_error("connection timed out on " + name);
   }
 
   void bind_thread(bool reader = false) const {
@@ -499,7 +504,7 @@ class Lane {
         if (timestamp &&
             (daqiri::get_packet_rx_timestamp(burst.get(), i, &time.hardware) != Status::SUCCESS ||
              !time.hardware)) {
-          throw TimestampUnavailable("hardware RX timestamp unavailable on " + name_);
+          throw TimestampUnavailable("hardware RX timestamp unavailable on " + name);
         }
         burst.reset();
         refill();
@@ -513,6 +518,9 @@ class Lane {
 
   const bool server;
   const int queue;
+  const int pair_id;
+  const std::string name;
+  const std::string netdev;
 
  private:
   struct FreeRx {
@@ -695,7 +703,7 @@ class Lane {
         }
       }
       if (id && daqiri::request_packet_tx_timestamp(burst, 0, id) != Status::SUCCESS) {
-        throw TimestampUnavailable("TX CQE timestamp request failed on " + name_);
+        throw TimestampUnavailable("TX CQE timestamp request failed on " + name);
       }
     } catch (...) {
       free_unsent(burst);
@@ -737,9 +745,9 @@ class Lane {
 
   int qid_, cpu_, rx_app_cpu_;
   uint16_t server_port_, port_id_ = 0;
+  const std::string server_ip_, client_ip_;
   daqiri::FlowId rx_flow_id_;
   const Settings& cfg_;
-  std::string name_;
   std::optional<daqiri::RawUdpEndpointConfig> sender_config_;
   daqiri::EndpointId sender_id_ = daqiri::INVALID_ENDPOINT_ID;
   uintptr_t connection_ = 0;
@@ -833,6 +841,11 @@ class Bandwidth {
     row["direction"] = lane.server == tx ? "server->client" : "client->server";
     row["queue"] = lane.queue;
     row["kind"] = tx ? "submitted" : "received";
+    if (lane.pair_id) {
+      row["pair_id"] = lane.pair_id;
+      row["interface"] = lane.name;
+      row["netdev"] = lane.netdev;
+    }
     row["packets"] = main.packets;
     row["bytes"] = main.bytes;
     row["errors"] = main.errors + drain.errors;
