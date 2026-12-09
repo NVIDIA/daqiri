@@ -35,7 +35,7 @@ for hint in ("@DAQIRI_CONFIG_GENERATOR_MODULE_HINT@", "@CMAKE_CURRENT_SOURCE_DIR
         break
 
 from daqiri_config.core import ConfigError, render_document
-from daqiri_config.perftest import build_config, frame_size, region_arg, resolve
+from daqiri_config.perftest import build_config, frame_size, physical_port_groups, region_arg, resolve
 
 MAX_CONTROL_BYTES = 64 * 1024 * 1024
 MAX_PACING_GBPS = (2**32 - 1) // 1_000_000
@@ -49,6 +49,7 @@ PTP_CLOCK_TIME = struct.Struct("=qII")
 FINDING = re.compile(r" - (?:WARNING|ERROR|CRITICAL) - ")
 COUNTER = re.compile(r"^\s*(tx_bytes_phy|rx_bytes_phy|vport_loopback_bytes):\s+([\d,.]+)\s+Bps")
 PHY_PACKETS = ("tx_packets_phy", "rx_packets_phy")
+PHY_BYTES = ("tx_bytes_phy", "rx_bytes_phy")
 LATENCY_LABELS = {"application_rtt": "SW RTT", "tx_submit_to_rx_delivery": "SW one-way",
                   "reply_rx_hw_minus_request_tx_cqe": "HW RTT", "rx_hw_minus_tx_cqe": "HW one-way"}
 
@@ -110,6 +111,21 @@ def region(value: str):
         raise argparse.ArgumentTypeError(str(exc)) from exc
 
 
+def interface_list(value: str) -> tuple[str, ...]:
+    interfaces = tuple(part.strip() for part in value.split(","))
+    if not all(interfaces):
+        raise argparse.ArgumentTypeError("expected comma-separated interface names or PCI BDFs")
+    return interfaces
+
+
+def interface_pair(value: str) -> tuple[str, str]:
+    interfaces = interface_list(value)
+    if len(interfaces) != 2:
+        raise argparse.ArgumentTypeError("expected CLIENT,SERVER")
+    client, server = interfaces
+    return client, server
+
+
 def parse_args(argv: list[str] | None = None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("test", choices=("bw", "lat"))
@@ -121,6 +137,12 @@ def parse_args(argv: list[str] | None = None):
     parser.add_argument("--interface", help="local netdev or PCI BDF for a paired or HW loopback test")
     parser.add_argument("--client-interface")
     parser.add_argument("--server-interface")
+    parser.add_argument("--interface-pair", action="append", type=interface_pair,
+                        metavar="CLIENT,SERVER",
+                        help="repeatable interface pair for local same-host raw ibverbs bandwidth")
+    parser.add_argument("--physical-port-group", action="append", type=interface_list,
+                        metavar="INTERFACE[,INTERFACE...]",
+                        help="override physical counter discovery with one group per physical port")
     parser.add_argument("--peer-mac", help="peer Ethernet address for paired raw tests")
     parser.add_argument("--client-address", type=ipv4)
     parser.add_argument("--server-address", type=ipv4)
@@ -434,6 +456,11 @@ def settings(args, *, for_peer: bool = False) -> dict:
     result = {"protocol": protocol, **{key: getattr(args, key) for key in keys}}
     if args.hardware_rtt:
         result["hardware_rtt"] = True
+    if args.interface_pair:
+        result["interface_pairs"] = [
+            [args.interfaces[f"pair{i}_{role}"].name for role in ("client", "server")]
+            for i in range(1, len(args.interface_pair) + 1)
+        ]
     # Older peers can still match the settings of an unpaced run.
     if args.pacing_gbps or not for_peer:
         result["requested_pacing_gbps"] = args.pacing_gbps
@@ -448,12 +475,14 @@ def phy_counters(name: str) -> dict:
         return {}
     return {key: int(value) for key, value in
             re.findall(r"^\s*(\w+):\s+(\d+)\s*$", proc.stdout, re.M)
-            if key in (*PHY_PACKETS, "vport_loopback_bytes")}
+            if key in (*PHY_PACKETS, *PHY_BYTES, "vport_loopback_bytes")}
 
 
 class Monitor:
-    def __init__(self, name: str):
+    def __init__(self, name: str, physical_port: str = "", members: list[str] | None = None):
         self.name = name
+        self.physical_port = physical_port
+        self.members = members or [name]
         self.before = phy_counters(name)
         self.rows = []
         self.proc = None
@@ -470,9 +499,18 @@ class Monitor:
         self.thread.start()
 
     def read(self):
+        interval = set()
         for line in self.proc.stdout:
             if match := COUNTER.match(line):
                 self.rows.append((time.monotonic_ns(), match[1], float(match[2].replace(",", ""))))
+                interval.add(match[1])
+            elif self.physical_port and line.strip() == "--------":
+                # mlnx_perf omits zero-rate counters. Use zero only for counters
+                # confirmed to exist by the initial ethtool snapshot.
+                timestamp = time.monotonic_ns()
+                self.rows.extend((timestamp, name, 0.0) for name in PHY_BYTES
+                                 if name in self.before and name not in interval)
+                interval.clear()
 
     def close(self):
         if self.proc is not None:
@@ -495,10 +533,14 @@ class Monitor:
                 if window["start_ns"] + 1_000_000_000 <= timestamp <= window["end_ns"]:
                     if (counter == "vport_loopback_bytes") == loopback:
                         rows.setdefault(counter, []).append(rate * 8 / 1e9)
-        return {"interface": self.name, "phy_packet_delta": {
+        result = {"interface": self.name, "phy_packet_delta": {
                     name: delta.get(name) for name in PHY_PACKETS},
                 "stable_gbps_samples": rows, "available": bool(rows),
                 "label": "hardware-loopback throughput" if loopback else "physical-port throughput"}
+        if self.physical_port:
+            result.update(physical_port=self.physical_port, member_interfaces=self.members,
+                          phy_byte_delta={name: delta.get(name) for name in PHY_BYTES})
+        return result
 
 
 def distribution(values: list[int]) -> dict:
@@ -524,8 +566,14 @@ def run_case(args, worker, path, output, peer, hardware, case):
     if peer:
         peer.case_timeout = timeout + args.peer_timeout
         peer.session.settimeout(peer.case_timeout)
-    monitor_names = {x.name for x in args.interfaces.values() if x.bdf}
-    monitors = [Monitor(name) for name in sorted(monitor_names)] if args.test == "bw" else []
+    monitors = []
+    if args.test == "bw":
+        if args.interface_pair:
+            monitors = [Monitor(members[0], identity, members)
+                        for identity, members in args.counter_groups.items()]
+        else:
+            monitor_names = {x.name for x in args.interfaces.values() if x.bdf}
+            monitors = [Monitor(name) for name in sorted(monitor_names)]
     try:
         with peer.connect() if peer else contextlib.nullcontext() as connection:
             fd = connection.fileno() if connection else -1
@@ -557,7 +605,7 @@ def run_case(args, worker, path, output, peer, hardware, case):
         result["counters"] = [
             monitor.result(result.get("window"), args.topology == "hw-loopback") | {
                 "endpoint_roles": [role for role, intf in args.interfaces.items()
-                                   if intf.name == monitor.name],
+                                   if intf.name in monitor.members],
             } for monitor in monitors
         ]
         return 0, [result, peer.exchange(result)] if peer else [result]
@@ -600,13 +648,24 @@ def collect(args, peers, size, rtt):
     if args.test == "bw":
         for row in results:
             if not row["packets"]:
-                raise ConfigError(f"zero {row['kind']} traffic in {row['direction']} queue {row['queue']}")
+                endpoint = f" on {row['netdev']}" if "netdev" in row else ""
+                raise ConfigError(f"zero {row['kind']} traffic in {row['direction']}"
+                                  f"{endpoint} queue {row['queue']}")
     else:
         for row in results:
             if not row["software"]["samples"]:
                 raise ConfigError(f"no matching probes in {row['direction']} queue {row['queue']} "
                                   f"({row['timeouts']} timeouts)")
     return results, samples, counters
+
+
+def wire_bandwidth(counters: list[dict]) -> dict:
+    rates = {}
+    for direction, name in zip(("tx", "rx"), PHY_BYTES):
+        samples = [port["stable_gbps_samples"].get(name) for port in counters]
+        rates[f"{direction}_gbps"] = (sum(statistics.median(values) for values in samples)
+                                     if samples and all(samples) else None)
+    return rates
 
 
 def print_table(title, headings, rows, *, left=()):
@@ -634,7 +693,9 @@ def print_configuration(report):
     print(f"  Engine         {report['engine']} ({settings['transport']})")
     print(f"  Topology       {settings['topology']} ({report['role']})")
     print(f"  Sizes          {sizes} {size_unit}")
-    print(f"  Workload       {direction}, {settings['queues']} queue pair(s), {workload} per case")
+    pairs = settings.get("interface_pairs")
+    layout = f" per interface pair across {len(pairs)} pair(s)" if pairs else ""
+    print(f"  Workload       {direction}, {settings['queues']} queue pair(s){layout}, {workload} per case")
     if not lat and settings["transport"] == "raw" and report["engine"] == "ibverbs":
         rate = settings["requested_pacing_gbps"]
         unpaced = " (unpaced)" if not rate else ""
@@ -683,7 +744,7 @@ def print_configuration(report):
         raw_endpoints = set()
         for lane in worker["lanes"]:
             interface = interfaces[lane["interface"]]
-            name = peer.get("interfaces", {}).get(lane["role"])
+            name = lane.get("netdev") or peer.get("interfaces", {}).get(lane["role"])
             address = f"{name} ({interface['address']})" if name else interface["address"]
             if settings["transport"] == "raw":
                 endpoint = f"{address}, MAC {lane['src_mac']}, peer {lane['dst_mac']}"
@@ -730,25 +791,36 @@ def print_report(report):
                     results, left=("Direction", "Timing"))
         return
 
-    results = [(size, row["direction"], row["queue"], row["kind"], f"{row['packets']:,}",
+    paired = bool(report["settings"].get("interface_pairs"))
+    results = [(size, *((row["pair_id"], row["netdev"]) if paired else ()),
+                row["direction"], row["queue"], row["kind"], f"{row['packets']:,}",
                 f"{row['messages_per_second'] / 1e6:.3f}", f"{row['gbps']:.3f}",
                 row["errors"], f"{row['drain_packets']:,}") for size, row in rows]
-    print_table("Application bandwidth", (size_column, "Direction", "Q", "Side",
+    print_table("Application bandwidth", (size_column, *(("Pair", "Interface") if paired else ()),
+                "Direction", "Q", "Side",
                 "Frames" if packets else "Messages", "Mpps" if packets else "Mmsg/s", "Gb/s", "Errors", "Drain"),
-                results, left=("Direction", "Side"))
+                results, left=("Interface", "Direction", "Side"))
     counters = []
     for case in cases:
         for counter in case["counters"]:
             rates = counter["stable_gbps_samples"]
-            counters.extend((case["size"], counter["interface"], name, f"{statistics.median(values):.3f}",
+            interfaces = ", ".join(counter.get("member_interfaces", [counter["interface"]]))
+            counters.extend((case["size"], interfaces, name, f"{statistics.median(values):.3f}",
                              len(values)) for name, values in rates.items())
             if not rates:
-                counters.append((case["size"], counter["interface"], "-", "unavailable", 0))
+                counters.append((case["size"], interfaces, "-", "unavailable", 0))
     if counters:
         print_table("NIC throughput", (size_column, "Interface", "Counter", "Median Gb/s", "1s samples"),
                     counters, left=("Interface", "Counter"))
     else:
         print("\nHardware rate counters unavailable")
+    if paired:
+        def rate(value):
+            return "unavailable" if value is None else f"{value:.3f}"
+
+        print_table("Aggregate wire throughput", (size_column, "TX Gb/s", "RX Gb/s"),
+                    [(case["size"], rate(case["wire_bandwidth"]["tx_gbps"]),
+                      rate(case["wire_bandwidth"]["rx_gbps"])) for case in cases])
     paths = [(case["size"], case["path"]) for case in cases]
     if len({path for _, path in paths}) == 1:
         print(f"\nTraffic path  {paths[0][1]}")
@@ -766,6 +838,13 @@ def path_label(args, counters, measurements, local_route) -> str:
                 else "NIC hardware loopback (PHY counter check unavailable or nonzero)")
     if local_route:
         return "local kernel path"
+    if args.interface_pair:
+        required = {(row["netdev"], "tx_packets_phy" if row["kind"] == "submitted"
+                     else "rx_packets_phy") for row in measurements}
+        observed = {(netdev, name) for port in counters for netdev in port["member_interfaces"]
+                    for name in PHY_PACKETS if port["phy_packet_delta"].get(name)}
+        return ("physical path verified by directional PHY counters" if required <= observed
+                else "wire path unverified")
     directions = {m["direction"] for m in measurements}
     for direction in directions:
         direction_roles = direction.split("->")
@@ -814,6 +893,8 @@ def main(argv=None) -> int:
                 for path in configs:
                     print(path.read_text(), end="")
                 return 0
+            if args.interface_pair and not args.physical_port_group:
+                args.counter_groups = physical_port_groups(args.interfaces)
             worker = executable(args, "daqiri_perftest_worker", "examples")
             print(f"{args.transport} {args.topology} {args.role} ports "
                   f"{', '.join(role + '=' + intf.name for role, intf in args.interfaces.items()) or 'none'}",
@@ -917,6 +998,9 @@ def main(argv=None) -> int:
                               ]}
                     if args.raw:
                         result["frame_size"] = frame_size(args, size)
+                    if args.interface_pair:
+                        result["wire_bandwidth"] = wire_bandwidth(counters)
+                        result["window"] = results[0]["window"]
                     for sample in samples:
                         sample["size_kind"] = args.size_kind
                         if args.raw:

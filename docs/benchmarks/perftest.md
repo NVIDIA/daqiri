@@ -8,7 +8,7 @@ Use `daqiri_perftest` to compare bandwidth and latency with a consistent command
 | --- | --- |
 | `hw-loopback` | Raw ibverbs with `--interface <netdev>`. The NIC returns packets internally on the selected port. |
 | `sw-loopback` | Raw DPDK, one queue pair and no interface argument. DAQIRI returns packets in software. |
-| `same-host --role local` | For raw Ethernet, provide two cabled ports with `--client-interface` and `--server-interface`. For IP transports, provide both IPv4 addresses and optionally the two netdevs to verify address assignment. |
+| `same-host --role local` | For raw Ethernet, provide two cabled interfaces with `--client-interface` and `--server-interface`. Raw ibverbs bandwidth also accepts up to two `--interface-pair` options. For IP transports, provide both IPv4 addresses and optionally the two netdevs to verify address assignment. |
 | `same-host` or `two-host` with paired roles | Run once per peer. For raw Ethernet, specify each local `--interface`, the other side’s `--peer-mac`, and the server’s TCP `--control IP:PORT`. For IP transports, specify both IPv4 addresses on each side. Optionally specify the local `--interface` to check address assignment. |
 
 Raw interface arguments accept a netdev or PCI BDF. Use a netdev name when several netdevs map to the same BDF. Paired IP tests use the server address and TCP port 18500 for control by default. Start the server first, then the client with matching test settings. Run each command in its existing network namespace when applicable. Linux can route two local IPs through its local path. Use the directional physical-port counters to confirm a cabled path.
@@ -28,6 +28,37 @@ On a host with a usable mlx5 NIC, select its netdev for an internal hardware-loo
 sudo daqiri_perftest bw --transport raw --engine ibverbs --topology hw-loopback \
   --interface eth1 --queues 2 --sizes 64,1024,4096 --json ibverbs-bw.json
 ```
+
+### Same-host raw ibverbs bandwidth across both Spark PCIe links
+
+Cable the two physical ports together and use one `--interface-pair CLIENT,SERVER`
+per logical interface pair. Supply every endpoint with this option. The
+endpoints must resolve to distinct netdevs and PCI BDFs. Each pair gets `--queues` queues
+per active direction. Traffic flows from client to server by default.
+`--bidirectional` adds simultaneous server-to-client traffic on every pair.
+All lanes share one measurement window per size. Each pair and size case has
+its own UDP steering range starting from `--server-port`.
+
+```bash
+daqiri_perftest bw --transport raw --engine ibverbs --topology same-host \
+  --interface-pair enp1s0f0np0,enP2p1s0f1np1 \
+  --interface-pair enP2p1s0f0np0,enp1s0f1np1 \
+  --bidirectional --queues 2 --packet-size 8192 --batch-size 256 \
+  --seconds 25 --json spark-four-interfaces.json
+```
+
+Explicit `--app-cores`, `--tx-cores`, and `--rx-cores` lists follow the order
+of the pair options. Within each pair, list the server's queues in ascending
+order, then the client's. With two pairs and two queues, supply one CPU value
+or eight values per list. For one-way traffic, the lists still have one entry
+per lane. The TX and RX pollers use only the entries for their active lanes.
+
+The launcher groups physical counters by the kernel's `phys_switch_id` and
+`phys_port_name`. When those identifiers are unavailable or ambiguous for the
+test setup, pass one `--physical-port-group INTERFACE[,INTERFACE...]` per
+physical port. Include each test interface exactly once. For the Spark example,
+the explicit groups would be `--physical-port-group enp1s0f0np0,enP2p1s0f0np0`
+and `--physical-port-group enp1s0f1np1,enP2p1s0f1np1`.
 
 ## Control the workload
 
@@ -111,6 +142,14 @@ application rates and counts in one table and available NIC counter rates in ano
 The JSON and probe CSV retain their original units and precision.
 
 Bandwidth displays submission and reception per direction and queue, with receive drain traffic reported separately. On supported NICs, the launcher samples `mlnx_perf` once per second and keeps complete intervals inside the measurement window. Hardware loopback reports the aggregate `vport_loopback_bytes` rate once. Cabled runs check the sender TX and receiver RX physical counters.
+
+In interface-pair mode, bandwidth rows identify the pair, logical netdev, and
+queue. For each pair and direction, compare submitted frames with received
+frames plus receive drain. The NIC report uses one sampling interface per
+physical port and lists its member netdevs. The aggregate wire TX and RX rates
+in `wire_bandwidth` sum the corresponding per-port medians. A direction is
+unavailable if any physical port lacks samples for it. JSON retains the
+measurement window and the per-port sample arrays.
 
 Same-host software latency starts immediately before TX submission and ends when the application receives the matching packet or complete TCP message. Where available, hardware latency on the same probe is RX hardware timestamp minus TX CQE timestamp. A TX completion can follow RX, so the difference is signed. Both distributions include min, median, p95, p99, and max. Two-host measurements use full application ping-pong RTT. Paired same-host runs also use RTT for the software interval if the CPU clock domains cannot be verified.
 

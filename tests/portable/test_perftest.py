@@ -5,9 +5,11 @@ from __future__ import annotations
 
 import csv
 import importlib
+import io
 import json
 import subprocess
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -20,6 +22,7 @@ RAW_IBVERBS = ["--transport", "raw", "--engine", "ibverbs", "--topology", "hw-lo
                "--interface", "p0"]
 LOCAL_RAW_IBVERBS = ["--transport", "raw", "--engine", "ibverbs", "--topology", "same-host",
                      "--client-interface", "p0", "--server-interface", "p1"]
+RAW_PAIRS = [*LOCAL_RAW_IBVERBS[:-4], "--interface-pair", "p0,p1", "--interface-pair", "p2,p3"]
 PAIRED_RAW_IBVERBS = ["--transport", "raw", "--engine", "ibverbs", "--topology", "two-host",
                       "--interface", "p0", "--peer-mac", "02:00:00:00:00:02",
                       "--control", "192.0.2.2:18500"]
@@ -36,9 +39,207 @@ def frontend(monkeypatch):
 @pytest.fixture
 def raw_ports(frontend, monkeypatch):
     topology = importlib.import_module("daqiri_config.perftest")
-    ports = {"p0": topology.Interface("p0", "0000:03:00.0", "02:00:00:00:00:01"),
-             "p1": topology.Interface("p1", "0000:03:00.1", "02:00:00:00:00:02")}
-    monkeypatch.setattr(topology, "resolve_interface", lambda name, **_: ports[name])
+    ports = {f"p{i}": topology.Interface(f"p{i}", f"0000:03:00.{i}", f"02:00:00:00:00:0{i + 1}")
+             for i in range(4)}
+    ports["p0-alias"] = ports["p0"]
+    ports["p0-other"] = topology.Interface("p0-other", ports["p0"].bdf, ports["p0"].mac)
+    ports.update({port.bdf: port for port in list(ports.values())[:4]})
+
+    def resolve(name, **_):
+        if name not in ports:
+            raise topology.ConfigError(f"cannot resolve netdev {name}")
+        return ports[name]
+
+    monkeypatch.setattr(topology, "resolve_interface", resolve)
+
+
+def test_legacy_raw_pair_keeps_names_ports_and_lane_order(frontend, raw_ports):
+    args = frontend.parse_args(["bw", *LOCAL_RAW_IBVERBS, "--queues", "2",
+                                "--app-cores", "1,2,3,4"])
+    frontend.resolve(args)
+    document = frontend.build_config(args, 0, hardware=False, rtt=False)
+    server, client = document["daqiri"]["cfg"]["interfaces"]
+    assert (server["name"], client["name"]) == ("server", "client")
+    assert "tx" not in server and "rx" not in client
+    assert [flow["match"]["udp_dst"] for flow in server["rx"]["flows"]] == [18515, 18516]
+    lanes = document["perftest"]["lanes"]
+    assert [(lane["interface"], lane["queue"], lane["cpu"]) for lane in lanes] == [
+        ("server", 0, 1), ("server", 1, 2), ("client", 0, 3), ("client", 1, 4),
+    ]
+    assert all("pair_id" not in lane for lane in lanes)
+
+
+@pytest.mark.parametrize("pair", ["p0", "p0,", ",p0", "p0, ,p1", "p0,p1,p2"])
+def test_malformed_interface_pair(frontend, pair):
+    with pytest.raises(SystemExit) as error:
+        frontend.parse_args(["bw", *LOCAL_RAW_IBVERBS[:-4], "--interface-pair", pair])
+    assert error.value.code == 2
+
+
+@pytest.mark.parametrize("pair, match", [
+    ("p0,p0", "distinct"), ("p0,p0-other", "distinct"), ("p0,p0-alias", "distinct"),
+    ("p0,0000:03:00.0", "distinct"), ("p0,missing", "cannot resolve"),
+])
+def test_invalid_resolved_interface_pairs(frontend, raw_ports, pair, match):
+    with pytest.raises(frontend.ConfigError, match=match):
+        frontend.resolve(frontend.parse_args(["bw", *LOCAL_RAW_IBVERBS[:-4],
+                                              "--interface-pair", pair]))
+
+
+@pytest.mark.parametrize("extra, match", [
+    (["--client-interface", "p0"], "legacy interface flags"),
+    (["--server-interface", "p1"], "legacy interface flags"),
+    (["--interface", "p0"], "legacy interface flags"),
+    (["--role", "client"], "requires local"),
+    (["--topology", "hw-loopback"], "requires local"),
+    (["--engine", "dpdk"], "requires local"),
+    (["--transport", "roce"], "requires local"),
+    (["--interface-pair", "p0,p1"], "at most two"),
+    (["--server-port", "65529", "--queues", "2"], "port range exceeds"),
+    (["--physical-port-group", "p0,p1", "--physical-port-group", "p0,p3"], "exactly once"),
+])
+def test_invalid_interface_pair_options(frontend, raw_ports, extra, match):
+    with pytest.raises(frontend.ConfigError, match=match):
+        frontend.resolve(frontend.parse_args(["bw", *RAW_PAIRS, *extra]))
+
+
+def test_interface_pairs_reject_latency_and_duplicates_across_pairs(frontend, raw_ports):
+    with pytest.raises(frontend.ConfigError, match="requires local"):
+        frontend.resolve(frontend.parse_args(["lat", *RAW_PAIRS]))
+    with pytest.raises(frontend.ConfigError, match="distinct"):
+        frontend.resolve(frontend.parse_args(["bw", *RAW_PAIRS[:-1], "p2,p0"]))
+
+
+@pytest.mark.parametrize("bidirectional", [False, True])
+def test_interface_pair_configuration_across_sweep(frontend, raw_ports, bidirectional):
+    args = frontend.parse_args(["bw", *RAW_PAIRS, "--queues", "2", "--packet-sizes", "1024,8192",
+                                "--app-cores", "1,2,3,4,5,6,7,8",
+                                "--tx-cores", "11,12,13,14,15,16,17,18",
+                                "--rx-cores", "21,22,23,24,25,26,27,28",
+                                *(["--bidirectional"] if bidirectional else [])])
+    frontend.resolve(args)
+    flows, ids = set(), set()
+    for case in range(2):
+        doc = frontend.build_config(args, case, hardware=False, rtt=False)
+        config = doc["daqiri"]["cfg"]
+        assert [intf["name"] for intf in config["interfaces"]] == [
+            "pair1_server", "pair1_client", "pair2_server", "pair2_client",
+        ]
+        regions = [region["name"] for region in config["memory_regions"]]
+        assert len(set(regions)) == len(regions) == (16 if bidirectional else 8)
+        lanes = doc["perftest"]["lanes"]
+        assert [lane["cpu"] for lane in lanes] == list(range(1, 9))
+        assert [(lane["pair_id"], lane["netdev"], lane["queue"]) for lane in lanes] == [
+            (pair_id, name, queue) for pair_id, name in [(1, "p1"), (1, "p0"), (2, "p3"), (2, "p2")]
+            for queue in range(2)
+        ]
+        senders = {(lane["pair_id"], lane["role"], lane["queue"]): lane
+                   for lane in lanes if "tx" in lane}
+        for index, lane in enumerate(lanes, 1):
+            intf = next(intf for intf in config["interfaces"] if intf["name"] == lane["interface"])
+            assert ("tx" in intf, "rx" in intf) == (
+                bidirectional or lane["role"] == "client", bidirectional or lane["role"] == "server")
+            for direction, base in (("tx", 10), ("rx", 20)):
+                if direction in lane:
+                    assert intf[direction]["queues"][lane["qid"]]["cpu_core"] == base + index
+            if "rx" not in lane:
+                continue
+            flow = intf["rx"]["flows"][lane["queue"]]
+            other = "client" if lane["role"] == "server" else "server"
+            sender = senders[lane["pair_id"], other, lane["queue"]]
+            port = sender["tx_udp_port"]
+            assert flow["match"] == {"udp_src": port, "udp_dst": port}
+            assert sender["dst_mac"] == lane["src_mac"]
+            assert port not in flows and flow["id"] not in ids
+            assert lane["rx_flow_id"] == flow["id"]
+            flows.add(port)
+            ids.add(flow["id"])
+
+
+def test_physical_port_discovery_uses_switch_identity_and_port(frontend, raw_ports, tmp_path):
+    args = frontend.parse_args(["bw", *RAW_PAIRS])
+    frontend.resolve(args)
+    for netdev, switch, port in [("p0", "adapter1", "p0"), ("p1", "adapter1", "p1"),
+                                 ("p2", "adapter1", "p0"), ("p3", "adapter2", "p0")]:
+        path = tmp_path / "class/net" / netdev
+        path.mkdir(parents=True)
+        (path / "phys_switch_id").write_text(switch)
+        (path / "phys_port_name").write_text(port)
+    assert frontend.physical_port_groups(args.interfaces, tmp_path) == {
+        "adapter1/p0": ["p0", "p2"], "adapter1/p1": ["p1"], "adapter2/p0": ["p3"],
+    }
+    (tmp_path / "class/net/p3/phys_switch_id").unlink()
+    with pytest.raises(frontend.ConfigError, match="specify --physical-port-group"):
+        frontend.physical_port_groups(args.interfaces, tmp_path)
+
+
+def test_idle_physical_direction_contributes_zero(frontend, monkeypatch):
+    monkeypatch.setattr(frontend.shutil, "which", lambda _: None)
+    monkeypatch.setattr(frontend, "phy_counters", lambda _: {"tx_bytes_phy": 50, "rx_bytes_phy": 1})
+    monkeypatch.setattr(frontend.time, "monotonic_ns", lambda: 2_000_000_000)
+    monitor = frontend.Monitor("p0", "switch/p0", ["p0", "p2"])
+    monitor.proc = SimpleNamespace(stdout=io.StringIO("tx_bytes_phy: 1,000,000,000 Bps\n--------\n"))
+    monitor.read()
+    window = {"start_ns": 1_000_000_000, "end_ns": 3_000_000_000}
+    assert monitor.result(window, False)["stable_gbps_samples"] == {
+        "tx_bytes_phy": [8.0], "rx_bytes_phy": [0.0],
+    }
+
+
+def test_multi_pair_bandwidth_report_samples_each_physical_port_once(
+        frontend, raw_ports, monkeypatch, tmp_path, capsys):
+    args = frontend.parse_args(["bw", *RAW_PAIRS, "--bidirectional",
+                                "--physical-port-group", "0000:03:00.0,p2",
+                                "--physical-port-group", "p1,p3"])
+    frontend.resolve(args)
+    document = frontend.build_config(args, 0, hardware=False, rtt=False)
+    path, output = tmp_path / "config.yaml", tmp_path / "result.yaml"
+    path.write_text(frontend.yaml.safe_dump(document))
+    window = {"start_ns": 1_000_000_000, "end_ns": 4_000_000_000, "elapsed_ns": 3_000_000_000}
+    rows = [
+        {key: lane[key] for key in ("pair_id", "interface", "netdev", "queue")}
+        | {"kind": kind, "direction": direction, "packets": 10, "bytes": 10240, "errors": 0,
+           "drain_packets": 1 if kind == "received" else 0, "drain_bytes": 0}
+        for lane in document["perftest"]["lanes"]
+        for kind, direction in zip(("submitted", "received"),
+                                   ("client->server", "server->client") if lane["role"] == "client"
+                                   else ("server->client", "client->server"))
+    ]
+    output.write_text(frontend.yaml.safe_dump(
+        {"bandwidth": rows, "window": window, "role": "local", "version": "test"}))
+    names = []
+
+    class Monitor(frontend.Monitor):
+        def __init__(self, name, physical_port, members):
+            names.append(name)
+            self.name, self.physical_port, self.members = name, physical_port, members
+            self.proc = None
+            self.before = {"tx_packets_phy": 0, "rx_packets_phy": 0}
+            self.rows = [(3_000_000_000, "tx_bytes_phy", 1e9),
+                         (3_000_000_000, "rx_bytes_phy", 2e9)]
+
+    monkeypatch.setattr(frontend, "Monitor", Monitor)
+    monkeypatch.setattr(frontend, "phy_counters", lambda _: {"tx_packets_phy": 4, "rx_packets_phy": 5})
+    monkeypatch.setattr(frontend.subprocess, "run", lambda *_, **__: subprocess.CompletedProcess([], 0))
+    _, participants = frontend.run_case(args, Path("worker"), path, output, None, False, 0)
+    measurements, _, counters = frontend.collect(args, participants, 1024, False)
+    assert names == ["p0", "p1"]
+    assert [port["member_interfaces"] for port in counters] == [["p0", "p2"], ["p1", "p3"]]
+    assert len({(row["pair_id"], row["direction"], row["queue"], row["kind"])
+                for row in measurements}) == len(measurements) == 8
+    assert all(row["seconds"] == 3 for row in measurements)
+    path_label = frontend.path_label(args, counters, measurements, False)
+    assert path_label == "physical path verified by directional PHY counters"
+    aggregate = frontend.wire_bandwidth(counters)
+    assert aggregate == {"tx_gbps": 16, "rx_gbps": 32}
+    case = {"measurements": measurements, "counters": counters, "wire_bandwidth": aggregate,
+            "participants": [item | {"daqiri_version": item["version"]} for item in participants],
+            "path": path_label, "size": 1024}
+    frontend.print_report({"settings": frontend.settings(args), "engine": "ibverbs",
+                           "role": "local", "cases": [case]})
+    assert "Aggregate wire throughput" in capsys.readouterr().out
+    del counters[0]["stable_gbps_samples"]["rx_bytes_phy"]
+    assert frontend.wire_bandwidth(counters) == {"tx_gbps": 16, "rx_gbps": None}
 
 
 def test_socket_queue_pairs_have_distinct_ports_and_regions(frontend):
