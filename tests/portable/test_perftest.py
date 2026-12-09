@@ -199,8 +199,34 @@ def test_pair_ip_selection_and_repeated_addresses(frontend, raw_ports, monkeypat
         args = frontend.parse_args([*command, *pairs])
         frontend.resolve(args)
         assert args.local_pairs == {1, 2}
-        with pytest.raises(frontend.ConfigError, match="port ranges overlap"):
+        with pytest.raises(frontend.ConfigError, match="socket bind address 127.0.0.1:18516"):
             frontend.resolve(frontend.parse_args([*command, *pairs, "--client-port", "18516"]))
+
+
+@pytest.mark.parametrize("transport", ["tcp", "udp"])
+def test_socket_pair_bindings_allow_reversed_addresses_with_equal_base_ports(
+        frontend, raw_ports, monkeypatch, transport):
+    topology = importlib.import_module("daqiri_config.perftest")
+    monkeypatch.setattr(topology, "run_ip", lambda *_: [
+        {"ifname": "p0", "addr_info": [{"local": "127.0.0.2"}, {"local": "127.0.0.3"}]},
+    ])
+    command = ["bw", "--transport", transport, "--topology", "same-host",
+               "--interface-pair", "p0@127.0.0.2,p0@127.0.0.3",
+               "--interface-pair", "p0@127.0.0.3,p0@127.0.0.2",
+               "--server-port", "43260", "--queues", "2", "--sizes", "64,128"]
+    args = frontend.parse_args([*command, "--client-port", "43260"])
+    frontend.resolve(args)
+    for case, expected_ports in enumerate(((43260, 43261, 43264, 43265),
+                                          (43262, 43263, 43266, 43267))):
+        document = frontend.build_config(args, case, hardware=False, rtt=False)
+        addresses = [cfg["socket_config"]["local_addr"]
+                     for cfg in document["daqiri"]["cfg"]["interfaces"]]
+        assert len(addresses) == 8
+        assert set(addresses) == {f"{transport}://{ip}:{port}"
+                                  for ip in ("127.0.0.2", "127.0.0.3") for port in expected_ports}
+
+    with pytest.raises(frontend.ConfigError, match="socket bind address 127.0.0.2:43264"):
+        frontend.resolve(frontend.parse_args([*command, "--client-port", "43264"]))
 
 
 @pytest.mark.parametrize("bidirectional", [False, True])

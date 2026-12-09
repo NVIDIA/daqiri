@@ -262,6 +262,25 @@ def raw_directions(args, role: str, rtt: bool) -> tuple[bool, bool]:
     return role == "client" or both, role == "server" or both
 
 
+def pair_case_index(args, case: int, pair_id: int | None) -> int:
+    return ((pair_id or 1) - 1) * len(args.sizes) + case
+
+
+def validate_socket_pair_bindings(args) -> None:
+    bindings = {}
+    # Every size advances both port bases by the same queue count. Check
+    # simultaneous binds in the first case since each case runs separately.
+    for endpoint, role, pair_id in args.endpoints:
+        address = args.endpoint_addresses[endpoint]
+        first_port = getattr(args, f"{role}_port") + pair_case_index(args, 0, pair_id) * args.queues
+        for port in range(first_port, first_port + args.queues):
+            binding = (address, port)
+            if binding in bindings:
+                raise ConfigError(f"socket bind address {address}:{port} is shared by "
+                                  f"{bindings[binding]} and {endpoint}")
+            bindings[binding] = endpoint
+
+
 def resolve_cpus(args, warnings: list[str]) -> None:
     allowed = os.sched_getaffinity(0)
     isolated = isolated_cpus()
@@ -559,12 +578,9 @@ def resolve(args) -> list[str]:
         data_ports = [(args.server_port, case_count)]
     else:
         data_ports = [(args.server_port, port_count), (args.client_port, port_count)]
-        addresses = {role: {args.endpoint_addresses.get(key, getattr(args, f"{role}_address"))
-                            for key, endpoint_role, _ in args.endpoints if endpoint_role == role}
-                     for role in ROLES}
-        shared_ip = (addresses["client"] & addresses["server"] if args.interface_pair
-                     else args.client_address == args.server_address)
-        if shared_ip and max(args.client_port, args.server_port) < (
+        if args.interface_pair:
+            validate_socket_pair_bindings(args)
+        elif args.client_address == args.server_address and max(args.client_port, args.server_port) < (
             min(args.client_port, args.server_port) + port_count
         ):
             raise ConfigError("client and server port ranges overlap on the same IP")
@@ -603,7 +619,7 @@ def build_config(args, case: int, *, hardware: bool, rtt: bool,
         peer = args.endpoint_addresses.get(peer_endpoint, getattr(args, f"{other}_address"))
         interface = args.interfaces.get(endpoint)
         peer_interface = args.interfaces.get(peer_endpoint)
-        pair_case = (pair_id - 1) * len(args.sizes) + case if pair_id else case
+        pair_case = pair_case_index(args, case, pair_id)
         flow_base = args.server_port + pair_case * args.queues * 2
         flow_offset = case * args.queues * len(args.endpoints) if pair_id else 0
         for queue in range(args.queues):
