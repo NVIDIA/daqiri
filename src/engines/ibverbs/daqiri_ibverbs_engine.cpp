@@ -2343,11 +2343,11 @@ Status IbverbsEngine::install_flow_rule_locked(int port, PortSteering& st,
             reinterpret_cast<uint8_t*>(value.buf), &criteria) != Status::SUCCESS) {
       return Status::GENERIC_FAILURE;
     }
-    return create_dr_rule_locked(port, st, criteria,
-                                 reinterpret_cast<struct mlx5dv_flow_match_parameters*>(&mask),
-                                 reinterpret_cast<struct mlx5dv_flow_match_parameters*>(&value),
-                                 destination_action, primary_queue, rss_destination, priority,
-                                 flow_id, flow.name_.c_str(), dynamic_entry, {}, terminal_action)
+    return create_dr_rule_locked(
+               port, st, criteria, reinterpret_cast<struct mlx5dv_flow_match_parameters*>(&mask),
+               reinterpret_cast<struct mlx5dv_flow_match_parameters*>(&value), destination_action,
+               primary_queue, rss_destination, priority, flow_id, flow.name_.c_str(), dynamic_entry,
+               actions, terminal_action)
                ? Status::SUCCESS
                : Status::GENERIC_FAILURE;
   }
@@ -3243,7 +3243,8 @@ Status IbverbsEngine::install_port_flows() {
         }
         if (!add_rule(ecrit, reinterpret_cast<struct mlx5dv_flow_match_parameters*>(&emask),
                       reinterpret_cast<struct mlx5dv_flow_match_parameters*>(&eval),
-                      destination_action, rss_destination, prio++, fl.id_, fl.name_.c_str())) {
+                      destination_action, rss_destination, prio++, fl.id_, fl.name_.c_str(),
+                      actions)) {
           return Status::GENERIC_FAILURE;
         }
         DAQIRI_LOG_INFO(

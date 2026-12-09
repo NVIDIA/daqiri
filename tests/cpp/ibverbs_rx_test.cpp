@@ -172,6 +172,36 @@ class IbverbsEngineRxTestPeer {
                                          nullptr, {decap}) &&
                 root_rules == 3,
             "tunnel decap rule failed");
+
+    // EtherType-only eCPRI matches need no parser object. An unsupported child
+    // table must reject both installers before either can publish a root rule.
+    reject_child = true;
+    auto& intf = engine.cfg_.ifs_.emplace_back();
+    intf.port_id_ = 0;
+    intf.rx_.queues_.emplace_back().common_.id_ = 0;
+    auto& queue = engine.rx_queues_.emplace_back(std::make_unique<IbvRxQueue>());
+    ibv_context context{};
+    queue->ctx = &context;
+    queue->port_id = 0;
+    queue->queue_id = 0;
+    queue->state.store(ResourceState::ACTIVE);
+    queue->dr_action = tir;
+    auto& static_flow = intf.rx_.flows_.emplace_back();
+    static_flow.name_ = "static eCPRI pop";
+    static_flow.id_ = 101;
+    static_flow.match_.type_ = FlowMatchType::ECPRI;
+    static_flow.actions_ = {pop, FlowAction{}};
+    require(engine.install_port_flows() == Status::GENERIC_FAILURE && root_rules == 3,
+            "static eCPRI VLAN pop bypassed the child table");
+    FlowRuleConfig dynamic_flow{};
+    dynamic_flow.name_ = "dynamic eCPRI pop";
+    dynamic_flow.match_ = static_flow.match_;
+    dynamic_flow.actions_ = static_flow.actions_;
+    IbverbsEngine::DynamicFlowEntry entry;
+    require(engine.install_flow_rule_locked(0, steering, intf, dynamic_flow, 101, 3, &entry) ==
+                    Status::GENERIC_FAILURE &&
+                root_rules == 3,
+            "dynamic eCPRI VLAN pop bypassed the child table");
   }
 
   static void geometry() {
