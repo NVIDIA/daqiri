@@ -2116,10 +2116,9 @@ bool IbverbsEngine::prepare_flow_transforms(int port, const char* name,
                      port, strerror(errno));
     return false;
   }
-  DrMatchParam match{};
-  match.match_sz = sizeof(match.buf);
-  auto* parameters = reinterpret_cast<struct mlx5dv_flow_match_parameters*>(&match);
-  child.matcher = verbs_->dv_dr_matcher_create(child.table, 0, 0, parameters);
+  // With no criteria, the child matcher and rule need no match data.
+  struct mlx5dv_flow_match_parameters match{};
+  child.matcher = verbs_->dv_dr_matcher_create(child.table, 0, 0, &match);
   if (child.matcher == nullptr) {
     DAQIRI_LOG_ERROR("VLAN flow '{}' on port {} could not create child matcher: {}", name, port,
                      strerror(errno));
@@ -2139,8 +2138,8 @@ bool IbverbsEngine::prepare_flow_transforms(int port, const char* name,
     child_actions.push_back(destination);
   }
   // NIC_TX uses the domain's default egress destination.
-  child.rule = verbs_->dv_dr_rule_create(child.matcher, parameters, child_actions.size(),
-                                         child_actions.data());
+  child.rule =
+      verbs_->dv_dr_rule_create(child.matcher, &match, child_actions.size(), child_actions.data());
   if (child.rule == nullptr) {
     DAQIRI_LOG_ERROR("VLAN flow '{}' on port {} could not install child rule: {}", name, port,
                      strerror(errno));

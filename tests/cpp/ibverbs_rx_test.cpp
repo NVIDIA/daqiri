@@ -98,9 +98,10 @@ class IbverbsEngineRxTestPeer {
       return reinterpret_cast<mlx5dv_dr_table*>(2);
     };
     verbs.dv_dr_matcher_create = [](mlx5dv_dr_table* table, uint16_t priority, uint8_t criteria,
-                                    mlx5dv_flow_match_parameters*) {
+                                    mlx5dv_flow_match_parameters* mask) {
       const bool child = table == reinterpret_cast<mlx5dv_dr_table*>(2);
-      require(child ? priority == 0 && criteria == 0 : priority == 3 && criteria == 1,
+      require(child ? priority == 0 && criteria == 0 && mask->match_sz == 0
+                    : priority == 3 && criteria == 1,
               "VLAN setup changed the root match or child catch-all");
       return reinterpret_cast<mlx5dv_dr_matcher*>(table);
     };
@@ -122,10 +123,11 @@ class IbverbsEngineRxTestPeer {
               "tunnel decap requires a root reformat action with no header bytes");
       return reinterpret_cast<mlx5dv_dr_action*>(5);
     };
-    verbs.dv_dr_rule_create = [](mlx5dv_dr_matcher* matcher, mlx5dv_flow_match_parameters*,
+    verbs.dv_dr_rule_create = [](mlx5dv_dr_matcher* matcher, mlx5dv_flow_match_parameters* value,
                                  size_t count, mlx5dv_dr_action** actions) {
       if (matcher == reinterpret_cast<mlx5dv_dr_matcher*>(2)) {
-        require(count == 3 && actions[0] == reinterpret_cast<mlx5dv_dr_action*>(2) &&
+        require(value->match_sz == 0 && count == 3 &&
+                    actions[0] == reinterpret_cast<mlx5dv_dr_action*>(2) &&
                     actions[1] == reinterpret_cast<mlx5dv_dr_action*>(3) &&
                     actions[2] == reinterpret_cast<mlx5dv_dr_action*>(1),
                 "VLAN pop must preserve the tag and TIR in the child rule");
