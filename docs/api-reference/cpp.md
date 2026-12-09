@@ -326,6 +326,8 @@ queue list. A list with one entry is direct steering, while two or more entries
 automatically enable flow-affine IPv4/UDP five-tuple RSS. `FlowRuleConfig::actions_`
 is the ordered form used when a dynamic
 RX rule needs hardware VLAN pop or tunnel decapsulation before queue delivery.
+For raw ibverbs VLAN rules, the async completion reports `Status::NOT_SUPPORTED`
+when the mlx5 provider reports that non-root NIC steering is unsupported.
 Dynamic TX transform flows are not part of v1; configure TX encapsulation/push
 rules statically under `tx.flows`.
 

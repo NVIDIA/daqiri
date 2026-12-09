@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <array>
+#include <cerrno>
 #include <chrono>
 #include <future>
 #include <iostream>
@@ -77,6 +78,149 @@ class IbverbsEngineRxTestPeer {
     }
     engine.shutdown();
     require(!engine.rx_paused_.load(), "shutdown retained paused state");
+  }
+
+  static void transform_rule_levels() {
+    static int root_rules;
+    static int child_rules;
+    static int child_error;
+    root_rules = child_rules = 0;
+    child_error = EOPNOTSUPP;
+    auto* root = reinterpret_cast<mlx5dv_dr_table*>(1);
+    auto* tir = reinterpret_cast<mlx5dv_dr_action*>(1);
+    detail::RawVerbsApi verbs{};
+    verbs.dv_dr_table_create = [](mlx5dv_dr_domain*, uint32_t level) {
+      require(level == 1, "VLAN child table must be non-root");
+      if (child_error != 0) {
+        errno = child_error;
+        return static_cast<mlx5dv_dr_table*>(nullptr);
+      }
+      return reinterpret_cast<mlx5dv_dr_table*>(2);
+    };
+    verbs.dv_dr_matcher_create = [](mlx5dv_dr_table* table, uint16_t priority, uint8_t criteria,
+                                    mlx5dv_flow_match_parameters* mask) {
+      const bool child = table == reinterpret_cast<mlx5dv_dr_table*>(2);
+      require(child ? priority == 0 && criteria == 0 && mask->match_sz == 0
+                    : priority == 3 && criteria == 1,
+              "VLAN setup changed the root match or child catch-all");
+      return reinterpret_cast<mlx5dv_dr_matcher*>(table);
+    };
+    verbs.dv_dr_action_create_pop_vlan = [] {
+      require(child_error == 0, "VLAN actions must wait for a non-root table");
+      return reinterpret_cast<mlx5dv_dr_action*>(2);
+    };
+    verbs.dv_dr_action_create_tag = [](uint32_t id) {
+      require(id == 101, "VLAN setup changed the flow tag");
+      return reinterpret_cast<mlx5dv_dr_action*>(3);
+    };
+    verbs.dv_dr_action_create_dest_table = [](mlx5dv_dr_table* table) {
+      require(table == reinterpret_cast<mlx5dv_dr_table*>(2), "VLAN jump must target the child");
+      return reinterpret_cast<mlx5dv_dr_action*>(4);
+    };
+    verbs.dv_dr_action_create_packet_reformat = [](mlx5dv_dr_domain*, uint32_t flags,
+                                                   mlx5dv_flow_action_packet_reformat_type type,
+                                                   size_t size, void* data) {
+      require(flags == MLX5DV_DR_ACTION_FLAGS_ROOT_LEVEL &&
+                  type == MLX5DV_FLOW_ACTION_PACKET_REFORMAT_TYPE_L2_TUNNEL_TO_L2 && size == 0 &&
+                  data == nullptr,
+              "tunnel decap requires a root reformat action with no header bytes");
+      return reinterpret_cast<mlx5dv_dr_action*>(5);
+    };
+    verbs.dv_dr_rule_create = [](mlx5dv_dr_matcher* matcher, mlx5dv_flow_match_parameters* value,
+                                 size_t count, mlx5dv_dr_action** actions) {
+      if (matcher == reinterpret_cast<mlx5dv_dr_matcher*>(2)) {
+        require(value->match_sz == 0 && count == 3 &&
+                    actions[0] == reinterpret_cast<mlx5dv_dr_action*>(2) &&
+                    actions[1] == reinterpret_cast<mlx5dv_dr_action*>(3) &&
+                    actions[2] == reinterpret_cast<mlx5dv_dr_action*>(1),
+                "VLAN pop must preserve the tag and TIR in the child rule");
+        ++child_rules;
+      } else {
+        require((count == 1 && actions[0] == reinterpret_cast<mlx5dv_dr_action*>(4)) ||
+                    (count == 2 && actions[0] == reinterpret_cast<mlx5dv_dr_action*>(5) &&
+                     actions[1] == reinterpret_cast<mlx5dv_dr_action*>(1)),
+                "root rule must jump to the VLAN child or use root tunnel decap");
+        ++root_rules;
+      }
+      return reinterpret_cast<mlx5dv_dr_rule*>(matcher);
+    };
+    verbs.dv_dr_domain_sync = [](mlx5dv_dr_domain*, uint32_t) { return 0; };
+    verbs.dv_dr_rule_destroy = [](mlx5dv_dr_rule*) { return 0; };
+    verbs.dv_dr_action_destroy = [](mlx5dv_dr_action*) { return 0; };
+    verbs.dv_dr_matcher_destroy = [](mlx5dv_dr_matcher*) { return 0; };
+    verbs.dv_dr_table_destroy = [](mlx5dv_dr_table*) { return 0; };
+
+    IbverbsEngine engine;
+    engine.verbs_ = &verbs;
+    auto& steering = engine.port_steering_[0];
+    steering.table = root;
+    mlx5dv_flow_match_parameters empty{};
+    FlowAction pop{};
+    pop.type_ = FlowType::VLAN_POP;
+    require(engine.create_dr_rule_locked(0, steering, 1, &empty, &empty, tir, 0, {}, 3, 101, "pop",
+                                         nullptr, {pop}) == Status::NOT_SUPPORTED &&
+                root_rules == 0,
+            "unsupported VLAN steering must fail before publishing a root rule");
+    child_error = EPERM;
+    require(engine.create_dr_rule_locked(0, steering, 1, &empty, &empty, tir, 0, {}, 3, 101, "pop",
+                                         nullptr, {pop}) == Status::GENERIC_FAILURE,
+            "permission errors must retain their existing failure status");
+    child_error = 0;
+    require(engine.create_dr_rule_locked(0, steering, 1, &empty, &empty, tir, 0, {}, 3, 101, "pop",
+                                         nullptr, {pop}) == Status::SUCCESS,
+            "matched VLAN-pop rule failed");
+    require(engine.drop_all_traffic(0) == Status::SUCCESS &&
+                engine.allow_all_traffic(0) == Status::SUCCESS && child_rules == 1 &&
+                root_rules == 2,
+            "restoring the VLAN flow should recreate only its root rule");
+
+    FlowAction decap{};
+    decap.type_ = FlowType::TUNNEL_DECAP;
+    decap.tunnel_.type_ = TunnelType::VXLAN;
+    require(engine.create_dr_rule_locked(0, steering, 1, &empty, &empty, tir, 0, {}, 3, 0, "decap",
+                                         nullptr, {decap}) == Status::SUCCESS &&
+                root_rules == 3,
+            "tunnel decap rule failed");
+
+    child_error = EOPNOTSUPP;
+    require(engine.create_dr_rule_locked(0, steering, 1, &empty, &empty, tir, 0, {}, 3, 101,
+                                         "mixed VXLAN decap and VLAN pop", nullptr,
+                                         {decap, pop}) == Status::NOT_SUPPORTED &&
+                root_rules == 3 && child_rules == 1,
+            "mixed VXLAN and VLAN rules must report an unsupported child table before creating "
+            "actions");
+
+    // EtherType-only eCPRI matches need no parser object. An unsupported child
+    // table must reject both installers before either can publish a root rule.
+    auto& intf = engine.cfg_.ifs_.emplace_back();
+    intf.port_id_ = 0;
+    intf.rx_.queues_.emplace_back().common_.id_ = 0;
+    auto& queue = engine.rx_queues_.emplace_back(std::make_unique<IbvRxQueue>());
+    ibv_context context{};
+    queue->ctx = &context;
+    queue->port_id = 0;
+    queue->queue_id = 0;
+    queue->state.store(ResourceState::ACTIVE);
+    queue->dr_action = tir;
+    auto& static_flow = intf.rx_.flows_.emplace_back();
+    static_flow.name_ = "static eCPRI pop";
+    static_flow.id_ = 101;
+    static_flow.match_.type_ = FlowMatchType::ECPRI;
+    static_flow.actions_ = {pop, FlowAction{}};
+    require(engine.install_port_flows() == Status::NOT_SUPPORTED && root_rules == 3,
+            "static eCPRI VLAN pop bypassed the child table");
+    FlowRuleConfig dynamic_flow{};
+    dynamic_flow.name_ = "dynamic eCPRI pop";
+    dynamic_flow.match_ = static_flow.match_;
+    dynamic_flow.actions_ = static_flow.actions_;
+    engine.initialized_ = true;
+    FlowOpId op_id = 0;
+    FlowOpResult result;
+    require(engine.add_rx_flow_async(0, dynamic_flow, &op_id) == Status::SUCCESS && op_id != 0,
+            "dynamic eCPRI VLAN pop must reach asynchronous completion");
+    require(engine.poll_flow_op(&result) == Status::SUCCESS && result.op_id_ == op_id &&
+                result.status_ == Status::NOT_SUPPORTED && result.flow_id_ == 0 && root_rules == 3,
+            "dynamic eCPRI VLAN pop must report unsupported steering without a flow ID");
   }
 
   static void geometry() {
@@ -230,6 +374,7 @@ class IbverbsEngineRxTestPeer {
 int main() {
   try {
     daqiri::IbverbsEngineRxTestPeer::geometry();
+    daqiri::IbverbsEngineRxTestPeer::transform_rule_levels();
     daqiri::IbverbsEngineRxTestPeer::failed_add_cleanup();
     daqiri::IbverbsEngineRxTestPeer::pause_lifecycle();
     for (bool direct : {false, true}) {

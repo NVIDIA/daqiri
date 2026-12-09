@@ -216,10 +216,30 @@ encapsulate on TX and pop or decapsulate on RX. The application packet buffers
 remain pre-encap on TX and post-decap on RX; DAQIRI accounts for outer-header
 overhead when sizing MTU/wire frames.
 
+Establish an untagged baseline with two raw ibverbs interface pairs in the
+same perftest run. Use cabled endpoints for each pair. The first netdev sends
+and the second receives.
+
+```bash
+daqiri_perftest bw --transport raw --engine ibverbs --topology same-host \
+  --interface-pair eth1,eth2 --interface-pair eth3,eth4 \
+  --queues 1 --packet-size 512 --batch-size 32 --seconds 10 \
+  --tx-mr host_pinned:1024:512 --rx-mr host_pinned:1024:4096 \
+  --json raw-transform-baseline.json
+```
+
+Append `--dry-run` to check the resolved interfaces, queues, and UDP steering
+ranges before sending traffic. In the JSON report, check application receives
+for each logical pair and directional counters for each physical port. When
+netdevs share a physical port, perftest groups their counters.
+See [perftest interface pairs](perftest.md#same-host-bandwidth-with-multiple-interface-pairs).
+
 Generate each variant with the same raw-pair command and one of
 `--transform vlan`, `--transform vxlan`, `--transform gre`, or
 `--transform nvgre`; see [configuration generation](../config-generation.md#generate-a-raw-ethernet-pair).
-All four outputs run on `daqiri_bench_raw_gpudirect`.
+Run the generated YAML with `daqiri_bench_raw_gpudirect` to exercise the
+configured transform actions. For raw ibverbs VLAN flows, initialization
+returns `NOT_SUPPORTED` if mlx5 rejects non-root NIC steering.
 
 ##### Identify your NIC's PCIe addresses
 
