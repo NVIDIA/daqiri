@@ -32,6 +32,9 @@ if sys.argv[1:] == ["--list-engines"]:
 
 invalid_markers = (
     "batch_sise",
+    "dynamic_flow_capacity:",
+    'engine: "dpdk"',
+    'reorder_type: "cpu"',
     "4294967296",
     "tx_eth_scr",
     "shareed",
@@ -52,7 +55,9 @@ return_code = 0
 for argument in sys.argv[1:]:
     path = Path(argument)
     text = path.read_text(encoding="utf-8")
-    kind = "invalid" if any(marker in text for marker in invalid_markers) else "valid"
+    raw_software_loopback = 'stream_type: "raw"' in text and 'loopback: "sw"' in text
+    invalid = raw_software_loopback or any(marker in text for marker in invalid_markers)
+    kind = "invalid" if invalid else "valid"
     with log.open("a", encoding="utf-8") as stream:
         stream.write(f"VALIDATE\\t{path.name}\\t{kind}\\n")
     if kind == "invalid":
@@ -104,23 +109,6 @@ def validation_names(log: Path) -> list[str]:
     ("engines", "required_present", "required_absent"),
     [
         (
-            "socket dpdk ibverbs",
-            {
-                "socket-udp-tx.yaml",
-                "socket-tcp-tx.yaml",
-                "socket-roce-tx.yaml",
-                "raw-dpdk-none.yaml",
-                "raw-ibverbs-none.yaml",
-                "raw-xhost-tx.yaml",
-            },
-            set(),
-        ),
-        (
-            "socket dpdk",
-            {"socket-udp-tx.yaml", "socket-tcp-tx.yaml", "raw-dpdk-none.yaml"},
-            {"socket-roce-tx.yaml", "raw-ibverbs-none.yaml", "raw-xhost-tx.yaml"},
-        ),
-        (
             "socket ibverbs",
             {
                 "socket-udp-tx.yaml",
@@ -129,12 +117,12 @@ def validation_names(log: Path) -> list[str]:
                 "raw-ibverbs-none.yaml",
                 "raw-xhost-tx.yaml",
             },
-            {"raw-dpdk-none.yaml"},
+            set(),
         ),
         (
             "socket",
             {"socket-udp-tx.yaml", "socket-tcp-tx.yaml"},
-            {"socket-roce-tx.yaml", "raw-dpdk-none.yaml", "raw-ibverbs-none.yaml"},
+            {"socket-roce-tx.yaml", "raw-ibverbs-none.yaml"},
         ),
     ],
 )
@@ -153,21 +141,6 @@ def test_generated_check_selects_only_supported_engine_profiles(
     assert names.isdisjoint(required_absent)
 
 
-def test_generated_check_keeps_exclude_dpdk_as_an_additional_restriction(
-    tmp_path: Path,
-) -> None:
-    validator, log = fake_validator(tmp_path)
-    result = run_script(
-        GENERATED_CHECK, validator, log, "socket dpdk ibverbs", "--exclude-dpdk"
-    )
-
-    assert result.returncode == 0, result.stderr
-    names = set(validation_names(log))
-    assert not any(name.startswith("raw-dpdk-") for name in names)
-    assert not any(name.startswith("raw-mq-") for name in names)
-    assert "raw-ibverbs-none.yaml" in names
-
-
 @pytest.mark.parametrize("script", [GENERATED_CHECK, CHECKED_IN_CHECK])
 def test_check_fails_when_capability_query_fails(tmp_path: Path, script: Path) -> None:
     validator, log = fake_validator(tmp_path)
@@ -175,7 +148,7 @@ def test_check_fails_when_capability_query_fails(tmp_path: Path, script: Path) -
         script,
         validator,
         log,
-        "socket dpdk ibverbs",
+        "socket ibverbs",
         query_failure=True,
     )
 
@@ -184,7 +157,7 @@ def test_check_fails_when_capability_query_fails(tmp_path: Path, script: Path) -
 
 
 @pytest.mark.parametrize(
-    "engines", ["socket", "socket dpdk", "socket ibverbs", "socket dpdk ibverbs"]
+    "engines", ["socket", "socket ibverbs"]
 )
 def test_checked_in_default_selects_supported_cases(tmp_path: Path, engines: str) -> None:
     validator, log = fake_validator(tmp_path)
@@ -197,12 +170,8 @@ def test_checked_in_default_selects_supported_cases(tmp_path: Path, engines: str
         name.endswith("daqiri_bench_raw_hw_loopback_ibverbs.yaml") for name in names
     ) == ("ibverbs" in engines)
     assert any(
-        name.endswith("daqiri_bench_raw_sw_loopback.yaml") for name in names
-    ) == ("dpdk" in engines)
-    assert any(
         name.endswith("daqiri_bench_raw_tx_rx.yaml") for name in names
-    ) == ("dpdk" in engines or "ibverbs" in engines)
-    assert ("zero-flow-id-per-interface.yaml" in names) == ("dpdk" in engines)
+    ) == ("ibverbs" in engines)
     assert "unknown-queue-key.yaml" in names
     assert "malformed-tx-flows.yaml" in names
     assert ("unknown-reorder-flow.yaml" in names) == ("ibverbs" in engines)

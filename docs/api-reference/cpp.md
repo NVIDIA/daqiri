@@ -86,8 +86,7 @@ allocates/registers its resources again.
 
 Applications that need allocations in a specific CUDA context (including MPS applications) can
 bind their own storage to configured memory-region names. Query the engine-adjusted requirements
-first; the returned capacity includes packet headroom, slot alignment, and any DPDK buffer-count
-safety adjustment.
+first to account for slot alignment and allocation rounding.
 
 ```cpp
 daqiri::NetworkConfig config;
@@ -116,9 +115,7 @@ cudaFree(rx_gpu);
 Bindings may cover only some regions; DAQIRI allocates the rest. Bound memory is borrowed, so its
 allocation and CUDA context must remain alive until `shutdown()` completes. DAQIRI deregisters it
 from the NIC but never frees, unpins, or unmaps it. Direct TCP/UDP sockets reject bindings because
-their configured regions are not packet pools. DPDK also rejects externally bound `huge` regions:
-EAL assumes ownership of pre-existing hugepage mappings during initialization and unmaps them at
-cleanup. External `huge` regions remain supported by ibverbs/RDMA.
+their configured regions are not packet pools. Raw ibverbs and RDMA support caller-owned hugepage mappings.
 
 The `daqiri_init_from_yaml_file(path, bindings, prefixes)` overload accepts
 `DeviceMemoryPrefixes`, a map from a DAQIRI-owned device region name to host
@@ -128,8 +125,7 @@ the prefix are zero. Applications can use this to prepare complete frames in
 device memory before submitting them through the ordinary raw TX API.
 
 If GPU RX `reorder_configs` are configured for Raw Ethernet (`stream_type: "raw"`), set
-one CUDA stream per GPU reorder plan before pulling reordered bursts. CPU reorder configs do not use a
-CUDA stream. See the [Configuration YAML Reference](configuration.md#rx-reorder-configs)
+one CUDA stream per software GPU reorder plan before pulling reordered bursts. See the [Configuration YAML Reference](configuration.md#rx-reorder-configs)
 for reorder configuration constraints.
 
 ```cpp
@@ -317,7 +313,7 @@ provides a stronger reset through the resource lifecycle.
 ## Dynamic RX Flows
 
 Raw Ethernet RX flows can be added and deleted after `daqiri_init()` on the
-`dpdk` and raw `ibverbs` engines. This supports queues-only startup configs,
+raw `ibverbs` engine. This supports queues-only startup configs,
 including `rx.flow_isolation: true` with no initial `rx.flows`. Static YAML
 flows still use explicit configured IDs and are not deletable through this API.
 The legacy `FlowRuleConfig::action_` field remains the shorthand for a queue
@@ -416,11 +412,8 @@ operation has completed yet. A dynamic flow is deletable only after its add
 completion has been polled successfully. Deleting a flow that is still pending returns
 `Status::INVALID_PARAMETER`.
 
-Multiple RX flows can be added as one operation. On DPDK this maps to a single
-template queue push when the IPv4/UDP template path is available. The raw
-`ibverbs` engine installs the batch synchronously and reports one software
-completion. In both cases, `poll_flow_op()` returns one batch completion when all
-creates in the batch have resolved.
+The raw ibverbs engine installs a batch of RX flows synchronously.
+`poll_flow_op()` returns one completion for the batch.
 
 ```cpp
 std::vector<daqiri::FlowRuleConfig> flows;
@@ -454,9 +447,8 @@ daqiri::FlowOpId delete_op = 0;
 auto delete_status = daqiri::delete_flow_async(flow_id, &delete_op);
 ```
 
-Dynamic flow support is RX-only in v1. Socket, RDMA/RoCE, and software loopback
-engines return `NOT_SUPPORTED`; tunnel/VLAN transform actions are accepted only
-by raw DPDK and raw ibverbs. Raw ibverbs dynamic flows currently share one
+Dynamic flow support is RX-only in v1. Socket, RDMA/RoCE, and PCIe streams return
+`NOT_SUPPORTED`. Raw ibverbs accepts tunnel/VLAN transform actions. Raw ibverbs dynamic flows currently share one
 internal matcher priority. Avoid overlapping match criteria because mlx5 does
 not define the relative order of same-priority matchers.
 
@@ -619,7 +611,7 @@ daqiri::delete_endpoint(endpoint_id);  // The name overload is also available.
 
 Endpoint IDs are process-local and remain valid until deletion or DAQIRI
 shutdown. An endpoint does not bind to a TX queue; the queue is selected for each
-submission. The DPDK, socket, and RDMA engines return `NOT_SUPPORTED`. These
+submission. The socket and RDMA engines return `NOT_SUPPORTED`. These
 APIs establish endpoint lifecycle and cached wire metadata; pointer-range
 submission by `EndpointId` is the next layer of the large-buffer TX path.
 
@@ -894,7 +886,7 @@ supports gathered segments, named endpoints, and shared-buffer clones. On direct
 queues the owner thread must call the getter to drive CQ polling, including after
 its final send. Each requested operation gets a signaled WQE, adding CQ traffic.
 Raw bursts with requests additionally bypass multi-packet WQE packing, potentially
-reducing throughput. DPDK and plain UDP/TCP return `NOT_SUPPORTED`.
+reducing throughput. Plain UDP/TCP return `NOT_SUPPORTED`.
 
 For RDMA, `idx` selects a `SEND`, `RDMA_READ`, `RDMA_WRITE`, or `RDMA_WRITE_IMM`
 work request, which may span multiple wire packets. A READ timestamp describes
@@ -999,7 +991,6 @@ which is submitted and polled with a `CUfileBatchHandle_t`.
 
 See `examples/gds_write_example.cpp` for a sample that sends one deterministic burst and
 writes raw or pcap output with the synchronous API, the asynchronous API, or both. Use
-`daqiri_example_gds_write_sw_loopback.yaml` for local software loopback, or
 `daqiri_example_gds_write_tx_rx.yaml` after replacing its PCIe, MAC, and IP placeholders
 to send real Ethernet/IPv4/UDP frames out of a NIC and receive them back through a
 hardware RX port.

@@ -2,11 +2,11 @@
 set -euo pipefail
 
 IMAGE_TAG="${IMAGE_TAG:-daqiri:local}"
-BASE_TARGET="${BASE_TARGET:-dpdk}"
+BASE_TARGET="${BASE_TARGET:-rdma}"
 BASE_IMAGE="${BASE_IMAGE:-cuda}"
 # Default only when unset; an explicitly empty string is the supported
 # PCIe/socket-only build with no optional Ethernet engines.
-DAQIRI_ENGINE="${DAQIRI_ENGINE-dpdk ibverbs}"
+DAQIRI_ENGINE="${DAQIRI_ENGINE-ibverbs}"
 # Docker treats an empty build-arg inconsistently when an ARG has a Dockerfile
 # default.  Use a private sentinel so a PCIe/socket-only build can reliably
 # request an empty CMake DAQIRI_ENGINE value.

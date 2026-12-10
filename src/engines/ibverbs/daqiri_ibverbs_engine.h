@@ -50,7 +50,7 @@ struct RawVerbsApi;
 
 namespace daqiri {
 
-// ---- GPU packet reordering (mirrors the DPDK reorder path, on MPRQ RX) ----
+// ---- GPU packet reordering on MPRQ RX ----
 // One output buffer in the reorder output pool. The kernel reorders a batch of
 // input packets into `ptr`; `event` fires when the copy completes, at which
 // point the source strides (src_wqe/src_strd) are released.
@@ -234,7 +234,7 @@ struct IbvDirectReorderPlan {
  * packet carrying its stride count and byte length. Packet pointers are pure
  * arithmetic into the region (no per-packet allocation), and a region is
  * reposted only once every stride in it has been consumed AND released by the
- * application -- this per-WQE reclaim replaces the DPDK per-mbuf free.
+ * application.
  */
 struct IbvRxQueue {
   std::atomic<ResourceState> state{ResourceState::CREATING};
@@ -250,7 +250,7 @@ struct IbvRxQueue {
   int split_boundary = 0;
   // Flow id reported for packets on this queue. When a single configured flow
   // steers to this queue, get_packet_flow_id returns its id (per-queue fallback
-  // for the flow_tag/MARK the DPDK backend used).
+  // for the configured DAQIRI flow ID).
   FlowId flow_id = 0;
 
   // When false, a DevX *regular* (cyclic) RQ is used instead of MPRQ: one WQE
@@ -490,14 +490,8 @@ struct IbvTxQueue {
  * @brief Pure-ibverbs raw-ethernet backend using a Mellanox/mlx5 Multi-Packet
  * (striding) Receive Queue.
  *
- * Selected via `stream_type: raw` + `engine: ibverbs`. Removes the per-packet
- * rte_mbuf allocation/free overhead of the DPDK backend: packets DMA into one
- * large pre-posted buffer strided by a fixed amount; RX only advances an index,
- * and reclaim happens per-WQE (one repost amortized over many packets).
- *
- * DPDK EAL is still initialized because the worker->app burst handoff reuses
- * rte_ring/rte_mempool (same as the RDMA backend); the NIC itself is driven
- * entirely through ibverbs/mlx5dv.
+ * Selected via `stream_type: raw` and `engine: ibverbs`. Packets DMA into a
+ * pre-posted buffer, and the RX path reclaims each WQE once its packets are free.
  */
 class IbverbsEngine : public Engine {
  public:
@@ -776,10 +770,8 @@ class IbverbsEngine : public Engine {
   IbvRxQueue* acquire_rx_queue(int port, int q, bool allow_draining = false);
   // Resolve a port's kernel netdev name via sysfs (ibv device -> .../device/net).
   std::string port_netdev(int port) const;
-  // Raise each port's netdev MTU to cover the largest configured frame. Unlike
-  // DPDK, the ibverbs path uses the kernel netdev directly and does not own the
-  // port MTU, so jumbo frames are silently dropped on RX and TX egress
-  // (post-encap) if the MTU is too low.
+  // Raise each port's netdev MTU to cover the largest configured frame,
+  // including TX encapsulation overhead.
   void ensure_port_mtus();
 
   struct RssDestination {

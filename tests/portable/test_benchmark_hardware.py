@@ -36,8 +36,8 @@ def port(netdev: str, bdf: str, phys_port: str, carrier: bool = True) -> Port:
 def test_platform_defaults_match_report_settings() -> None:
     platforms = PLATFORM_DEFAULTS
     assert set(platforms) == {"dgx-spark", "igx-thor"}
-    assert platforms["dgx-spark"]["dpdk_memory_kind"] == "host_pinned"
-    assert platforms["igx-thor"]["dpdk_memory_kind"] == "device"
+    assert platforms["dgx-spark"]["ibverbs_memory_kind"] == "host_pinned"
+    assert platforms["igx-thor"]["ibverbs_memory_kind"] == "device"
     assert platforms["igx-thor"]["rdma_memory_kind"] == "host_pinned"
     assert platforms["igx-thor"]["isolated_cpus"] == "8-13"
     assert platforms["igx-thor"]["socket_client_cores"] == [9, 11, 13]
@@ -80,8 +80,8 @@ def test_thor_resolution_selects_discrete_gpu_and_device_memory(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.delenv("DAQIRI_GPU_UUID", raising=False)
-    monkeypatch.delenv("DPDK_TX_PCI", raising=False)
-    monkeypatch.delenv("DPDK_RX_PCI", raising=False)
+    monkeypatch.delenv("RAW_TX_PCI", raising=False)
+    monkeypatch.delenv("RAW_RX_PCI", raising=False)
     result = resolve(
         PLATFORM_DEFAULTS,
         "igx-thor",
@@ -97,9 +97,7 @@ def test_thor_resolution_selects_discrete_gpu_and_device_memory(
     )
     assert result["BENCH_PLATFORM"] == "igx-thor"
     assert result["DEFAULT_GPU_UUID"] == "GPU-DISCRETE"
-    assert result["DEFAULT_DPDK_MEMORY_KIND"] == "device"
-    assert result["DEFAULT_DPDK_PAYLOAD_BATCHES"] == "256:1024 64:1024"
-    assert result["DEFAULT_DPDK_PAYLOAD_PACING_GBPS"] == "256:50 64:20"
+    assert result["DEFAULT_IBVERBS_MEMORY_KIND"] == "device"
     assert result["DEFAULT_IBVERBS_MEMORY_KIND"] == "device"
     assert result["DEFAULT_IBVERBS_BATCH_SIZE"] == 4096
     assert result["DEFAULT_IBVERBS_NUM_BUFS"] == 8192
@@ -107,17 +105,16 @@ def test_thor_resolution_selects_discrete_gpu_and_device_memory(
     assert result["DEFAULT_IBVERBS_PAYLOAD_PACING_GBPS"] == "256:125 64:65"
     assert result["DEFAULT_ETH_SRC_ADDR"] == "02:00:00:00:00:01"
     assert result["DEFAULT_ETH_DST_ADDR"] == "02:00:00:00:00:02"
-    assert result["DEFAULT_DPDK_RX_NETDEV"] == "enP4p3s0f1np1"
+    assert result["DEFAULT_RAW_RX_NETDEV"] == "enP4p3s0f1np1"
     assert result["DEFAULT_SOCKET_HEADLINE_PAIRS"] == "3"
 
 
-@pytest.mark.parametrize("engine", ("dpdk", "ibverbs"))
 @pytest.mark.parametrize("platform,gpu_name", (
     ("igx-thor", "NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition"),
     ("dgx-spark", "NVIDIA GB10"),
 ))
-def test_fill_existing_raw_template(tmp_path, monkeypatch, platform, gpu_name, engine):
-    for name in ("DAQIRI_GPU_UUID", "DPDK_TX_PCI", "DPDK_RX_PCI"):
+def test_fill_existing_raw_template(tmp_path, monkeypatch, platform, gpu_name):
+    for name in ("DAQIRI_GPU_UUID", "RAW_TX_PCI", "RAW_RX_PCI"):
         monkeypatch.delenv(name, raising=False)
     source = RAW_TEMPLATE.read_text()
     original = load_document(RAW_TEMPLATE)
@@ -128,10 +125,10 @@ def test_fill_existing_raw_template(tmp_path, monkeypatch, platform, gpu_name, e
         [port("tx", "0004:03:00.0", "p0"), port("rx", "0004:03:00.1", "p1")],
         skip_nic=False,
     )
-    fill_raw_template(path, values, engine)
+    fill_raw_template(path, values, "ibverbs")
     document = load_document(path)
     cfg = document["daqiri"]["cfg"]
-    assert cfg["engine"] == engine
+    assert cfg["engine"] == "ibverbs"
     assert cfg["master_core"] == values["DEFAULT_MASTER_CORE"]
     assert cfg["interfaces"][0]["address"] == "0004:03:00.0"
     assert cfg["interfaces"][1]["address"] == "0004:03:00.1"
@@ -141,15 +138,13 @@ def test_fill_existing_raw_template(tmp_path, monkeypatch, platform, gpu_name, e
     assert document["bench_tx"][0]["payload_size"] == original["bench_tx"][0]["payload_size"]
     assert document["bench_tx"][0]["header_size"] == original["bench_tx"][0]["header_size"]
     assert cfg["memory_regions"][0]["buf_size"] == original["daqiri"]["cfg"]["memory_regions"][0]["buf_size"]
-    assert cfg["memory_regions"][0]["kind"] == values[f"DEFAULT_{engine.upper()}_MEMORY_KIND"]
+    assert cfg["memory_regions"][0]["kind"] == values["DEFAULT_IBVERBS_MEMORY_KIND"]
     for index, direction in enumerate(("tx", "rx")):
         queue = cfg["interfaces"][index][direction]["queues"][0]
-        assert queue["cpu_core"] == values[f"DEFAULT_DPDK_{direction.upper()}_QUEUE_CORE"]
-        assert document[f"bench_{direction}"][0]["cpu_core"] == values[f"DEFAULT_DPDK_{direction.upper()}_WORKER_CORE"]
-        if engine == "ibverbs":
-            assert queue["batch_size"] == values["DEFAULT_IBVERBS_BATCH_SIZE"]
-    if engine == "ibverbs":
-        assert cfg["interfaces"][1]["rx"]["flows"][0]["id"] > 0
+        assert queue["cpu_core"] == values[f"DEFAULT_RAW_{direction.upper()}_QUEUE_CORE"]
+        assert document[f"bench_{direction}"][0]["cpu_core"] == values[f"DEFAULT_RAW_{direction.upper()}_WORKER_CORE"]
+        assert queue["batch_size"] == values["DEFAULT_IBVERBS_BATCH_SIZE"]
+    assert cfg["interfaces"][1]["rx"]["flows"][0]["id"] > 0
 
 
 def test_fill_invalid_template_leaves_file_unchanged(tmp_path: Path) -> None:
@@ -157,7 +152,7 @@ def test_fill_invalid_template_leaves_file_unchanged(tmp_path: Path) -> None:
     source = "daqiri: {}\n"
     path.write_text(source)
     with pytest.raises(ResolveError, match="cannot fill raw TX/RX template"):
-        fill_raw_template(path, {}, "dpdk")
+        fill_raw_template(path, {}, "ibverbs")
     assert path.read_text() == source
 
 
@@ -230,15 +225,15 @@ def test_latency_uses_destination_and_rx_device_overrides(tmp_path, monkeypatch)
     monkeypatch.setenv("DAQIRI_ETH_DST_ADDR", "02:aa:bb:cc:dd:ee")
     monkeypatch.setenv("DAQIRI_RX_NETDEV", "override-rx")
     monkeypatch.setenv("DAQIRI_MASTER_CORE", "0")
-    monkeypatch.setenv("DAQIRI_DPDK_TX_WORKER_CORE", "1")
-    monkeypatch.setenv("DAQIRI_DPDK_TX_QUEUE_CORE", "2")
-    monkeypatch.setenv("DAQIRI_DPDK_RX_QUEUE_CORE", "3")
+    monkeypatch.setenv("DAQIRI_RAW_TX_WORKER_CORE", "1")
+    monkeypatch.setenv("DAQIRI_RAW_TX_QUEUE_CORE", "2")
+    monkeypatch.setenv("DAQIRI_RAW_RX_QUEUE_CORE", "3")
     monkeypatch.setenv("LATENCY_GENERATE_ONLY", "1")
     (tmp_path / "resolved-hardware.json").write_text(json.dumps({
-        "DEFAULT_DPDK_TX_PCI": "0000:01:00.0",
-        "DEFAULT_DPDK_RX_PCI": "0000:01:00.1",
+        "DEFAULT_RAW_TX_PCI": "0000:01:00.0",
+        "DEFAULT_RAW_RX_PCI": "0000:01:00.1",
         "DEFAULT_ETH_DST_ADDR": "02:00:00:00:00:02",
-        "DEFAULT_DPDK_RX_NETDEV": "default-rx",
+        "DEFAULT_RAW_RX_NETDEV": "default-rx",
     }))
     requested_clocks = []
     original_glob = Path.glob
@@ -278,33 +273,6 @@ rx_prio0_bytes: 999
         "rx_prio7_buf_discard_packets": 3, "rx_prio3_discards": 4,
     }
     assert requested == [["ethtool", "-S", "override-rx"]]
-
-
-@pytest.mark.parametrize("payload,settings,override,expected", (
-    (8192, "", "", [32, 64, 128, 256]),
-    (8192, "64:1024", "", [32, 64, 128, 256]),
-    (64, "64:1024", "", [1024]),
-    (64, "64:1024", "32 64", [32, 64, 128, 256]),
-))
-def test_dpdk_sweep_preserves_batches_without_matching_platform_setting(
-    payload, settings, override, expected,
-):
-    harness = (RAW_TEMPLATE.parent / "run_cabled_loopback_bench.sh").read_text()
-    function = harness.split("payload_setting() {", 1)[1].split("\n}\n", 1)[0]
-    sweep = harness.split('case "$MODE" in\n', 1)[1].split("  sweep)\n", 1)[1].split("    ;;", 1)[0]
-    program = "payload_setting() {" + function + "\n}\n" + '''
-BACKEND=dpdk
-PAYLOADS_SWEEP=("$1")
-BATCHES_SWEEP=(32 64 128 256)
-PAIRS_SWEEP=(1)
-DPDK_PAYLOAD_BATCHES="$2"
-BATCHES_OVERRIDE="$3"
-DPDK_PAYLOAD_PACING_GBPS=""
-run_cell_or_record_failure() { echo "$3"; }
-''' + sweep
-    result = subprocess.run(["bash", "-eu", "-c", program, "sweep-test", str(payload),
-                             settings, override], capture_output=True, text=True, check=True)
-    assert [int(batch) for batch in result.stdout.split()] == expected
 
 
 @pytest.mark.parametrize("termination", ("normal", "TERM", "INT"))

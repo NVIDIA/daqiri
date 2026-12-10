@@ -15,9 +15,8 @@ DAQIRI exposes a single API on top of multiple packet I/O stacks, selected at ru
 - **Socket (UDP / TCP)**: `stream_type: "socket"` with `udp://` or `tcp://` endpoints. Plain Linux kernel sockets. No NIC, no privileges, no special CMake flags. Useful as a comparison baseline and as a path to first results on a system without an NVIDIA NIC. Socket options are runtime API calls: resolve a connection ID, then pass native Linux constants to `socket_setsockopt()` rather than adding option names to YAML. For TCP and UDP RX, the smallest memory-region `num_bufs` referenced by the queue bounds DAQIRI's internal packet backlog. At the limit, [TCP applies backpressure and UDP drops overflow in the kernel](../benchmarks/socket_benchmarking.md#receive-backpressure-and-queue-sizing).
 - **Socket (RoCE / RDMA)**: `stream_type: "socket"` and `roce://` endpoints. RDMA verbs over Ethernet, with a server/client connection model and a NIC-level reliable transport. Primarily intended for setups where **one** endpoint is a 3rd-party RoCE implementation (for example, an FPGA, instrument, or customer black box). When both peers run DAQIRI, prefer an upper-layer library such as MPI / NCCL / UCX instead.
 
-If you don't have any NIC at all, the `*_sw_loopback*` variants of the Raw Ethernet configs need no hardware, which is useful for first-time build verification.
 
-(`DAQIRI_ENGINE` at the CMake layer selects which optional engine implementations to compile in. `dpdk` enables the default raw engine, while `ibverbs` enables both the pure-DevX raw engine and `roce://` endpoints. Linux UDP/TCP sockets are always built in. The default build is `dpdk ibverbs`.)
+The default CMake build enables `ibverbs` for raw Ethernet and `roce://` endpoints. Linux UDP/TCP sockets are always built in.
 
 If your build enables `DAQIRI_IBVERBS_DLOPEN` (default `OFF`), raw ibverbs and
 `roce://` configurations also require the versioned DAQIRI glue libraries and
@@ -44,11 +43,9 @@ those variants the primary teaching examples.
     - **Generic discrete GPU** (template, replace `<placeholders>`): [`daqiri_bench_raw_tx_rx.yaml`](https://github.com/nvidia/daqiri/blob/main/examples/daqiri_bench_raw_tx_rx.yaml). This is the file annotated line-by-line in the [walkthrough below](#annotated-walkthrough).
     - **Four queue closed-loop TX+RX** (template, replace `<placeholders>`): [`daqiri_bench_raw_tx_rx_4q.yaml`](https://github.com/nvidia/daqiri/blob/main/examples/daqiri_bench_raw_tx_rx_4q.yaml). Uses one application worker per TX/RX queue, with each `bench_tx` entry sending a different UDP flow.
     - **DGX Spark / GB10 or IGX Thor**: use the generic single-queue example above as the guide. [`gen_daqiri_config.py`](../config-generation.md#generate-a-raw-ethernet-pair) applies concrete parameters; `examples/run_cabled_loopback_bench.sh` resolves the checked-in hardware defaults and generates every benchmark cell.
-    - **DGX Spark multi-queue core-scaling matrix**: use the four-queue example above to understand the queue, memory-region, flow, and application-worker relationships. `examples/run_spark_mq_bench.sh` then generates the 1×1, 1×2, 2×1, and 2×2 cells from the Spark topology.
     - **DGX Spark cross-host**: the generic raw example shows the complete TX/RX shape; a cross-host deployment splits it so each host owns one interface and role. Generate independent files with `raw-pair --role both`, copy each file to its host, and start RX before TX. See [configuration generation](../config-generation.md#generate-a-raw-ethernet-pair) and the [cross-host network setup](../tutorials/system_configuration.md#cross-host-variant-two-sparks).
     - **ConnectX NIC, no cable** (template, replace `<placeholders>`): [`daqiri_bench_raw_hw_loopback_ibverbs.yaml`](https://github.com/nvidia/daqiri/blob/main/examples/daqiri_bench_raw_hw_loopback_ibverbs.yaml). Uses `engine: "ibverbs"` and `loopback: "hw"` to return TX through the same port's hardware RX steering path. The NIC must remain enumerated without a link and `eth_dst_addr` must be that port's own MAC.
     - **Runtime named endpoints with payload-only TX buffers** (template, replace `<placeholders>`): [`daqiri_example_named_endpoints_tx_rx.yaml`](https://github.com/nvidia/daqiri/blob/main/examples/daqiri_example_named_endpoints_tx_rx.yaml) (runs on `daqiri_example_named_endpoints`). Uses the raw ibverbs engine, creates the Ethernet/IPv4/UDP endpoint at runtime, and selects the TX queue at submission.
-    - **No physical NIC available**: [`daqiri_bench_raw_sw_loopback.yaml`](https://github.com/nvidia/daqiri/blob/main/examples/daqiri_bench_raw_sw_loopback.yaml). `loopback: "sw"`, no NIC required. Useful for first-time build verification, not representative of production performance.
 
     **Raw Ethernet hardware tunnel transforms** run on `daqiri_bench_raw_gpudirect`. Start with the generic raw example above to understand the queues and flow steering, then use the raw profile with `--transform vlan`, `vxlan`, `gre`, or `nvgre` to generate the complete encap/decap pair; see [configuration generation](../config-generation.md#generate-a-raw-ethernet-pair).
 
@@ -97,8 +94,8 @@ those variants the primary teaching examples.
 
     **2.2 Where should the reorder run?**
 
-    - GPU kernel (default, recommended): `reorder_type: "gpu"`.
-    - CPU (throughput-bounded, comparison/baseline path): `reorder_type: "cpu"`.
+    - CUDA kernel (default): `reorder_type: "gpu"`.
+    - Direct NIC placement: `reorder_engine: "hw"` with `reorder_type: "gpu"` or `"cpu"` to select the destination.
 
     **2.3 Self-contained, or do you have a TX peer?**
 
@@ -115,12 +112,10 @@ those variants the primary teaching examples.
     | YAML | Algorithm | Kernel | Direction |
     |---|---|---|---|
     | [`daqiri_bench_raw_tx_rx_reorder_seq_1024.yaml`](https://github.com/nvidia/daqiri/blob/main/examples/daqiri_bench_raw_tx_rx_reorder_seq_1024.yaml) | `seq_packets_per_batch` (1024) | GPU | TX+RX |
-    | [`daqiri_bench_raw_tx_rx_reorder_seq_1024_cpu.yaml`](https://github.com/nvidia/daqiri/blob/main/examples/daqiri_bench_raw_tx_rx_reorder_seq_1024_cpu.yaml) | `seq_packets_per_batch` (1024) | CPU | TX+RX |
     | [`daqiri_bench_raw_rx_reorder_seq_ppb.yaml`](https://github.com/nvidia/daqiri/blob/main/examples/daqiri_bench_raw_rx_reorder_seq_ppb.yaml) | `seq_packets_per_batch` (128) | GPU | RX-only |
     | [`daqiri_bench_raw_rx_reorder_seq_batch.yaml`](https://github.com/nvidia/daqiri/blob/main/examples/daqiri_bench_raw_rx_reorder_seq_batch.yaml) | `seq_batch_number` | GPU | RX-only |
-    | [`daqiri_bench_raw_sw_loopback_reorder_seq_1024.yaml`](https://github.com/nvidia/daqiri/blob/main/examples/daqiri_bench_raw_sw_loopback_reorder_seq_1024.yaml) | `seq_packets_per_batch` (1024) | CPU | TX+RX, no NIC |
 
-    *Requires: Raw Ethernet build (`DAQIRI_ENGINE` includes `dpdk`) + NVIDIA ConnectX-class NIC (or the SW-loopback variant for first-time validation).*
+    *Requires: Raw Ethernet build (`DAQIRI_ENGINE` includes `ibverbs`) + NVIDIA ConnectX-class NIC.*
 
     A [diff-style walkthrough](#hardware-packet-reordering) of `daqiri_bench_raw_tx_rx_reorder_seq_1024.yaml` appears below.
 
@@ -129,7 +124,7 @@ those variants the primary teaching examples.
 
     Header-data split: segment 0 (CPU) holds the header, segment 1 (GPU) holds the payload via GPUDirect zero-copy. Pick this when the CPU needs to read small per-packet fields without ever touching the payload.
 
-    *Requires: Raw Ethernet build (`DAQIRI_ENGINE` includes `dpdk`) + NVIDIA ConnectX-class NIC.*
+    *Requires: Raw Ethernet build (`DAQIRI_ENGINE` includes `ibverbs`) + NVIDIA ConnectX-class NIC.*
 
     A [diff-style walkthrough](#header-data-split-hds) of this config appears below.
 
@@ -140,7 +135,7 @@ those variants the primary teaching examples.
 
     The four-queue TX+RX config is self-contained and maps each `bench_tx`/`bench_rx` list entry to the matching DAQIRI queue. The RX-only config is for an external traffic source. The dynamic-flow example demonstrates queues-only startup and runtime flow insertion/deletion. All three demonstrate flow-rule-based routing across multiple RX queues, with explicit CPU cores for both DAQIRI queue workers and benchmark application workers.
 
-    *Requires: Raw Ethernet build (`DAQIRI_ENGINE` includes `dpdk`) + NVIDIA ConnectX-class NIC. The RX-only config also requires a separate TX traffic source.*
+    *Requires: Raw Ethernet build (`DAQIRI_ENGINE` includes `ibverbs`) + NVIDIA ConnectX-class NIC. The RX-only config also requires a separate TX traffic source.*
 
     A [diff-style walkthrough](#flow-steering) of multi-queue RX routing appears below.
 
@@ -160,9 +155,8 @@ those variants the primary teaching examples.
     **5.1 Wireshark- / tcpdump-compatible PCAP** runs on `daqiri_example_pcap_writer`. This is the default and works on any filesystem. Run shape: `daqiri_example_pcap_writer <yaml> <output.pcap> [--tx]` (omit `--tx` for an RX-only tcpdump-style capture).
 
     - **Hardware loopback**: [`daqiri_example_pcap_writer_tx_rx.yaml`](https://github.com/nvidia/daqiri/blob/main/examples/daqiri_example_pcap_writer_tx_rx.yaml).
-    - **No physical NIC available**: [`daqiri_example_pcap_writer_sw_loopback.yaml`](https://github.com/nvidia/daqiri/blob/main/examples/daqiri_example_pcap_writer_sw_loopback.yaml).
 
-    *Requires: Raw Ethernet build (`DAQIRI_ENGINE` includes `dpdk`). No special CMake flag.*
+    *Requires: Raw Ethernet build (`DAQIRI_ENGINE` includes `ibverbs`). No special CMake flag.*
 
     For TX-only replay, use `daqiri_example_pcap_replay_tx.yaml` with the steps in
     [Capture and Replay UDP Traffic](pcap-replay.md).
@@ -170,19 +164,17 @@ those variants the primary teaching examples.
     **5.2 Zero-copy GPU → NVMe writes** (advanced) runs on `daqiri_example_gds_write`. Pick this *only* if the GPU-to-disk zero-copy path is the specific subject of investigation. Otherwise pick PCAP (5.1).
 
     - **Hardware loopback**: [`daqiri_example_gds_write_tx_rx.yaml`](https://github.com/nvidia/daqiri/blob/main/examples/daqiri_example_gds_write_tx_rx.yaml).
-    - **No physical NIC available**: [`daqiri_example_gds_write_sw_loopback.yaml`](https://github.com/nvidia/daqiri/blob/main/examples/daqiri_example_gds_write_sw_loopback.yaml).
 
     *Requires: built with `-DDAQIRI_ENABLE_GDS=ON`, NVMe-backed storage, working cuFile / `nvidia_fs` stack, `gdscheck.py -p` reports `NVMe : Supported`.*
 
 ??? question "6. I need to cap (pace) the transmit rate in hardware"
     - [`daqiri_bench_raw_tx_rx_pacing.yaml`](https://github.com/nvidia/daqiri/blob/main/examples/daqiri_bench_raw_tx_rx_pacing.yaml) (runs on `daqiri_bench_raw_gpudirect`).
 
-    This is the base TX+RX template with a per-queue `pacing_mbps` cap added to the TX queue. It uses the default ibverbs engine and its mlx5 QP packet-pacing rate table; add `engine: "dpdk"` beside `stream_type: "raw"` to exercise the DPDK path instead. The NIC meters the queue out so its average TX rate stays at or below the configured Mbps. Set `pacing_mbps: 0` (or remove it) to send at line rate. Validate by computing the achieved rate from the benchmark's RX line (`Gbps = bytes * 8 / seconds / 1e9`) and confirming it tracks the configured cap. See the `pacing_mbps` key in the [TX queue configuration](../api-reference/configuration.md#transmit-configuration-tx).
+    This is the base TX+RX template with a per-queue `pacing_mbps` cap added to the TX queue. It uses the default ibverbs engine and its mlx5 QP packet-pacing rate table. The NIC meters the queue out so its average TX rate stays at or below the configured Mbps. Set `pacing_mbps: 0` (or remove it) to send at line rate. Validate by computing the achieved rate from the benchmark's RX line (`Gbps = bytes * 8 / seconds / 1e9`) and confirming it tracks the configured cap. See the `pacing_mbps` key in the [TX queue configuration](../api-reference/configuration.md#transmit-configuration-tx).
 
-    *Requires ConnectX-7 or later and the engine's pacing capability: DPDK uses native wait-on-time `SEND_ON_TIMESTAMP` and warns/runs at line rate when that offload is unavailable; ibverbs fails initialization unless the device advertises RAW_PACKET packet pacing and accepts the requested rate. If an older driver omits its supported range, the provider validates the rate when it is applied.*
+    *Requires ConnectX-7 or later and RAW_PACKET packet pacing support. Initialization requires the device to accept the requested rate. If an older driver omits its supported range, the provider validates the rate when it is applied.*
 
 ??? question "7. I want packet ingest into a TensorRT inference pipeline"
-    - **No physical NIC available (start here)**: [`resnet50_sw_loopback.yaml`](https://github.com/nvidia/daqiri/blob/main/applications/resnet50_inference/configs/resnet50_sw_loopback.yaml). `loopback: "sw"`, no NIC required. First-time build + TensorRT smoke.
     - **DGX Spark cross-host (reported numbers)**: [`resnet50_tx_spark_xhost.yaml`](https://github.com/nvidia/daqiri/blob/main/applications/resnet50_inference/configs/resnet50_tx_spark_xhost.yaml) on the TX host and [`resnet50_rx_spark_xhost.yaml`](https://github.com/nvidia/daqiri/blob/main/applications/resnet50_inference/configs/resnet50_rx_spark_xhost.yaml) on the RX host — **one cable** p0↔p0 (runs on `daqiri_resnet50_inference`).
 
     Config-based GPU reorder (int8→fp16) reassembles packets into an NCHW batch, an SPSC ring decouples RX from TensorRT, and FeatureSink prints headless PC1/PC2 plus per-class mean-feature stats. Build with `-DDAQIRI_BUILD_APPLICATIONS=ON` inside the `BASE_IMAGE=torch` container.
@@ -280,11 +272,11 @@ bench_tx: # (25)!
 1. The `daqiri` section configures the DAQIRI library, which is responsible for setting up the NIC. It is passed to `daqiri_init(...)` during application startup. Within this section, `name:` fields on interfaces, queues, flows, and memory regions are used only for logging. Pick any descriptive string.
 2. **`stream_type`** · `string` · *required*: High-level transport family selected for this config. **Supported:** `"raw"` (Raw Ethernet via kernel bypass, used here), `"socket"` (kernel sockets and RDMA). Use endpoint URI schemes such as `tcp://`, `udp://`, and `roce://` for socket-style transports.
 3. :material-wrench: **`master_core`** · `integer (CPU core ID)` · *required*: Core used for DAQIRI setup. Does not need to be isolated, and it is recommended to differ from the `cpu_core` fields below that poll the NIC.
-4. **`loopback`** · `string` · *default: `""`*: Loopback mode. **Supported:** `""` (disabled), `"sw"` (DPDK software loopback, no NIC), and `"hw"` (single-port mlx5 hardware loopback for the raw ibverbs engine). Hardware loopback requires one interface with both TX and RX queues and packets addressed to that port's own MAC.
+4. **`loopback`** · `string` · *default: `""`*: Loopback mode. **Supported:** `""` (disabled), `"sw"` (PCIe software loopback), and `"hw"` (single-port mlx5 hardware loopback for the raw ibverbs engine). Hardware loopback requires one interface with both TX and RX queues and packets addressed to that port's own MAC.
 5. The `memory_regions` section lists where the NIC will write/read data from/to when bypassing the OS kernel. Tip: when using GPU buffer regions, keeping the sum of their buffer sizes below 80% of your BAR1 size is generally a good rule of thumb.
 6. :material-package-variant: **`kind`** · `string` · *required*: Type of memory backing the region. **Supported:** `device` (GPU memory via GPUDirect, preferred on discrete GPUs), `host_pinned` (CPU pinned memory, required on integrated GPUs like NVIDIA GB10/DGX Spark where peer-DMA isn't available), `huge` (explicit hugetlb memory; initialization fails if the configured pool cannot satisfy it), `host` (CPU unpinned). DAQIRI never silently substitutes regular pages for `huge`; choose `host` when that is intended. IGX Thor has an integrated GPU and a discrete GPU: use `kind: device` with the discrete GPU, or `kind: host_pinned` when remaining on the integrated GPU. See the [memory regions reference](../api-reference/configuration.md#memory-regions).
 7. :material-wrench: **`affinity`** · `integer (CUDA ordinal / NUMA node)` · *required*: Process-local CUDA ordinal when `kind: device` or `kind: host_pinned`. The ordinal is relative to the GPUs visible to the process, not necessarily the host-wide GPU index. Use the visible discrete GPU's ordinal for `kind: device`. Use the selected integrated GPU's ordinal with `kind: host_pinned`. On mixed-GPU container hosts, the [memory regions reference](../api-reference/configuration.md#memory-regions) shows how to select the discrete GPU by UUID. For `huge` and `host`, use a NUMA node ID.
-8. :material-package-variant: **`num_bufs`** · `integer` · *required*: Number of buffers in the region. Higher gives more time to process packets but uses more memory. Raw DPDK applies a ring-and-batch floor and bump target; raw ibverbs separately caps usable TX slots at `max_qp_wr / 2`. See the [memory regions reference](../api-reference/configuration.md#memory-regions) for the formulas, examples, and warning behavior.
+8. :material-package-variant: **`num_bufs`** · `integer` · *required*: Number of buffers in the region. Higher gives more time to process packets but uses more memory. Raw ibverbs caps usable TX slots at `max_qp_wr / 2`. See the [memory regions reference](../api-reference/configuration.md#memory-regions) for the formulas, examples, and warning behavior.
 9. :material-package-variant: **`buf_size`** · `integer (bytes)` · *required*: Size of each buffer in the region. Should equal your maximum packet size, or smaller when chaining regions per packet (e.g. header-data split, see the [HDS walkthrough](#header-data-split-hds) below).
 10. The `interfaces` section lists the NIC interfaces that will be configured for the application.
 11. :material-wrench: **`address`** · `string (PCIe BDF)` · *required*: PCIe bus address of this interface. **Must be changed for your system.** Both `tx_port` and `rx_port` may point to the same physical NIC for single-port closed-loop benches.

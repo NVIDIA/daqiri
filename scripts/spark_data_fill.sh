@@ -1,18 +1,7 @@
 #!/usr/bin/env bash
-# Drives the PR 1 data-fill bench runs for the DGX Spark performance report.
-#
-# Runs DPDK GPUDirect, socket-UDP, and socket-TCP through their sweep and
-# drop-curve modes via examples/run_cabled_loopback_bench.sh, with pre-flight checks
-# and orphan-hugepage cleanup. RDMA is deferred from PR 1 (single-host
-# loopback over the cable needs a netns+two-process refactor; tracked
-# separately).
-#
-# Run inside the project container (privileged, --gpus all, /dev/hugepages
-# and /mnt/huge mounted, repo at /workspace).
-#
+# Run cabled benchmark sweeps on DGX Spark.
 # Usage:
 #   ./scripts/spark_data_fill.sh                 # all three backends
-#   ./scripts/spark_data_fill.sh dpdk            # just DPDK
 #   ./scripts/spark_data_fill.sh socket-udp socket-tcp
 #
 # Env overrides:
@@ -26,7 +15,7 @@ WRAPPER="$REPO_ROOT/examples/run_cabled_loopback_bench.sh"
 BUILD_DIR="${DAQIRI_BUILD_DIR:-$REPO_ROOT/build}"
 
 BACKENDS=("$@")
-[[ ${#BACKENDS[@]} -eq 0 ]] && BACKENDS=(dpdk socket-udp socket-tcp)
+[[ ${#BACKENDS[@]} -eq 0 ]] && BACKENDS=(ibverbs socket-udp socket-tcp)
 
 # --- pre-flight ------------------------------------------------------------
 
@@ -37,7 +26,7 @@ note() { echo "[$(date -u +%H:%M:%SZ)] $*"; }
 
 for be in "${BACKENDS[@]}"; do
   case "$be" in
-    dpdk)       bin="$BUILD_DIR/examples/daqiri_bench_raw_gpudirect" ;;
+    ibverbs)       bin="$BUILD_DIR/examples/daqiri_bench_raw_gpudirect" ;;
     socket-udp|socket-tcp) bin="$BUILD_DIR/examples/daqiri_bench_socket" ;;
     rdma)       preflight_fail "RDMA is deferred from PR 1; see follow-up issue" ;;
     *)          preflight_fail "unknown backend: $be" ;;
@@ -45,45 +34,9 @@ for be in "${BACKENDS[@]}"; do
   [[ -x "$bin" ]] || preflight_fail "missing bench binary: $bin (run cmake --build first)"
 done
 
-# DPDK-only checks.
-if [[ " ${BACKENDS[*]} " == *" dpdk "* ]]; then
-  free_hp="$(awk '/^HugePages_Free:/ { print $2 }' /proc/meminfo)"
-  [[ "${free_hp:-0}" -ge 4 ]] || preflight_fail "HugePages_Free=$free_hp (need >=4); clean /mnt/huge and /dev/hugepages from prior runs"
-
-fi
-
 note "Pre-flight OK. Backends: ${BACKENDS[*]}"
 note "Build dir: $BUILD_DIR"
 note "Repo root: $REPO_ROOT"
-
-# --- hugepage cleanup helper ----------------------------------------------
-
-# DPDK leaves orphan rtemap_* files when a bench aborts. Clean between runs so
-# we don't run out of hugepages mid-sweep.
-clean_orphan_hugepages() {
-  local pre post freed
-  pre="$(awk '/^HugePages_Free:/ { print $2 }' /proc/meminfo)"
-  : "${pre:=0}"
-  shopt -s nullglob
-  # DPDK uses a random per-process file prefix (override with --file-prefix);
-  # match anything ending in `map_<digit>` to catch the common shape without
-  # nuking unrelated files. Skip any that are still held by a live process.
-  for f in /dev/hugepages/*map_[0-9]* /mnt/huge/*map_[0-9]*; do
-    if ! fuser -- "$f" >/dev/null 2>&1; then
-      rm -f -- "$f" 2>/dev/null || true
-    fi
-  done
-  shopt -u nullglob
-  post="$(awk '/^HugePages_Free:/ { print $2 }' /proc/meminfo)"
-  : "${post:=0}"
-  freed=$((post - pre))
-  if [[ "$freed" -gt 0 ]]; then
-    note "Freed $freed orphan hugepages (now ${post} free)"
-  fi
-  return 0
-}
-
-# --- driver loop -----------------------------------------------------------
 
 declare -a RESULT_DIRS
 FAILURES=0
@@ -91,7 +44,6 @@ FAILURES=0
 run_backend_mode() {
   local backend="$1" mode="$2"
   note "=== Running: $backend $mode ==="
-  clean_orphan_hugepages
 
   # Stream wrapper output live (per-cell CSV rows appear as they finish) while
   # also keeping a log for post-run parsing of the "Results in:" line.
@@ -113,7 +65,6 @@ run_backend_mode() {
     note "$backend $mode FAILED (exit $rc); continuing"
     tail -n 40 "$log" >&2
   fi
-  clean_orphan_hugepages
 }
 
 for be in "${BACKENDS[@]}"; do

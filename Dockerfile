@@ -15,8 +15,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-ARG DAQIRI_BASE_TARGET=dpdk
-ARG DAQIRI_ENGINE="dpdk ibverbs"
+ARG DAQIRI_BASE_TARGET=rdma
+ARG DAQIRI_ENGINE="ibverbs"
 ARG DAQIRI_BUILD_PYTHON=OFF
 ARG DAQIRI_ENABLE_S3=OFF
 ARG DAQIRI_ENABLE_PCIE=OFF
@@ -71,8 +71,8 @@ ARG AWS_SDK_CPP_VERSION
 WORKDIR /opt
 
 # Configure the DOCA APT repository so libibverbs / librdmacm / libmlx5
-# (and later mft, mlnx-ofed-kernel-utils in the dpdk stage) resolve to
-# MLNX OFED packages with intact -dev symlinks. Required because some
+# and the RDMA utilities resolve to MLNX OFED packages with intact -dev
+# symlinks. Required because some
 # upstream base images (notably nvcr.io/nvidia/pytorch) ship the stock
 # Ubuntu packages with files stripped, leaving dpkg's database in a state
 # where the package is "installed" but the -dev symlinks are missing on
@@ -139,63 +139,15 @@ RUN python3 -m pip install --no-cache-dir --break-system-packages \
         scapy
 
 # ==============================================================
-# dpdk-deps: Build upstream DPDK from source
+# RDMA tools and optional metrics dependencies
 # ==============================================================
-FROM base-deps AS dpdk
-
-# DPDK version to download and build
-ARG DPDK_VERSION=25.11
-ARG DPDK_BUILD_DIR=/opt/dpdk-build
-ARG DPDK_INSTALL_PREFIX=/usr/local
-
-COPY dpdk_patches /tmp/dpdk_patches
-
-
-# - ninja-build: for cmake build
-# - pkgconf: to import dpdk in CMake
-# - meson: for building DPDK
-# - python3-pyelftools: required for DPDK build
-# - libnuma-dev: NUMA support for DPDK
-RUN apt-get update && apt-get install -y --no-install-recommends \
-        ninja-build \
-        pkgconf \
-        meson \
-        python3-pyelftools \
-        libnuma-dev \
-    && rm -rf /var/lib/apt/lists/*
-
-# Download, build and install DPDK using meson/ninja
-RUN curl -fsSL https://fast.dpdk.org/rel/dpdk-${DPDK_VERSION}.tar.xz -o /tmp/dpdk-${DPDK_VERSION}.tar.xz \
-    && tar xf /tmp/dpdk-${DPDK_VERSION}.tar.xz -C /tmp \
-    && cd /tmp/dpdk-${DPDK_VERSION} \
-    && for patch in /tmp/dpdk_patches/*.patch; do \
-         patch_name="$(basename "${patch}")"; \
-         echo "Applying DPDK patch: ${patch_name}"; \
-         if [[ "${patch_name}" == "dmabuf.patch" ]]; then \
-           git apply \
-             --exclude=.mailmap \
-             --exclude=doc/guides/rel_notes/release_26_03.rst \
-             "${patch}"; \
-         else \
-           git apply "${patch}"; \
-         fi; \
-       done \
-    && meson setup ${DPDK_BUILD_DIR} \
-        --prefix=${DPDK_INSTALL_PREFIX} \
-        -Dtests=false \
-        -Dplatform=generic \
-        -Denable_docs=false \
-        -Ddisable_drivers=baseband/*,bus/ifpga/*,common/cpt,common/dpaax,common/iavf,common/octeontx,common/octeontx2,crypto/nitrox,net/ark,net/atlantic,net/avp,net/axgbe,net/bnx2x,net/bnxt,net/cxgbe,net/e1000,net/ena,net/enic,net/fm10k,net/hinic,net/hns3,net/i40e,net/ixgbe,vdpa/ifc,net/igc,net/liquidio,net/mana,net/netvsc,net/nfp,net/qede,net/sfc,net/thunderx,net/vdev_netvsc,net/vmxnet3,regex/octeontx2 \
-    && cd ${DPDK_BUILD_DIR} \
-    && ninja \
-    && meson install \
-    && ldconfig \
-    && rm -rf /tmp/dpdk-${DPDK_VERSION} /tmp/dpdk-${DPDK_VERSION}.tar.xz ${DPDK_BUILD_DIR} /tmp/dpdk_patches
+FROM base-deps AS rdma
 
 # DOCA APT repository is configured in the base-deps stage above.
 # - mlnx-ofed-kernel-utils for utilities including ibdev2netdev used by tune_system.py
 # - mft for Mellanox Firmware Tools (mlxconfig, flint, etc.)
 RUN apt-get update && apt-get install -y --no-install-recommends \
+    libnuma-dev \
     mlnx-ofed-kernel-utils \
     mft \
     && rm -rf /var/lib/apt/lists/*
@@ -221,15 +173,9 @@ RUN if [ "${DAQIRI_ENABLE_OTEL_METRICS}" = "ON" ]; then \
     fi
 
 # ==============================================================
-# rdma: Named target for consistent per-engine container builds.
-# Identical to dpdk (which already includes RDMA/ibverbs deps).
-# ==============================================================
-FROM dpdk AS rdma
-
 # ==============================
 # Rivermax Target
 # This stage is only built when --target rivermax is specified. It installs and configures Rivermax SDK.
-# Note: Rivermax does not require DPDK - extends from base-deps directly.
 # ==============================
 FROM base-deps AS rivermax
 

@@ -14,9 +14,6 @@
 int main(int argc, char** argv) {
   if (argc == 2 && std::string(argv[1]) == "--list-engines") {
     std::cout << "socket";
-#if DAQIRI_ENGINE_DPDK
-    std::cout << " dpdk";
-#endif
 #if DAQIRI_ENGINE_IBVERBS || DAQIRI_ENGINE_RDMA
     std::cout << " ibverbs";
 #endif

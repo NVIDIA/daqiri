@@ -193,7 +193,7 @@ def _raw_parser(subparsers: argparse._SubParsersAction) -> None:
     parser.add_argument(
         "--batch-size",
         type=int,
-        help="packets per burst (default: 10240 for dpdk, 1024 for ibverbs or engine default)",
+        help="packets per burst (default: 1024)",
     )
     parser.add_argument("--num-bufs", type=int, default=51200)
     parser.add_argument("--pacing-mbps", type=int, default=0)
@@ -203,7 +203,7 @@ def _raw_parser(subparsers: argparse._SubParsersAction) -> None:
         choices=("huge", "device", "host_pinned", "host"),
         default="device",
     )
-    parser.add_argument("--engine", choices=("dpdk", "ibverbs"))
+    parser.add_argument("--engine", choices=("ibverbs",))
     parser.add_argument(
         "--eth-src-addr",
         help="Ethernet source address for benchmark packet templates; required for ibverbs benchmark profiles",

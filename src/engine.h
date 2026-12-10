@@ -23,15 +23,6 @@
 #include <optional>
 #include <vector>
 
-// Forward declarations of the DPDK types used only by the DPDK engine. Keeping
-// them as forward declarations (the members are a pointer-returning helper and a
-// shared_ptr to an incomplete type) means engine.h pulls in no libdpdk headers,
-// so daqiri_common and the rdma/ibverbs/socket engines build without DPDK. The
-// definitions of the methods that use them live in engine_dpdk.cpp, compiled
-// into daqiri_common only when the dpdk engine is selected.
-struct rte_mempool;
-struct rte_pktmbuf_extmem;
-
 namespace daqiri {
 
 namespace detail {
@@ -62,7 +53,6 @@ struct AllocRegion {
     CUDA_HOST,
     CUDA_DEVICE,
     MUNMAP,
-    EAL,
   };
 
   std::string mr_name_;
@@ -75,18 +65,6 @@ struct AllocRegion {
   Deallocator deallocator_ = Deallocator::NONE;
   bool external_ = false;
 };
-
-struct DpdkMemoryRegionSizing {
-  size_t floor;
-  size_t target;
-};
-
-inline DpdkMemoryRegionSizing dpdk_memory_region_sizing(size_t ring_size, size_t batch_size) {
-  return {
-      std::max(ring_size * 3 / 2, ring_size + 2 * batch_size),
-      std::max(ring_size * 3, ring_size + 4 * batch_size),
-  };
-}
 
 struct ResolvedExternalMemoryRegion {
   void* data = nullptr;
@@ -291,16 +269,6 @@ class Engine {
   virtual Status rdma_get_immediate_data(BurstParams* burst, uint32_t* immediate_data,
                                          uint32_t* write_length = nullptr);
   virtual RDMAOpCode rdma_get_opcode(BurstParams* burst);
-  int numa_from_mem(const MemoryRegionConfig& mr) const;
-  // mbuf/extmem-based helpers used only by the DPDK engine. Their definitions
-  // live in engine_dpdk.cpp, compiled into daqiri_common only when the dpdk
-  // engine is selected; in non-DPDK builds they are declared-but-undefined and
-  // never referenced (they are only called from DpdkEngine), so they link fine.
-  Status register_memory_regions();
-  Status map_memory_regions();
-  struct rte_mempool* create_pktmbuf_pool(const std::string& name, const MemoryRegionConfig& mr);
-  struct rte_mempool* create_generic_pool(const std::string& name, const MemoryRegionConfig& mr);
-
   virtual ~Engine();
 
  protected:
@@ -312,18 +280,8 @@ class Engine {
     CudaDeviceClass classification = CudaDeviceClass::UNKNOWN;
   };
 
-  static constexpr int MAX_IFS = 4;
-  static constexpr int MAX_GPUS = 8;
   static constexpr uint32_t GPU_PAGE_SHIFT = 16;
   static constexpr uint32_t GPU_PAGE_SIZE = (1UL << GPU_PAGE_SHIFT);
-  static constexpr uint32_t JUMBO_FRAME_MAX_SIZE = 0x2600;
-  static constexpr uint32_t NON_JUMBO_FRAME_MAX_SIZE = 1518;
-
-  // DPDK hugepage-accounting constants used only by the DPDK engine's preflight
-  // (engine_dpdk.cpp). Harmless to keep in the shared base; they pull in no
-  // libdpdk types.
-  static constexpr size_t DPDK_PER_POOL_HUGEPAGE_OVERHEAD = 32UL * 1024 * 1024;
-  static constexpr size_t DPDK_EAL_FIXED_OVERHEAD = 64UL * 1024 * 1024;
 
   bool initialized_ = false;
   NetworkConfig cfg_;
@@ -342,19 +300,7 @@ class Engine {
   std::vector<HugepageArena> hugepage_arenas_;
   std::unordered_map<std::string, ResolvedExternalMemoryRegion> external_mrs_;
   DeviceMemoryPrefixes device_memory_prefixes_;
-  // shared_ptr to an incomplete type -- only populated by the DPDK engine
-  // (engine_dpdk.cpp). Layout is identical in every build.
-  std::unordered_map<std::string, std::shared_ptr<struct rte_pktmbuf_extmem>> ext_pktmbufs_;
-  // rte_extmem_register_dmabuf() retains the caller's numeric fd for deferred
-  // driver mapping. Keep successful exports open until EAL teardown completes.
-  std::vector<int> ext_dmabuf_fds_;
   std::unordered_map<uint32_t, std::vector<std::pair<uint16_t, uint16_t>>> rx_core_q_map;
-
-  // EAL lifecycle state, used only by the DPDK engine. Mirrors the
-  // --file-prefix= value passed to EAL so cleanup targets only this process's
-  // hugepage files.
-  bool eal_initialized_ = false;
-  std::string eal_file_prefix_;
 
   // State for round-robin burst retrieval
   size_t next_port_index_ = 0;                            // For get_rx_burst next port check
@@ -368,64 +314,12 @@ class Engine {
   static CudaDeviceInfo get_cuda_device_info(int ordinal);
   static bool get_cuda_dmabuf_support(int ordinal, bool* supported);
   static void log_cuda_dmabuf_unavailable(const MemoryRegionConfig& mr);
-  virtual void adjust_memory_regions() {}
-  // Allocate hugetlb-backed memory for a kind: HUGE region. The base uses
-  // MAP_HUGETLB and fails rather than falling back to regular pages. DpdkEngine
-  // overrides it with rte_malloc_socket so HUGE regions come from EAL
-  // hugepages that are IOVA-contiguous for the NIC.
-  virtual void* alloc_huge(size_t bytes, int numa, AllocRegion::Deallocator* deallocator,
-                           size_t* mapped_size);
+  void* alloc_huge(size_t bytes, int numa, AllocRegion::Deallocator* deallocator,
+                   size_t* mapped_size);
   void free_memory_regions() noexcept;
   void init_rx_core_q_map();
-  static std::string generate_random_string(int len);
   size_t get_alignment(MemoryKind kind);
   Status populate_pool(daqiri::Ring* ring, const std::string& mr_name);
-
-  // The hugepage-preflight and EAL-cleanup helpers below are defined only in
-  // engine_dpdk.cpp (DPDK builds). They are declared unconditionally but, like
-  // the pool helpers above, are only referenced from the DPDK engine.
-  // Breakdown of the hugepage estimate (all values in bytes). Used by both
-  // the preflight log line and the failure diagnostic so users can see
-  // exactly which knob drives the number they're seeing.
-  struct HugepageEstimate {
-    size_t huge_mr_bytes = 0;        // sum of kind: HUGE memory regions
-    size_t pool_overhead_bytes = 0;  // ~32 MiB per mempool (extbuf or huge)
-    size_t dummy_queue_bytes = 0;    // dummy MR(s) DpdkEngine injects for empty TX/RX
-    size_t eal_fixed_bytes = 0;      // EAL services / memzones / ethdev tables
-    size_t total_bytes = 0;
-    size_t huge_mr_count = 0;        // for diagnostic output
-    size_t extbuf_pool_count = 0;
-    size_t dummy_queue_count = 0;
-  };
-
-  // The hugepage/EAL preflight helpers below (estimate_required_hugepages,
-  // available_hugepage_bytes, check_hugepage_availability, cleanup_eal) are,
-  // like the mbuf/pool helpers above, defined only in engine_dpdk.cpp and so
-  // compiled into daqiri_common only in DPDK builds. They are called solely
-  // from DpdkEngine; in non-DPDK builds they are declared-but-undefined and
-  // never referenced, so the library still links.
-
-  // Estimate hugepage bytes required by the current cfg_. Heuristic;
-  // intentionally errs on the high side.
-  HugepageEstimate estimate_required_hugepages() const;
-
-  // Sum of free hugepages across all pagesizes mounted on this host, in
-  // bytes. Reads /sys/kernel/mm/hugepages/hugepages-*kB. Returns 0 if no
-  // hugepages are configured.
-  static size_t available_hugepage_bytes();
-
-  // Preflight check run before rte_eal_init(). Logs an actionable critical
-  // error and returns false if there is not enough free hugepage memory to
-  // back the configured memory regions plus DPDK overhead. Returning true
-  // does NOT guarantee init will succeed (DPDK has additional, version- and
-  // NIC-specific allocations) but it catches the common kernel-default
-  // 1024 x 2 MiB starvation case before EAL leaves files in /dev/hugepages.
-  bool check_hugepage_availability() const;
-
-  // Best-effort cleanup of EAL state and leftover hugepage files. Safe to
-  // call multiple times and on partial-init failures. Resets
-  // eal_initialized_ to false on the way out.
-  void cleanup_eal();
 
  public:
   virtual Status socket_bind_udp(const std::string&, uint16_t, uintptr_t*, uint16_t*) {

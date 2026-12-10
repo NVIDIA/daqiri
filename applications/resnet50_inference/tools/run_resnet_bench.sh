@@ -18,7 +18,7 @@
 # and emit a CSV. Platform-agnostic: drive it via env vars so the same script
 # runs on DGX Spark, IGX, or an RTX Pro server. Physical wire loopback only
 # (synthetic benchmark mode): the dq_wire_* netns must be DOWN and ETH_DST_ADDR
-# must be exported (the RX port MAC), exactly like the raw/DPDK bench.
+# must be exported (the RX port MAC), exactly like the raw Ethernet benchmark.
 #
 #   export ETH_DST_ADDR=$(cat /sys/class/net/<rx-iface>/address)
 #   BUILD_DIR=./build ./tools/run_resnet_bench.sh

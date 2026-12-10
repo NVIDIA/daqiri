@@ -33,7 +33,6 @@ STRING_PLACEHOLDERS = {
     "<server-ip>": "192.0.2.2",
 }
 SEMANTIC_FIXTURE = "examples/daqiri_bench_raw_rx_reorder_seq_batch.yaml"
-ZERO_ID_FIXTURE = "examples/daqiri_bench_raw_tx_rx.yaml"
 PARSER_FIXTURE = "examples/daqiri_bench_socket_udp_tx_rx.yaml"
 FLOW_ID_DEFINITION = "          id: 100\n"
 REORDER_SECTION = "        reorder_configs:\n"
@@ -76,28 +75,6 @@ def checked_in_paths() -> list[Path]:
     return paths
 
 
-def zero_id_multi_interface_case() -> str:
-    source = materialize_integer_placeholders(
-        (REPOSITORY_ROOT / ZERO_ID_FIXTURE).read_text(encoding="utf-8")
-    )
-    stream_type = '    stream_type: "raw"\n'
-    rx_interface = '    - name: "rx_port"\n'
-    bench_rx = "\nbench_rx:"
-    if source.count(stream_type) != 1 or source.count(rx_interface) != 1:
-        raise ValueError(f"{ZERO_ID_FIXTURE}: compatibility fixture markers changed")
-    start = source.index(rx_interface)
-    end = source.index(bench_rx)
-    first = source[start:end].replace('"rx_port"', '"rx_port_0"')
-    second = (
-        first.replace('"rx_port_0"', '"rx_port_1"')
-        .replace('"rq_q_0"', '"rq_q_1"')
-        .replace('"flow_0"', '"flow_1"')
-        .replace("<0000:00:00.0>", "<0000:00:00.1>")
-    )
-    source = source[:start] + first + second + source[end:]
-    return source.replace(stream_type, stream_type + '    engine: "dpdk"\n', 1)
-
-
 def semantic_invalid_cases() -> dict[str, str]:
     source = materialize_integer_placeholders(
         (REPOSITORY_ROOT / SEMANTIC_FIXTURE).read_text(encoding="utf-8")
@@ -105,6 +82,15 @@ def semantic_invalid_cases() -> dict[str, str]:
     if source.count(FLOW_ID_DEFINITION) != 1 or source.count(REORDER_SECTION) != 1:
         raise ValueError(f"{SEMANTIC_FIXTURE}: semantic fixture markers changed")
     return {
+        "removed-raw-engine.yaml": source.replace(
+            '    stream_type: "raw"\n', '    stream_type: "raw"\n    engine: "dpdk"\n', 1
+        ),
+        "removed-raw-software-loopback.yaml": source.replace(
+            '    stream_type: "raw"\n', '    stream_type: "raw"\n    loopback: "sw"\n', 1
+        ),
+        "removed-software-cpu-reorder.yaml": source.replace(
+            'reorder_engine: "hw"', 'reorder_engine: "sw"', 1
+        ).replace('reorder_type: "gpu"', 'reorder_type: "cpu"', 1),
         "unknown-reorder-flow.yaml": source.replace(
             FLOW_ID_DEFINITION, "          id: 999\n", 1
         ),
@@ -144,10 +130,10 @@ def parser_invalid_cases() -> dict[str, str]:
             "          batch_size: 32\n",
             "          batch_sise: 32\n",
         ),
-        "integer-overflow.yaml": replace(
-            "integer overflow",
+        "removed-rx-key.yaml": replace(
+            "removed RX capacity key",
             "      rx:\n        queues:\n",
-            "      rx:\n        dynamic_flow_capacity: 4294967296\n        queues:\n",
+            "      rx:\n        dynamic_flow_capacity: 0\n        queues:\n",
         ),
         "invalid-tx-buffer-mode.yaml": replace(
             "invalid TX buffer mode", "          batch_size: 1\n          memory_regions:\n",
@@ -238,7 +224,6 @@ def main(argv: list[str] | None = None) -> int:
             print(NO_SUPPORTED_CONFIGURATIONS, file=sys.stderr)
             return 1
 
-    compatibility_count = 0
     invalid_count = 0
     with tempfile.TemporaryDirectory(prefix="daqiri-checked-configs-") as temp_dir:
         materialized_paths: list[Path] = []
@@ -263,25 +248,10 @@ def main(argv: list[str] | None = None) -> int:
 
         if not args.paths:
             try:
-                compatibility_case = zero_id_multi_interface_case()
                 invalid_cases = {**semantic_invalid_cases(), **parser_invalid_cases()}
             except (OSError, ValueError) as error:
                 print(error, file=sys.stderr)
                 return 1
-            if "dpdk" in available_engines:
-                compatibility_path = Path(temp_dir) / "zero-flow-id-per-interface.yaml"
-                compatibility_path.write_text(compatibility_case, encoding="utf-8")
-                result = subprocess.run(
-                    [str(args.validator), str(compatibility_path)], check=False
-                )
-                if result.returncode != 0:
-                    print(
-                        "zero-flow-id-per-interface.yaml: expected validator exit status 0, "
-                        f"got {result.returncode}",
-                        file=sys.stderr,
-                    )
-                    return 1
-                compatibility_count = 1
             supported_invalid_cases = {
                 name: text
                 for name, text in invalid_cases.items()
@@ -305,10 +275,9 @@ def main(argv: list[str] | None = None) -> int:
                     )
                     return 1
 
-    compatibility_label = "case" if compatibility_count == 1 else "cases"
     print(
         f"Validated {len(materialized_paths)} checked-in configurations and "
-        f"{compatibility_count} compatibility {compatibility_label}; rejected "
+        "rejected "
         f"{invalid_count} invalid configurations without hardware initialization."
     )
     return 0

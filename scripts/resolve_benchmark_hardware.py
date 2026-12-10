@@ -44,17 +44,14 @@ PLATFORM_DEFAULTS = {
         "isolated_cpus": "16-19",
         "preferred_tx_bdf": "0000:01:00.0",
         "preferred_rx_bdf": "0002:01:00.1",
-        "dpdk_memory_kind": "host_pinned",
-        "dpdk_payload_batches": [],
-        "dpdk_payload_pacing_gbps": [],
         "ibverbs_memory_kind": "host_pinned",
         "ibverbs_payload_batches": [],
         "ibverbs_payload_pacing_gbps": [],
         "master_core": 8,
-        "dpdk_tx_queue_core": 17,
-        "dpdk_rx_queue_core": 18,
-        "dpdk_tx_worker_core": 16,
-        "dpdk_rx_worker_core": 19,
+        "raw_tx_queue_core": 17,
+        "raw_rx_queue_core": 18,
+        "raw_tx_worker_core": 16,
+        "raw_rx_worker_core": 19,
         "rdma_client_rx_core": 18,
         "rdma_client_tx_core": 17,
         "rdma_server_rx_core": 19,
@@ -71,17 +68,14 @@ PLATFORM_DEFAULTS = {
         "isolated_cpus": "8-13",
         "preferred_tx_bdf": "0004:03:00.0",
         "preferred_rx_bdf": "0004:03:00.1",
-        "dpdk_memory_kind": "device",
-        "dpdk_payload_batches": ["256:1024", "64:1024"],
-        "dpdk_payload_pacing_gbps": ["256:50", "64:20"],
         "ibverbs_memory_kind": "device",
         "ibverbs_payload_batches": ["1024:512", "256:256", "64:512"],
         "ibverbs_payload_pacing_gbps": ["256:125", "64:65"],
         "master_core": 5,
-        "dpdk_tx_queue_core": 9,
-        "dpdk_rx_queue_core": 10,
-        "dpdk_tx_worker_core": 8,
-        "dpdk_rx_worker_core": 11,
+        "raw_tx_queue_core": 9,
+        "raw_rx_queue_core": 10,
+        "raw_tx_worker_core": 8,
+        "raw_rx_worker_core": 11,
         "rdma_client_rx_core": 10,
         "rdma_client_tx_core": 11,
         "rdma_server_rx_core": 9,
@@ -276,22 +270,22 @@ def resolve(
             ports,
             str(values["tx_phys_port"]),
             str(values["preferred_tx_bdf"]),
-            os.environ.get("DPDK_TX_PCI"),
+            os.environ.get("RAW_TX_PCI"),
         )
         rx_port = select_port(
             ports,
             str(values["rx_phys_port"]),
             str(values["preferred_rx_bdf"]),
-            os.environ.get("DPDK_RX_PCI"),
+            os.environ.get("RAW_RX_PCI"),
         )
         if tx_port.phys_port == rx_port.phys_port or tx_port.netdev == rx_port.netdev:
             raise ResolveError("TX and RX must resolve to distinct physical ports")
         result.update(
             {
-                "DEFAULT_DPDK_TX_PCI": tx_port.bdf,
-                "DEFAULT_DPDK_RX_PCI": rx_port.bdf,
-                "DEFAULT_DPDK_TX_NETDEV": tx_port.netdev,
-                "DEFAULT_DPDK_RX_NETDEV": rx_port.netdev,
+                "DEFAULT_RAW_TX_PCI": tx_port.bdf,
+                "DEFAULT_RAW_RX_PCI": rx_port.bdf,
+                "DEFAULT_RAW_TX_NETDEV": tx_port.netdev,
+                "DEFAULT_RAW_RX_NETDEV": rx_port.netdev,
                 "DEFAULT_ETH_SRC_ADDR": tx_port.mac,
                 "DEFAULT_ETH_DST_ADDR": rx_port.mac,
             }
@@ -312,19 +306,19 @@ def fill_raw_template(path: Path, values: dict[str, Any], engine: str) -> None:
         cfg["master_core"] = values["DEFAULT_MASTER_CORE"]
         for direction in ("tx", "rx"):
             interface = interfaces[f"{direction}_port"]
-            interface["address"] = values[f"DEFAULT_DPDK_{direction.upper()}_PCI"]
+            interface["address"] = values[f"DEFAULT_RAW_{direction.upper()}_PCI"]
             queues = interface[direction]["queues"]
             if len(queues) != 1 or queues[0].get("poll_mode", "indirect") != "indirect":
                 raise ResolveError("--write-config expects one indirect TX and RX queue")
             queue = queues[0]
-            queue["cpu_core"] = values[f"DEFAULT_DPDK_{direction.upper()}_QUEUE_CORE"]
+            queue["cpu_core"] = values[f"DEFAULT_RAW_{direction.upper()}_QUEUE_CORE"]
             if engine == "ibverbs":
                 queue["batch_size"] = values["DEFAULT_IBVERBS_BATCH_SIZE"]
             for name in queue["memory_regions"]:
                 regions[name]["kind"] = values[f"DEFAULT_{engine.upper()}_MEMORY_KIND"]
             for bench in document[f"bench_{direction}"]:
                 if bench["interface_name"] == interface["name"]:
-                    bench["cpu_core"] = values[f"DEFAULT_DPDK_{direction.upper()}_WORKER_CORE"]
+                    bench["cpu_core"] = values[f"DEFAULT_RAW_{direction.upper()}_WORKER_CORE"]
                     if direction == "tx":
                         bench["eth_dst_addr"] = values["DEFAULT_ETH_DST_ADDR"]
                         bench["eth_src_addr"] = values["DEFAULT_ETH_SRC_ADDR"]
@@ -356,8 +350,8 @@ def parse_args() -> argparse.Namespace:
         "--write-config", nargs="?", const=RAW_TEMPLATE, type=Path,
         help="fill the existing raw TX/RX template in place (optionally specify its path)",
     )
-    parser.add_argument("--engine", choices=("dpdk", "ibverbs"), default="dpdk",
-                        help="engine for --write-config (default: dpdk)")
+    parser.add_argument("--engine", choices=("ibverbs",), default="ibverbs",
+                        help="engine for --write-config (default: ibverbs)")
     parser.add_argument("--platform", required=True)
     parser.add_argument("--skip-nic", action="store_true")
     parser.add_argument("--client-namespace")

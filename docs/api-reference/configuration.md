@@ -56,10 +56,10 @@ These settings apply globally to both TX and RX:
 - **`engine`**: Optional implementation engine for the selected stream type. Omit this
   unless you need a specific implementation override. For `stream_type: "raw"` the
   default is `ibverbs`, which uses the Multi-Packet (striding) Receive Queue engine on
-  Mellanox/mlx5 NICs; set `engine: "dpdk"` to use DPDK instead. RoCE configs infer `ibverbs` from
+  Mellanox/mlx5 NICs. RoCE configs infer `ibverbs` from
   `roce://` endpoint URIs by default. Omit `engine` for `stream_type: "pcie"`.
   - type: `string`
-  - values: `dpdk`, `socket`, `ibverbs`
+  - values: `socket`, `ibverbs`
   - Builds with `DAQIRI_IBVERBS_DLOPEN=ON` require the selected raw ibverbs or
     RoCE engine's glue library and compatible system RDMA shared libraries at
     initialization. This is a CMake option; YAML engine selection uses the same
@@ -71,7 +71,7 @@ These settings apply globally to both TX and RX:
   - any other value is rejected during configuration parsing
 - **`loopback`**: Select a loopback mode for local testing.
   - type: `string`
-  - values: `""` (disabled, default), `"sw"` (DPDK or PCIe software loopback),
+  - values: `""` (disabled, default), `"sw"` (PCIe software loopback),
     `"hw"` (single-port mlx5 hardware loopback, raw `ibverbs` engine only)
   - hardware loopback requires one physical interface containing both TX and RX queues;
     transmitted unicast packets must use that port's own destination MAC
@@ -166,11 +166,7 @@ runtime binding.
   sender; UDP fills the bounded kernel receive buffer and drops excess datagrams. A UDP burst
   may contain up to `batch_size` datagrams, but every datagram counts against the limit. See
   [Receive backpressure and queue sizing](../benchmarks/socket_benchmarking.md#receive-backpressure-and-queue-sizing)
-  for sizing guidance and ownership details. Raw DPDK queue regions use a floor of
-  `max(1.5 * ring, ring + 2 * batch_size)`. DAQIRI bumps values below that floor to
-  `max(3 * ring, ring + 4 * batch_size)` and warns with the exact `num_bufs` to configure.
-  With the default 8192-descriptor ring and `batch_size: 10240`, the floor is 28672 and the
-  bump target is 49152; the shipped `num_bufs: 51200` is sufficient.
+  for sizing guidance and ownership details.
 
   Raw ibverbs uses a separate hardware limit. A scheduled packet can consume two send work
   requests, so usable TX slots are capped at `max_qp_wr / 2`. DAQIRI warns when configured
@@ -223,7 +219,7 @@ bursts even with `timeout_us: 0`.
 Discarded segments report a null packet pointer and their consumed byte count, including
 zero when the packet ends earlier. Raw, pcap, and S3 writers represent discarded spans
 with zero-filled bytes, preserving packet lengths and offsets. Free each burst as usual.
-Null regions cannot be used for TX, reorder input/output, or socket/RDMA/DPDK queues. Fixed discard lengths contribute
+Null regions cannot be used for TX, reorder input/output, or socket/RDMA queues. Fixed discard lengths contribute
 to automatic MTU sizing; an unbounded final discard does not describe a maximum wire size,
 so configure the netdev MTU for the expected frames when there is no matching local TX queue.
 
@@ -447,8 +443,8 @@ flow before requesting queue removal.
 ### Flows
 
 `rx.flows:` Static startup flow rules that steer packets to specific queues based on
-match criteria. This sequence may be omitted, and a queues-only RX config can add DPDK RX
-flows later with the dynamic flow API. For Raw Ethernet on the DPDK and ibverbs engines,
+match criteria. This sequence may be omitted, and a queues-only RX config can add RX
+flows later with the dynamic flow API. For Raw Ethernet on the ibverbs engine,
 RX flows can also perform hardware VLAN pop or tunnel decapsulation before queue delivery.
 On ibverbs, supply an RX match for a transform rule. VLAN push and pop require mlx5
 support for non-root NIC steering tables. On DGX Spark setups where the provider
@@ -523,18 +519,13 @@ in the test container.
 For Raw Ethernet (`stream_type: "raw"`), each flow rule is programmed into the NIC during
 `daqiri_init()`. If any rule cannot be installed, or the send-to-kernel fallback cannot be
 created when `flow_isolation: true`, initialization fails with a critical log and
-`daqiri_init()` returns an error status. eCPRI matching is supported by both the `dpdk`
-(via the mlx5 eCPRI flow item) and `ibverbs` (via an mlx5 flex-parser node anchored on the
-eCPRI EtherType) engines. On the `dpdk` engine the mlx5 eCPRI flow item is only honored under
-firmware steering, so any interface with eCPRI flows is automatically switched to
-`dv_flow_en=1` (logged as a warning); a side effect is that the async/template dynamic-RX-flow
-API is unavailable on that interface. The `ibverbs` engine has no such restriction.
+`daqiri_init()` returns an error status. The ibverbs engine matches eCPRI using an mlx5 flex-parser node anchored on the
+eCPRI EtherType.
 
 A single RX interface must use exactly one protocol flow class: standard UDP/IP (including
 Ethernet-only rules), flex-item, or eCPRI. Ethernet address criteria may qualify a rule in
 any of these classes and do not select a separate class when protocol criteria are present.
-Each class installs its own DPDK group-0 jump rule, and these conflict when mixed, so only one
-class is reachable per interface. `daqiri_init` rejects mixed configs with a clear error.
+`daqiri_init()` rejects configurations that mix flow classes on one interface.
 Flex-item flows cannot be combined with VLAN/tunnel transform actions in v1.
 
 Multi-queue RSS is supported for standard IPv4/UDP and flex-item flows. A flex
@@ -569,17 +560,6 @@ batch.
 - type: `boolean`
 - default: `false`
 
-### Dynamic Flow Capacity
-
-`rx.dynamic_flow_capacity:` DPDK template-table capacity reserved for dynamic RX flow
-rules on this interface. `0` disables DPDK template/async setup on startup. Set a positive
-value to opt in to the template fast path when it is available and the NIC has enough async
-flow resources. Legacy fallback paths still accept dynamic RX flow operations but do not use
-a template table.
-
-- type: `integer`
-- default: `0`
-
 ### Hardware Timestamps
 
 `rx.hardware_timestamps:` Enable per-packet hardware RX timestamps.
@@ -612,8 +592,8 @@ configuration. Timestamp values are invalid if the clocks are not PTP-synchroniz
 
 `rx.reorder_configs:` Optional automatic packet reordering/aggregation plans. Implemented
 for Raw Ethernet (`stream_type: "raw"`) only in v1. GPU reorder requires CUDA-addressable
-packet buffers (`device` or `host_pinned` memory regions). CPU reorder requires CPU-addressable
-packet buffers (`host`, `host_pinned`, or `huge` memory regions).
+packet buffers (`device` or `host_pinned` memory regions). Hardware reorder can place
+payloads directly into CPU or GPU memory.
 
 v1 source-memory requirement:
 - Reorder queues must use exactly one RX source memory region.
@@ -655,7 +635,7 @@ v1 batch-size requirement:
   - type: `string`
   - values: `drop`, `passthrough`
   - default: `passthrough`
-- **`reorder_type`**: Reorder implementation (`gpu` or `cpu`).
+- **`reorder_type`**: Software reorder requires `gpu`. Hardware reorder uses this field to select a GPU or CPU destination.
   - type: `string`
   - values: `gpu`, `cpu`
 - **`memory_region`**: Output memory region where reordered payload is written.
@@ -706,8 +686,7 @@ data_types:
   endianness: "host"
 ```
 
-After `daqiri_init()`, each GPU reorder config must be assigned a CUDA stream. CPU reorder
-configs do not use CUDA streams:
+After `daqiri_init()`, assign a CUDA stream to each software GPU reorder config:
 
 ```cpp
 daqiri::set_reorder_cuda_stream("rx_port", "rx_reorder_0", stream);
@@ -786,10 +765,7 @@ without an epoch field, an old late packet is indistinguishable from the same sl
 - **`pacing_mbps`**: Packet-pacing rate cap for this queue, in megabits per second of L2 frame
   bytes (the data the application transmits, excluding preamble/IFG/FCS). The NIC meters the queue
   out so its long-run average TX rate stays at or below this value. `0` (the default) disables
-  pacing and sends at line rate. DAQIRI supports packet pacing on ConnectX-7 or later. The two raw
-  engines use different mechanisms: `dpdk` uses the native wait-on-time `SEND_ON_TIMESTAMP`
-  offload and falls back to line rate with a warning when that offload is unavailable; `ibverbs`
-  assigns the QP to an mlx5 hardware packet-pacing rate-table entry and fails initialization if
+  pacing and sends at line rate. DAQIRI supports packet pacing on ConnectX-7 or later. The ibverbs engine assigns the QP to an mlx5 hardware packet-pacing rate-table entry and fails initialization if
   RAW_PACKET pacing is unavailable or the requested rate is outside a range advertised by the
   device. Older drivers that omit the range defer bounds checking to the provider when the rate is
   applied. The ibverbs engine leaves the optional burst bound and typical-packet-size fields at
@@ -812,7 +788,7 @@ delete completion waits for submitted work and application-held allocations to b
 ### Transmit Flows
 
 `tx.flows:` Raw Ethernet hardware transform rules for outgoing packets. Supported on
-the DPDK and ibverbs raw engines only. TX flows match the packet as supplied by the
+the raw ibverbs engine only. TX flows match the packet as supplied by the
 application, then push or encapsulate headers in hardware. The application buffer remains
 the pre-encap packet.
 

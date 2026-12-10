@@ -384,7 +384,7 @@ def resolve(args) -> list[str]:
     elif args.physical_port_group:
         raise ConfigError("--physical-port-group requires --interface-pair")
     if args.raw and not args.engine:
-        raise ConfigError("raw Ethernet requires --engine ibverbs or --engine dpdk")
+        raise ConfigError("raw Ethernet requires --engine ibverbs")
     if not args.raw and args.engine:
         raise ConfigError("--engine applies to raw Ethernet. --transport roce selects ibverbs.")
     resolve_sizes(args)
@@ -397,14 +397,11 @@ def resolve(args) -> list[str]:
     args.rx_poll = args.rx_poll or default_poll
     if "direct" in (args.tx_poll, args.rx_poll) and not supports_direct:
         raise ConfigError("direct polling requires raw ibverbs or RoCE")
-    if args.topology in ("hw-loopback", "sw-loopback"):
-        engine = "ibverbs" if args.topology == "hw-loopback" else "dpdk"
-        if args.role != "local" or args.engine != engine:
-            raise ConfigError(f"{args.topology} requires a local raw {engine} run")
+    if args.topology == "hw-loopback":
+        if args.role != "local" or args.engine != "ibverbs":
+            raise ConfigError(f"{args.topology} requires a local raw ibverbs run")
         if args.client_interface or args.server_interface:
             raise ConfigError("loopback expects only --interface for hardware loopback")
-        if args.topology == "sw-loopback" and (args.interface or args.bidirectional or args.queues != 1):
-            raise ConfigError("software loopback requires one queue pair, one direction and no interface")
     if args.topology == "two-host" and args.role == "local":
         raise ConfigError("two-host requires --role server or client")
     if args.hardware_rtt and (args.test != "lat" or args.engine != "ibverbs" or args.role == "local"):
@@ -434,10 +431,7 @@ def resolve(args) -> list[str]:
     if args.interface_pair:
         resolve_interface_pairs(args, warnings)
     elif args.raw:
-        if args.topology == "sw-loopback":
-            args.interfaces = {role: Interface("loopback", mac=f"02:00:00:00:00:0{i}")
-                               for i, role in enumerate(ROLES, 1)}
-        elif args.topology == "hw-loopback":
+        if args.topology == "hw-loopback":
             interface = resolve_interface(args.interface or "", raw=True)
             args.interfaces = dict.fromkeys(ROLES, interface)
         else:
@@ -507,8 +501,7 @@ def resolve(args) -> list[str]:
         if args.roce and len(args.roles) * args.queues * (args.rx_depth + 1) > ROCE_BURST_SLOTS:
             raise ConfigError("RoCE latency receive depth exceeds the shared burst pool budget")
 
-    default_kind = ("huge" if args.engine == "dpdk" else
-                    "host_pinned" if (args.raw or args.roce) else "host")
+    default_kind = "host_pinned" if args.raw or args.roce else "host"
     tx_regions = args.tx_mr or ()
     args.prepared_device_frames = (args.raw and args.engine == "ibverbs" and args.test == "bw"
                                    and not args.named_sender and args.tx_poll == "indirect"
@@ -521,9 +514,6 @@ def resolve(args) -> list[str]:
             if header_bytes >= UDP_IPV4_HEADER_SIZE:
                 break
             if region.kind == "device":
-                if args.engine == "dpdk":
-                    raise ConfigError("DPDK TX needs 42 CPU-accessible bytes before device segments "
-                                      "for the Ethernet/IPv4/UDP header")
                 args.named_sender = True
                 break
             header_bytes += region.buf_size
@@ -534,8 +524,7 @@ def resolve(args) -> list[str]:
         if args.roce:
             default_count = max(min(4096, roce_buffers), batch, depth)
         else:
-            default_count = (max(24576, 8192 + 4 * batch) if args.engine == "dpdk"
-                             else max(4096, 2 * batch))
+            default_count = max(4096, 2 * batch)
         attr = f"{direction}_mr"
         minimum_size = largest_size
         if args.raw:
@@ -553,7 +542,7 @@ def resolve(args) -> list[str]:
             raise ConfigError("TCP/UDP packet storage uses host memory")
         if args.transport == "udp" and regions[0].buf_size > SOCKET_PAYLOAD_FIELD_MAX:
             raise ConfigError(f"{direction.upper()} UDP buffer size must not exceed 65535 bytes")
-        minimum_buffers = max(depth, batch * (2 if args.engine == "dpdk" else 1))
+        minimum_buffers = max(depth, batch)
         if sum(region.buf_size for region in regions) < minimum_size:
             raise ConfigError(f"{direction.upper()} memory must cover {minimum_size} bytes "
                               "per packet or message")
@@ -563,12 +552,6 @@ def resolve(args) -> list[str]:
             raise ConfigError(f"{direction.upper()} raw regions exceed the {RAW_MAX_FRAME_SIZE}-byte limit")
         setattr(args, attr, regions)
     args.opaque_payload = any(region.kind == "device" for region in args.tx_mr + args.rx_mr)
-    if args.topology == "sw-loopback" and (
-        [(r.kind, r.buf_size, r.affinity) for r in args.tx_mr]
-        != [(r.kind, r.buf_size, r.affinity) for r in args.rx_mr]
-    ):
-        raise ConfigError("software loopback returns TX storage and requires matching RX/TX layouts")
-
     pair_count = len(args.interface_pair) if args.interface_pair else 1
     case_count = len(args.sizes) * pair_count
     port_count = args.queues * case_count
@@ -606,7 +589,7 @@ def build_config(args, case: int, *, hardware: bool, rtt: bool,
               "memory_regions": [], "interfaces": []}
     if args.raw:
         config["engine"] = args.engine
-        if args.topology in ("hw-loopback", "sw-loopback"):
+        if args.topology == "hw-loopback":
             config["loopback"] = args.topology[:2]
 
     lanes = []
@@ -624,7 +607,7 @@ def build_config(args, case: int, *, hardware: bool, rtt: bool,
         flow_offset = case * args.queues * len(args.endpoints) if pair_id else 0
         for queue in range(args.queues):
             lane_index = endpoint_index * args.queues + queue
-            loopback = args.topology in ("hw-loopback", "sw-loopback")
+            loopback = args.topology == "hw-loopback"
             name = ("loopback" if loopback else (endpoint if args.raw or args.roce
                                                 else f"{endpoint}_{queue}"))
             qid = queue if args.raw or args.roce else 0
@@ -653,7 +636,7 @@ def build_config(args, case: int, *, hardware: bool, rtt: bool,
             if args.raw:
                 lane.update(src_mac=interface.mac, dst_mac=(peer_interface.mac if peer_interface
                                                               else args.peer_mac),
-                            rx_flow_id=0 if loopback and args.engine == "dpdk" else flow_id)
+                            rx_flow_id=flow_id)
             lanes.append(lane)
             if name not in interfaces:
                 intf = {"name": name, "address": ((interface.bdf or interface.name)
@@ -712,7 +695,7 @@ def build_config(args, case: int, *, hardware: bool, rtt: bool,
                         lane["tcp_rx_shares_app_cpu"] = io_cpu == lane.get("rx_app_cpu", lane["cpu"])
                     if hardware:
                         section["hardware_timestamps"] = True
-                    if args.raw and args.topology != "sw-loopback":
+                    if args.raw:
                         section["flow_isolation"] = True
                         section.setdefault("flows", []).append(
                             dict(name=f"{endpoint}_{queue}", id=flow_id,

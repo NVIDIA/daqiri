@@ -61,7 +61,7 @@ runnable file per role:
 ```bash
 python3 scripts/gen_daqiri_config.py raw-pair \
   --tx-address "$TX_PCI" --rx-address "$RX_PCI" \
-  --master-core 8 --engine dpdk --memory-kind host_pinned \
+  --master-core 8 --engine ibverbs --memory-kind host_pinned \
   --tx-queue-cores 17 --rx-queue-cores 18 \
   --tx-worker-cores 16 --rx-worker-cores 19 \
   --eth-dst-addr "$RX_MAC" \
@@ -77,31 +77,26 @@ the deterministic generator.
 Comma-separated core lists create multi-queue matrices. For example,
 `--tx-queue-cores 16,19 --tx-worker-cores 15,6` creates two TX queues. The
 generator derives memory regions, flow-to-queue routing, and benchmark entries
-from the queue counts. `examples/run_spark_mq_bench.sh` uses this interface for
-all four 1×1, 1×2, 2×1, and 2×2 cells.
+from the queue counts.
 
 Raw memory-region `buf_size` defaults to `header_size + payload_size`. Set
 `--buffer-size` (also accepted as `--buf-size`) to keep packet-buffer capacity
-fixed across a payload sweep. The shared cabled-loopback harness keeps DPDK at
-`8064` bytes and right-sizes raw ibverbs buffers so MPRQ does not retain an
-8-KiB stride for small packets.
+fixed across a payload sweep. The cabled-loopback harness sizes raw buffers for each payload.
 
-When `--batch-size` is omitted, DPDK profiles use `10240` packets per burst and
-ibverbs or engine-default profiles use `1024`. The ibverbs engine also checks
+When `--batch-size` is omitted, raw profiles use `1024` packets per burst. The ibverbs engine also checks
 the NIC's `max_qp_wr` during initialization and permits at most half that value;
 pass a smaller explicit batch size if the runtime reports a lower limit.
 
 Set `--pacing-mbps` to emit a raw TX queue hardware-rate cap. The shared
 cabled-loopback harness uses this instead of application sleep-based pacing for
-raw DPDK and ibverbs drop curves. The harness accepts fractional Gbps targets
+raw ibverbs drop curves. The harness accepts fractional Gbps targets
 that resolve to whole Mbps: `DROP_CURVE_TARGETS_OVERRIDE=2.25` emits
 `pacing_mbps: 2250`; `0` disables pacing.
 
 Add one of `--transform vlan`, `--transform vxlan`, `--transform gre`, or
 `--transform nvgre` to generate the corresponding raw hardware encap/decap
 configuration. Transform profiles currently require one TX and one RX queue.
-They also require an explicit `--engine dpdk` or `--engine ibverbs`, because the
-two engines express the transform's RX match differently.
+Pass `--engine ibverbs` for transform profiles.
 
 Use `--daqiri-only` when generating a production library config rather than a
 benchmark input. This omits `bench_tx` and `bench_rx`. Raw TX queues enable the
@@ -111,8 +106,7 @@ program that offload.
 
 Benchmark-owned ibverbs profiles require `--eth-src-addr` because the raw
 benchmark copies a complete Ethernet/IP/UDP template directly into each packet
-buffer. DPDK benchmark profiles may omit it because the DPDK egress flow
-rewrites the source MAC. Applications generated with `--daqiri-only` may omit
+buffer. Applications generated with `--daqiri-only` may omit
 it and use DAQIRI's header helpers with `tx_eth_src` instead.
 
 ## Generate multiple raw pairs on DGX Spark
@@ -122,8 +116,7 @@ process. Each argument is a JSON object with `tx_address` and `rx_address`.
 Optional per-pair fields are `eth_src_addr`, `eth_dst_addr`, `tx_queue_cores`,
 `rx_queue_cores`, `tx_worker_cores`, and `rx_worker_cores`; core fields are JSON
 arrays. Omitted fields inherit the corresponding CLI flags. Master core,
-engine, memory sizing, and packet settings are shared. This works with both
-`--engine ibverbs` and `--engine dpdk`, including `--daqiri-only`.
+engine, memory sizing, and packet settings are shared. Use `--daqiri-only` to omit the benchmark sections.
 
 Pair input requires the default `--role loopback`; it cannot be combined with
 `--tx-address`, `--rx-address`, or `--output-dir`. Existing commands without
@@ -315,9 +308,6 @@ compiled engines, and builds the documentation:
 scripts/check_pr.sh
 ```
 
-Container release builds validate the same configuration sets with both DPDK
-and ibverbs enabled.
-
 Both configuration check scripts query the validator's compiled engines before
 selecting their default cases. Files passed explicitly to
 `scripts/check_daqiri_configs.py` are always checked, including files that require
@@ -334,14 +324,14 @@ scripts/check_pr.sh
 
 Inspect the detected hardware defaults, then run one generated cell per
 transport. Bring the namespace wire loopback up for RoCE/TCP/UDP and down for
-DPDK:
+raw ibverbs:
 
 ```bash
 examples/run_cabled_loopback_bench.sh --platform igx-thor --show-hardware
 
 # Default namespace, physical p0-to-p1 cable
 sudo scripts/setup_cabled_loopback_netns.sh --platform igx-thor down
-RUN_SECONDS=10 examples/run_cabled_loopback_bench.sh --platform igx-thor dpdk smoke
+RUN_SECONDS=10 examples/run_cabled_loopback_bench.sh --platform igx-thor ibverbs smoke
 
 # dq_wire_client / dq_wire_server namespaces
 sudo scripts/setup_cabled_loopback_netns.sh --platform igx-thor up
@@ -354,13 +344,6 @@ Use `--payload-size 8000` to select a payload/message size and `--pairs 3` to
 select concurrent socket pairs. Repeat either flag to select a sweep; flags may
 appear before or after the engine/mode and take precedence over the corresponding
 environment overrides. Run the harness with `--help` for usage.
-
-Finally, exercise every raw multi-queue topology at one payload:
-
-```bash
-ETH_DST_ADDR="$(cat /sys/class/net/enP2p1s0f1np1/address)" \
-  PAYLOADS=8000 RUN_SECONDS=10 examples/run_spark_mq_bench.sh
-```
 
 For each hardware run, retain both application completion output and physical
 NIC counter deltas. Non-zero application counts without matching physical

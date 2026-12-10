@@ -18,11 +18,7 @@
 #pragma once
 
 // A fixed-capacity object pool: a single contiguous slab of n equal-sized
-// elements plus a lock-free free-list (daqiri::Ring) holding the pointers to
-// the currently-available elements. This is a dependency-free replacement for
-// the generic rte_mempool usage in daqiri_common and the non-DPDK engines
-// (the metadata / burst-descriptor pools), which never relied on rte_mbuf
-// semantics -- they only needed get()/put()/avail/in-use on fixed-size slabs.
+// elements plus a lock-free free-list (daqiri::Ring) of available objects.
 
 #include <cassert>
 #include <cstddef>
@@ -38,8 +34,8 @@ class ObjectPool {
   // Allocates n elements of at least elt_size bytes each (stride rounded up to
   // a cache line to avoid false sharing between neighbouring elements) and
   // pre-populates the free-list. numa_node (>=0) pins both the slab and the
-  // free-list ring to that NUMA node when libnuma is available (mirroring
-  // rte_mempool_create's socket argument); -1 leaves placement to first-touch.
+  // free-list ring to that NUMA node when libnuma is available. A value of -1 leaves placement
+  // to first-touch.
   // Returns nullptr on failure.
   static ObjectPool* create(const char* /*name*/, unsigned n, size_t elt_size, int numa_node = -1) {
     auto* p = new (std::nothrow) ObjectPool();
@@ -90,9 +86,8 @@ class ObjectPool {
   void put(void* obj) {
     // In correct usage the free-list always has room (it is sized to hold all
     // n elements), so enqueue cannot fail. A false return means the caller put
-    // an object that did not come from this pool, or put the same object twice
-    // -- silently dropped in release like the rte_mempool_put it replaces, but
-    // assert in debug to catch the misuse early.
+    // an object that did not come from this pool, or put the same object twice.
+    // The debug assertion catches this misuse.
     bool ok = free_->enqueue(obj);
     (void)ok;
     assert(ok && "ObjectPool::put on full free-list (foreign or double-freed object)");
