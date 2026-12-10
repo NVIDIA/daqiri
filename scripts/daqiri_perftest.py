@@ -36,11 +36,11 @@ for hint in ("@DAQIRI_CONFIG_GENERATOR_MODULE_HINT@", "@CMAKE_CURRENT_SOURCE_DIR
 
 from daqiri_config.core import ConfigError, render_document
 from daqiri_config.perftest import (
-    add_workload_arguments, build_config, frame_size, physical_port_groups, region_arg, resolve,
+    add_workload_arguments, build_config, frame_size, pacing_rate, physical_port_groups,
+    region_arg, require_aligned_udp_windows, resolve,
 )
 
 MAX_CONTROL_BYTES = 64 * 1024 * 1024
-MAX_PACING_GBPS = (2**32 - 1) // 1_000_000
 TIMESTAMP_UNAVAILABLE = 3
 PHC_SKEW_NS = 1000
 # Linux PTP_SYS_OFFSET_EXTENDED for x86_64 and aarch64. The buffer is a
@@ -71,17 +71,6 @@ def positive(value: str) -> int:
     result = integer(value)
     if not result:
         raise argparse.ArgumentTypeError("expected a positive integer")
-    return result
-
-
-def pacing_rate(value: str) -> int:
-    message = f"expected a whole Gbps value from 0 to {MAX_PACING_GBPS}"
-    try:
-        result = int(value)
-    except ValueError as exc:
-        raise argparse.ArgumentTypeError(message) from exc
-    if not 0 <= result <= MAX_PACING_GBPS:
-        raise argparse.ArgumentTypeError(message)
     return result
 
 
@@ -162,9 +151,9 @@ def parse_args(argv: list[str] | None = None):
                         help="paired TCP control endpoint on the server (default: server address:18500)")
     parser.add_argument("--bidirectional", action="store_true")
     parser.add_argument("--queues", type=positive, default=1)
-    parser.add_argument("--pacing-gbps", type=pacing_rate, metavar="GBPS", default=0,
-                        help="requested hardware pacing rate in whole Gbps per TX queue for raw ibverbs bandwidth "
-                             "(0 disables pacing)")
+    parser.add_argument("--pacing-gbps", type=pacing_rate, metavar="GBPS",
+                        help="whole Gbps per TX queue for raw ibverbs hardware pacing or UDP payload pacing "
+                             "in bandwidth tests (0 disables pacing)")
     parser.add_argument("--batch-size", type=positive)
     parser.add_argument("--master-core", type=integer)
     parser.add_argument("--app-cores", type=lambda s: [integer(v) for v in s.split(",")])
@@ -211,8 +200,13 @@ def parse_args(argv: list[str] | None = None):
     args = parser.parse_args(argv)
     if not 1 <= args.queues <= 512:
         parser.error("--queues must be in 1..512")
-    if args.pacing_gbps and (args.test, args.transport, args.engine) != ("bw", "raw", "ibverbs"):
-        parser.error("--pacing-gbps requires bw --transport raw --engine ibverbs when greater than 0")
+    if args.pacing_gbps and (args.test, args.transport, args.engine) not in (
+            ("bw", "raw", "ibverbs"), ("bw", "udp", None)):
+        parser.error("--pacing-gbps requires bw --transport raw --engine ibverbs or bw --transport udp "
+                     "when greater than 0")
+    args.udp_aligned_phase = (args.pacing_gbps is not None and args.test == "bw" and args.transport == "udp"
+                              and args.topology == "same-host" and args.role != "local")
+    args.pacing_gbps = args.pacing_gbps or 0
     if args.samples_csv and args.test != "lat":
         parser.error("--samples-csv requires lat")
     if args.realtime_priority and (args.test != "lat" or args.realtime_priority > 98):
@@ -484,6 +478,8 @@ def settings(args, *, for_peer: bool = False) -> dict:
     # Older peers can still match the settings of an unpaced run.
     if args.pacing_gbps or not for_peer:
         result["requested_pacing_gbps"] = args.pacing_gbps
+    if args.udp_aligned_phase:
+        result["udp_aligned_phase"] = True
     if args.gpu_workload:
         result["workload"] = args.gpu_workload
     return result
@@ -718,10 +714,12 @@ def print_configuration(report):
     pairs = settings.get("interface_pairs")
     layout = f" per interface pair across {len(pairs)} pair(s)" if pairs else ""
     print(f"  Workload       {direction}, {settings['queues']} queue pair(s){layout}, {workload} per case")
-    if not lat and settings["transport"] == "raw" and report["engine"] == "ibverbs":
+    if not lat and ((settings["transport"] == "udp" and settings["requested_pacing_gbps"])
+                    or (settings["transport"] == "raw" and report["engine"] == "ibverbs")):
         rate = settings["requested_pacing_gbps"]
         unpaced = " (unpaced)" if not rate else ""
-        print(f"  TX pacing      requested {rate:,} Gbps per TX queue{unpaced}")
+        basis = " of UDP payload" if settings["transport"] == "udp" and rate else ""
+        print(f"  TX pacing      requested {rate:,} Gbps per TX queue{basis}{unpaced}")
     if report.get("control"):
         print(f"  Control        {report['control']} (peer timeout {report['peer_timeout']} s)")
     if "interface_pair_addresses" not in settings:
@@ -815,12 +813,12 @@ def print_report(report):
         return
 
     paired = bool(report["settings"].get("interface_pairs"))
+    leading_columns = (size_column, "Pair", "Interface") if paired else (size_column,)
     results = [(size, *((row["pair_id"], row["netdev"]) if paired else ()),
                 row["direction"], row["queue"], row["kind"], f"{row['packets']:,}",
                 f"{row['messages_per_second'] / 1e6:.3f}", f"{row['gbps']:.3f}",
                 row["errors"], f"{row['drain_packets']:,}") for size, row in rows]
-    print_table("Application bandwidth", (size_column, *(("Pair", "Interface") if paired else ()),
-                "Direction", "Q", "Side",
+    print_table("Application bandwidth", (*leading_columns, "Direction", "Q", "Side",
                 "Frames" if packets else "Messages", "Mpps" if packets else "Mmsg/s", "Gb/s", "Errors", "Drain"),
                 results, left=("Interface", "Direction", "Side"))
     if workload := report["settings"].get("workload"):
@@ -833,8 +831,8 @@ def print_report(report):
                      for size, row in rows if (stats := row.get("workload"))]
         print_table(f"GPU receive workload ({workload['kind']}, {shape}, "
                     f"{workload['window_packets']:,} packets per window)",
-                    (size_column, "Direction", "Q", "Windows", "Payload B", "Compute input B",
-                     "Partial packets"), work_rows, left=("Direction",))
+                    (*leading_columns, "Direction", "Q", "Windows", "Payload B", "Compute input B",
+                     "Partial packets"), work_rows, left=("Interface", "Direction"))
     counters = []
     for case in cases:
         for counter in case["counters"]:
@@ -977,6 +975,8 @@ def main(argv=None) -> int:
                                        "refresh_phc": True})
                 if hello["settings"] != peer_settings or hello["role"] == args.role:
                     raise ConfigError("benchmark peer settings or roles do not match")
+                if args.udp_aligned_phase and not shared_cpu_clock(local_clock, hello["clock"]):
+                    raise ConfigError("aligned UDP bandwidth requires a shared monotonic clock")
                 peer_direct_polling = hello.get("direct_polling") is True
                 if args.opaque_payload and "opaque_payload" not in hello:
                     raise ConfigError("the benchmark peer does not support opaque device payloads")
@@ -1041,6 +1041,8 @@ def main(argv=None) -> int:
                             break
                         current_hw = False
                         warn(f"Hardware timestamps unavailable for {size} bytes. Repeating with CPU timing.")
+                    if args.udp_aligned_phase:
+                        require_aligned_udp_windows(results, args.seconds)
                     measurements, samples, counters = collect(args, results, size, rtt)
                     local_route = any(item["local_route"] for item in results)
                     result = {"size": size, "size_kind": args.size_kind,
@@ -1051,7 +1053,8 @@ def main(argv=None) -> int:
                                   {"role": item["role"], "daqiri_version": item["version"],
                                    "configuration": item["configuration"],
                                    "interfaces": item.get("interfaces", {}),
-                                   "environment": item.get("environment", {})}
+                                   "environment": item.get("environment", {}),
+                                   **({"window": item["window"]} if args.udp_aligned_phase else {})}
                                   for item in results
                               ]}
                     if args.raw:

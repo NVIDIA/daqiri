@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import argparse
 import ipaddress
 import json
 import os
@@ -28,6 +29,7 @@ SOCKET_PAYLOAD_FIELD_MAX = 65535
 UDP_IPV4_PAYLOAD_MAX = 65507
 WORKER_LENGTH_MAX = 2**31 - 1
 BW_DEFAULT_BATCH_SIZE = 32
+MAX_PACING_GBPS = (2**32 - 1) // 1_000_000
 WORKLOAD_OPTIONS = ("workload_window_packets", "workload_fft_len", "workload_gemm_dim")
 DEFAULT_WORKLOAD_WINDOW_PACKETS = 1024
 DEFAULT_WORKLOAD_DIMENSION = 1024
@@ -73,6 +75,29 @@ def default_region_buffer_count(engine: str | None, batch: int) -> int:
     if engine == "dpdk":
         return max(24576, 8192 + 4 * batch)
     return max(4096, 2 * batch)
+
+
+def pacing_rate(value: str) -> int:
+    message = f"expected a whole Gbps value from 0 to {MAX_PACING_GBPS}"
+    try:
+        result = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(message) from exc
+    if not 0 <= result <= MAX_PACING_GBPS:
+        raise argparse.ArgumentTypeError(message)
+    return result
+
+
+def require_aligned_udp_windows(participants: list[dict], seconds: int) -> None:
+    windows = [peer.get("window") for peer in participants]
+    keys = ("start_ns", "end_ns", "elapsed_ns")
+    if len(windows) != 2 or any(not isinstance(window, dict) or any(type(window.get(key)) is not int for key in keys)
+                                for window in windows):
+        raise ConfigError("aligned UDP bandwidth requires both peer measurement windows")
+    first, second = windows
+    if (first != second or first["start_ns"] <= 0 or first["elapsed_ns"] != seconds * 10**9
+            or first["end_ns"] - first["start_ns"] != first["elapsed_ns"]):
+        raise ConfigError("aligned UDP bandwidth peers did not share the requested measurement window")
 
 
 def add_workload_arguments(parser) -> None:
@@ -769,7 +794,7 @@ def build_config(args, case: int, *, hardware: bool, rtt: bool,
                 q = {"name": f"{endpoint}_{direction}_{queue}", "id": qid}
                 if not args.roce:
                     q["memory_regions"] = [region["name"] for region in region_specs]
-                if direction == "tx" and args.pacing_gbps:
+                if direction == "tx" and args.raw and args.pacing_gbps:
                     q["pacing_mbps"] = args.pacing_gbps * 1000
                 mode = getattr(args, f"{direction}_poll")
                 if mode == "direct":
@@ -804,6 +829,9 @@ def build_config(args, case: int, *, hardware: bool, rtt: bool,
     return {"daqiri": {"cfg": config},
             "perftest": {"test": args.test, "role": args.role, "transport": args.transport,
                          **({"workload": args.gpu_workload} if args.gpu_workload else {}),
+                         **({"udp_pacing_gbps": args.pacing_gbps}
+                            if args.transport == "udp" and args.pacing_gbps else {}),
+                         **({"udp_aligned_phase": True} if args.udp_aligned_phase else {}),
                          "size": frame_size(args, size),
                          "message_size": size if args.raw and args.size_kind == "message" else 0,
                          "named_sender": args.named_sender,

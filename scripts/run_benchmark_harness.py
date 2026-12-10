@@ -27,9 +27,11 @@ from itertools import product
 from pathlib import Path
 
 if __package__:
+    from . import benchmark_recipe
     from .daqiri_config import load_document, perftest
     from .daqiri_config.profiles import ETHERNET_HEADER_SIZE
 else:
+    import benchmark_recipe
     from daqiri_config import load_document, perftest
     from daqiri_config.profiles import ETHERNET_HEADER_SIZE
 
@@ -64,6 +66,9 @@ WORKLOAD_METRICS = ("windows", "payload_bytes", "input_bytes", "partial_packets"
 WORKLOAD_SUMMARY_COLUMNS = (
     "workload_kind", *perftest.WORKLOAD_OPTIONS, *(f"rx_workload_{metric}" for metric in WORKLOAD_METRICS),
 )
+PACING_REQUEST_COLUMNS = ("requested_pacing_gbps", "requested_aggregate_pacing_gbps")
+PACING_SUMMARY_COLUMNS = (*PACING_REQUEST_COLUMNS, "loss_status", "loss_reasons", "rate_status")
+PACING_TARGET_FRACTION = 0.98
 LATENCY_OPTIONS = ("samples", "warmup_samples", "timeout", "realtime_priority")
 BANDWIDTH_OPTIONS = ("seconds", "warmup_seconds")
 LATENCY_STATISTICS = ("min_ns", "median_ns", "p95_ns", "p99_ns", "max_ns")
@@ -160,8 +165,13 @@ def detect_memory() -> MemoryChoice:
                         f"established for {model or 'this system'} ({detail})")
 
 
-def parse_args(argv: list[str] | None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+def point_parser(prog: str | None = None) -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog=prog, description=__doc__, allow_abbrev=False,
+        epilog="Run a suite with --recipe FILE --output-dir DIR. "
+               "Render a saved suite with --render-report RUN_DIR. "
+               "See --recipe-help for recipe mode options.",
+    )
     parser.add_argument("--test", choices=("bw", "lat"), default="bw", help="default: bw")
     parser.add_argument("--tx-port", required=True, help="sender netdev (or PCI BDF for raw)")
     parser.add_argument("--rx-port", required=True, help="receiver netdev (or PCI BDF for raw)")
@@ -186,6 +196,12 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     ip.add_argument("--attempt-timeout", type=int, help="override the paired-run deadline in seconds")
     parser.add_argument("--seconds", type=int, help="bandwidth measurement seconds (default: 10)")
     parser.add_argument("--warmup-seconds", type=int, help="bandwidth warmup seconds (default: 2)")
+    pacing = parser.add_mutually_exclusive_group()
+    pacing.add_argument("--pacing-gbps", type=perftest.pacing_rate, action="append", metavar="GBPS",
+                        help="raw ibverbs bandwidth pacing per TX queue; repeat for a no-drop sweep "
+                             "(0 is an unpaced control)")
+    pacing.add_argument("--adaptive-no-drop", action="store_true",
+                        help="raw ibverbs or UDP bandwidth: start unpaced and search for a verified loss-free rate")
     perftest.add_workload_arguments(parser)
     latency = parser.add_argument_group("Latency settings (--test lat)")
     latency.add_argument("--samples", type=int, help="measured probes per queue (default: 10000)")
@@ -210,10 +226,23 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser.add_argument("--build-dir", type=Path, help="build directory containing the launcher or its tools")
     parser.add_argument("--output-dir", type=Path, required=True, metavar="DIR", help="new results directory")
     parser.add_argument("--dry-run", action="store_true", help="print the plan and validate YAML using perftest")
+    return parser
+
+
+def parse_args(argv: list[str] | None, *, parser: argparse.ArgumentParser | None = None) -> argparse.Namespace:
+    parser = parser or point_parser()
     args = parser.parse_args(argv)
+    raw_ibverbs_bandwidth = args.test == "bw" and args.engine == ["ibverbs"]
+    udp_bandwidth = args.test == "bw" and args.transport == ["udp"]
+    if args.adaptive_no_drop and not (raw_ibverbs_bandwidth or udp_bandwidth):
+        parser.error("--adaptive-no-drop requires raw ibverbs bandwidth or UDP bandwidth exclusively")
+    if args.pacing_gbps is not None:
+        if not raw_ibverbs_bandwidth:
+            parser.error("--pacing-gbps requires raw ibverbs bandwidth exclusively")
+        if len(set(args.pacing_gbps)) != len(args.pacing_gbps):
+            parser.error("--pacing-gbps selections must be distinct")
     try:
-        args.gpu_workload = perftest.workload_settings(args, supported=args.test == "bw"
-                                                       and args.engine == ["ibverbs"])
+        args.gpu_workload = perftest.workload_settings(args, supported=raw_ibverbs_bandwidth)
     except ValueError as exc:
         parser.error(str(exc))
     if args.repeats < 1:
@@ -363,6 +392,19 @@ def discover_port_mtus(args: argparse.Namespace) -> dict:
     return ports
 
 
+def link_speed_mbps(netdev: str | None, namespace: str | None = None) -> int | None:
+    if netdev:
+        try:
+            path = SYSFS / "class/net" / netdev / "speed"
+            speed = int(read_in_namespace(namespace, "cat", str(path), required=False)
+                        if namespace else path.read_text())
+        except (OSError, subprocess.SubprocessError, ValueError):
+            return None
+        if speed > 0:
+            return speed
+    return None
+
+
 def netns_command(namespace: str) -> list[str]:
     return ["ip", "netns", "exec", namespace]
 
@@ -471,7 +513,10 @@ def require_socket_routes(directory: Path, attempt: dict, ports: dict, evidence:
     for role, direction in ROLE_DIRECTIONS.items():
         endpoint = ports[direction]
         other = ports["rx" if direction == "tx" else "tx"]
-        config = load_document(directory / role / "configuration.yaml")["daqiri"]["cfg"]
+        document = load_document(directory / role / "configuration.yaml")
+        if "requested_pacing_gbps" in attempt:
+            require_udp_adaptive_config(document["perftest"], attempt, role)
+        config = document["daqiri"]["cfg"]
         interfaces = config["interfaces"]
         if len(interfaces) != attempt["queues"]:
             raise ValueError(f"{role} native configuration lacks the expected {attempt['queues']} endpoints")
@@ -604,13 +649,44 @@ def build_ip_plan(args, launcher: list[str], output: Path, memory: MemoryChoice)
         }
         if latency:
             attempt.update(build_latency_attempt(args))
+        if args.adaptive_no_drop:
+            attempt.update(requested_measurement_seconds=args.seconds, requested_warmup_seconds=args.warmup_seconds)
+            attempt = paced_attempt(attempt, 0, repeat, output)
         attempts.append(attempt)
+    adaptive = None
+    if args.adaptive_no_drop:
+        tx = ports["tx"]
+        adaptive = {"repeats": args.repeats, "tx_link_speed_mbps": link_speed_mbps(tx["netdev"], tx["namespace"])}
     return {
         "schema": 1, "test": "latency" if latency else "bandwidth", "transport": "ip", "transports": args.transport,
-        "topology": "same-host", "offered_load": "unpaced", "tx_port": args.tx_port, "rx_port": args.rx_port,
+        "topology": "same-host", "offered_load": "adaptive_no_drop" if adaptive else "unpaced",
+        "tx_port": args.tx_port, "rx_port": args.rx_port,
         **{name: getattr(args, name) for name in timing}, "queues": args.queues,
+        **({"pacing_target_fraction": PACING_TARGET_FRACTION, "adaptive_no_drop": adaptive} if adaptive else {}),
         "memory": asdict(memory), "endpoints": endpoints, "ports": ports, "attempts": attempts,
     }
+
+
+def paced_attempt(base: dict, rate: int, repeat: int, output: Path) -> dict:
+    end = -3 if "requested_pacing_gbps" in base else -1
+
+    def commands(source: dict, directory: Path) -> dict:
+        command = source["validation_argv"][:end] + ["--pacing-gbps", str(rate)]
+        return {"validation_argv": command + ["--dry-run"],
+                "perftest_argv": command + ["--json", str(directory / "perftest.json")]}
+
+    mode = base["transport"] if "roles" in base else base["engine"]
+    size = base.get("packet_size", base.get("message_size"))
+    name = f"{mode}-{size}B-{rate}Gbps-r{repeat:03}"
+    directory = output / name
+    attempt = base | {
+        "attempt": name, "repetition": repeat, "requested_pacing_gbps": rate,
+        "requested_aggregate_pacing_gbps": rate * base["queues"],
+    }
+    if "roles" in base:
+        return attempt | {"roles": {role: commands(source, directory / role)
+                                    for role, source in base["roles"].items()}}
+    return attempt | commands(base, directory)
 
 
 def build_plan(args, launcher: list[str], output: Path, memory: MemoryChoice) -> dict:
@@ -630,9 +706,11 @@ def build_plan(args, launcher: list[str], output: Path, memory: MemoryChoice) ->
         common += ["--build-dir", str(args.build_dir.resolve())]
 
     attempts = []
-    for engine, size, repeat in product(args.engine, args.packet_size, range(1, args.repeats + 1)):
-        name = f"{engine}-{size}B-r{repeat:03}"
+    rates = [0] if args.adaptive_no_drop else (args.pacing_gbps or [None])
+    for engine, size, rate, repeat in product(args.engine, args.packet_size, rates,
+                                              range(1, args.repeats + 1)):
         command = common + ["--engine", engine, "--packet-size", str(size)]
+        name = f"{engine}-{size}B-r{repeat:03}"
         regions = {direction: memory_regions(args, engine, direction, size, memory, port.get("mtu"))
                    for direction, port in ports.items()}
         for direction, segments in regions.items():
@@ -648,12 +726,20 @@ def build_plan(args, launcher: list[str], output: Path, memory: MemoryChoice) ->
             attempt.update(build_latency_attempt(args))
         if args.gpu_workload:
             attempt["workload"] = args.gpu_workload
-        attempts.append(attempt)
+        if args.adaptive_no_drop:
+            attempt.update(requested_measurement_seconds=args.seconds, requested_warmup_seconds=args.warmup_seconds)
+        attempts.append(paced_attempt(attempt, rate, repeat, output) if rate is not None else attempt)
+    adaptive = {"repeats": args.repeats, "tx_link_speed_mbps": link_speed_mbps(ports["tx"].get("netdev"))
+                } if args.adaptive_no_drop else None
     return {
         "schema": 1, "test": "latency" if latency else "bandwidth", "transport": "raw", "topology": "same-host",
-        "offered_load": "unpaced", "tx_port": args.tx_port, "rx_port": args.rx_port,
+        "offered_load": "adaptive_no_drop" if adaptive else "pacing_sweep" if args.pacing_gbps else "unpaced",
+        "tx_port": args.tx_port, "rx_port": args.rx_port,
         **{name: getattr(args, name) for name in timing}, "queues": args.queues,
         **({"workload": args.gpu_workload} if args.gpu_workload else {}),
+        **({"pacing_gbps": args.pacing_gbps} if args.pacing_gbps else {}),
+        **({"pacing_target_fraction": PACING_TARGET_FRACTION} if adaptive or args.pacing_gbps else {}),
+        **({"adaptive_no_drop": adaptive} if adaptive else {}),
         "memory": asdict(memory), "ports": ports, "attempts": attempts,
     }
 
@@ -662,7 +748,13 @@ def json_text(value) -> str:
     return json.dumps(value, indent=2, allow_nan=False) + "\n"
 
 
-def dry_run(plan: dict) -> int:
+def dry_run(plan: dict, output: Path) -> int:
+    if plan.get("adaptive_no_drop"):
+        examples = [paced_attempt(attempt, 1, 1, output)
+                    for attempt in plan["attempts"] if attempt["repetition"] == 1]
+        plan = plan | {"attempts": plan["attempts"] + examples,
+                       "dry_run_pacing_example_gbps": 1,
+                       "dry_run_note": "Live positive pacing rates are selected from measured results at runtime."}
     print(json_text(plan), end="", flush=True)
     failed = False
     for attempt in plan["attempts"]:
@@ -712,8 +804,36 @@ def dry_run(plan: dict) -> int:
     return int(failed)
 
 
-def summarize_report(report_path: Path, attempt: dict) -> dict:
-    report = json.loads(report_path.read_text(encoding="utf-8"))
+def require_adaptive_duration(settings: dict, measurements: list[dict], attempt: dict) -> None:
+    for key, expected in (("seconds", attempt["requested_measurement_seconds"]),
+                          ("warmup_seconds", attempt["requested_warmup_seconds"])):
+        value = settings.get(key)
+        if type(value) is not int or value != expected:
+            raise ValueError(f"perftest JSON does not match this attempt's requested {key}")
+    # The worker reports the fixed phase duration, which perftest converts from nanoseconds.
+    expected = attempt["requested_measurement_seconds"]
+    if any(type(lane.get("seconds")) not in (int, float) or lane["seconds"] != expected for lane in measurements):
+        raise ValueError("perftest JSON lane measurement duration does not match this attempt's requested seconds")
+
+
+def require_requested_pacing(rate, attempt: dict) -> None:
+    if type(rate) is not int or rate != attempt["requested_pacing_gbps"]:
+        raise ValueError("perftest does not match this attempt's requested pacing rate")
+
+
+def require_udp_adaptive_config(config: dict, attempt: dict, role: str) -> None:
+    require_requested_pacing(config.get("udp_pacing_gbps", 0), attempt)
+    if ((config.get("test"), config.get("transport"), config.get("role")) != ("bw", "udp", role)
+            or config.get("bidirectional") is not False or config.get("udp_aligned_phase") is not True
+            or type(config.get("size")) is not int or config["size"] != attempt["message_size"]
+            or len(config["lanes"]) != attempt["queues"]
+            or any(lane.get("role") != role or type(lane.get("queue")) is not int or lane["queue"] != queue
+                   for queue, lane in enumerate(config["lanes"]))):
+        raise ValueError(f"{role} native configuration does not match this attempt's UDP bandwidth settings")
+    require_adaptive_duration(config, [], attempt)
+
+
+def summarize_raw_report(report: dict, attempt: dict, *, succeeded: bool = True) -> dict:
     case, = report["cases"]
     if (report["engine"] != attempt["engine"] or report["role"] != "local"
             or case["size_kind"] != "packet" or case["frame_size"] != attempt["packet_size"]):
@@ -721,9 +841,19 @@ def summarize_report(report_path: Path, attempt: dict) -> dict:
     if attempt.get("test") == "latency":
         require_latency_settings(report["settings"], attempt)
         return summarize_latency(case, attempt)
-    if report.get("settings", {}).get("workload") != attempt.get("workload"):
+    settings = report.get("settings", {})
+    if settings.get("workload") != attempt.get("workload"):
         raise ValueError("perftest JSON does not match this attempt's GPU workload settings")
-    return summarize_measurements(case, attempt)
+    if "requested_pacing_gbps" not in attempt:
+        return summarize_measurements(case, attempt)
+    require_requested_pacing(settings.get("requested_pacing_gbps"), attempt)
+    queues = settings.get("queues")
+    if ((settings.get("test"), settings.get("transport"), settings.get("topology")) != ("bw", "raw", "same-host")
+            or settings.get("bidirectional") is not False or type(queues) is not int or queues != attempt["queues"]):
+        raise ValueError("perftest JSON does not match this attempt's raw bandwidth settings")
+    if "requested_measurement_seconds" in attempt:
+        require_adaptive_duration(settings, case["measurements"], attempt)
+    return summarize_measurements(case, attempt, assess_pacing=succeeded)
 
 
 def report_versions(case: dict) -> str:
@@ -794,14 +924,76 @@ def summarize_workload(lanes: list[dict], workload: dict, payload_bytes: int) ->
     return {f"rx_workload_{metric}": value for metric, value in totals.items()}
 
 
-def summarize_measurements(case: dict, attempt: dict) -> dict:
+def summarize_no_drop(row: dict, lanes: dict, attempt: dict) -> dict:
+    reasons = set()
+    for tx, rx in zip(lanes["tx"], lanes["rx"]):
+        for measurement in (tx, rx):
+            if any(type(measurement[key]) is not int or measurement[key] < 0
+                   for key in ("packets", "drain_packets", "errors")):
+                raise ValueError("perftest JSON has invalid per-queue packet, drain or error counts")
+        if not tx["packets"] or not rx["packets"]:
+            reasons.add("no_queue_traffic")
+        delivered = rx["packets"] + rx["drain_packets"]
+        if tx["packets"] > delivered:
+            reasons.add("packet_loss")
+        elif tx["packets"] < delivered:
+            reasons.add("excess_rx_packets")
+        if tx["errors"] or rx["errors"]:
+            reasons.add("application_errors")
+
+    # PHY deltas also include warmup and background traffic. Require enough packets to
+    # corroborate the timed application counts without equating the two observation windows.
+    phy_indicators = [row.get(f"{direction}_{metric}") for direction in ("tx", "rx")
+                      for metric in ("phy_packets_delta", "phy_median_gbps")]
+    if row["path"] == "local kernel path":
+        wire_evidence = "local_route"
+    elif all(value is not None and value > 0 for value in phy_indicators):
+        wire_evidence = (
+            "directional_phy_samples"
+            if (row["tx_phy_packets_delta"] >= row["tx_packets"]
+                and row["rx_phy_packets_delta"] >= row["rx_packets"] + row["rx_drain_packets"])
+            else "insufficient_directional_phy"
+        )
+    elif 0 in phy_indicators:
+        wire_evidence = "flat_or_incomplete_phy"
+    else:
+        wire_evidence = "unverified"
+
+    measured_key, requested_key = benchmark_recipe.pacing_rate_basis(attempt)
+    requested = attempt[requested_key]
+    measured = row.get(measured_key)
+    if not requested:
+        rate_status = "unpaced"
+    elif measured is None:
+        rate_status = "missing_tx_payload_rate" if attempt.get("transport") == "udp" else "missing_tx_phy_rate"
+    else:
+        rate_status = "reached" if measured >= requested * PACING_TARGET_FRACTION else "under_target"
+    return {
+        "loss_status": "not_loss_free" if reasons else "loss_free",
+        "loss_reasons": "|".join(sorted(reasons)),
+        "wire_evidence": wire_evidence,
+        "path": ("physical path verified by directional PHY samples" if wire_evidence == "directional_phy_samples"
+                 else "local kernel path" if wire_evidence == "local_route" else "wire path unverified"),
+        "rate_status": rate_status,
+    }
+
+
+def summarize_measurements(case: dict, attempt: dict, *, assess_pacing: bool = False) -> dict:
     row = {"path": case["path"], "daqiri_version": report_versions(case)}
     intervals = {}
+    lanes_by_direction = {}
+    udp_pacing = assess_pacing and attempt.get("transport") == "udp"
+    if assess_pacing and len(case["measurements"]) != 2 * attempt["queues"]:
+        raise ValueError("perftest JSON has an unexpected number of bandwidth measurements")
     for direction, role, kind in (("tx", "client", "submitted"), ("rx", "server", "received")):
         lanes = [lane for lane in case["measurements"] if lane["kind"] == kind
                  and lane["direction"] == "client->server"]
         if sorted(lane["queue"] for lane in lanes) != list(range(attempt["queues"])):
             raise ValueError(f"perftest JSON has missing or duplicate {direction.upper()} measurement queues")
+        if assess_pacing:
+            if any(type(lane["queue"]) is not int for lane in lanes):
+                raise ValueError(f"perftest JSON has invalid {direction.upper()} measurement queues")
+            lanes_by_direction[direction] = sorted(lanes, key=lambda lane: lane["queue"])
         seconds, = {lane["seconds"] for lane in lanes}
         if not math.isfinite(seconds) or seconds <= 0:
             raise ValueError("perftest JSON has an invalid measurement interval")
@@ -811,6 +1003,17 @@ def summarize_measurements(case: dict, attempt: dict) -> dict:
             if not math.isfinite(value) or value < 0:
                 raise ValueError(f"perftest JSON has an invalid {direction.upper()} {metric} total")
             row[f"{direction}_{metric}"] = value
+        if udp_pacing:
+            for lane in lanes:
+                for count, size in (("packets", "bytes"), ("drain_packets", "drain_bytes")):
+                    if (type(lane[count]) is not int or lane[count] < 0 or type(lane[size]) is not int
+                            or lane[size] != lane[count] * attempt["message_size"]):
+                        raise ValueError(f"perftest JSON has inconsistent UDP {direction.upper()} counts or bytes")
+                expected = lane["bytes"] * 8 / (seconds * 1e9)
+                if type(lane["gbps"]) not in (int, float) or not math.isclose(lane["gbps"], expected):
+                    raise ValueError(f"perftest JSON has an inconsistent UDP {direction.upper()} payload rate")
+            if direction == "tx":
+                row["tx_min_queue_payload_gbps"] = min(lane["gbps"] for lane in lanes)
         if direction == "rx" and (workload := attempt.get("workload")):
             payload = attempt["packet_size"] - perftest.UDP_IPV4_HEADER_SIZE
             row.update(summarize_workload(lanes, workload, payload))
@@ -823,7 +1026,7 @@ def summarize_measurements(case: dict, attempt: dict) -> dict:
         rates = counter.get("stable_gbps_samples", {}).get(f"{direction}_bytes_phy", [])
         row[f"{direction}_phy_samples"] = len(rates)
         if rates:
-            if not all(math.isfinite(rate) and rate >= 0 for rate in rates):
+            if not all(type(rate) in (int, float) and math.isfinite(rate) and rate >= 0 for rate in rates):
                 raise ValueError(f"perftest JSON has invalid {direction.upper()} PHY rate samples")
             row[f"{direction}_phy_median_gbps"] = statistics.median(rates)
     if "roles" in attempt:
@@ -832,14 +1035,19 @@ def summarize_measurements(case: dict, attempt: dict) -> dict:
         row["measurement_seconds"] = intervals["tx"]
     elif "roles" not in attempt:
         raise ValueError("perftest JSON has differing local measurement intervals")
+    if assess_pacing:
+        row.update(summarize_no_drop(row, lanes_by_direction, attempt))
     return row
 
 
-def summarize_ip_reports(directory: Path, attempt: dict, ports: dict) -> dict:
+def summarize_ip_reports(directory: Path, attempt: dict, ports: dict, *, succeeded: bool = True) -> dict:
     cases = {}
     settings = {}
     for role, direction in ROLE_DIRECTIONS.items():
-        report = json.loads((directory / role / "perftest.json").read_text(encoding="utf-8"))
+        if "requested_pacing_gbps" in attempt:
+            report = benchmark_recipe.read_bundle_json(directory.resolve(), role, "perftest.json")
+        else:
+            report = json.loads((directory / role / "perftest.json").read_text(encoding="utf-8"))
         case, = report["cases"]
         if (report["engine"] != attempt["engine"] or report["role"] != role
                 or report["settings"]["transport"] != attempt["transport"]
@@ -864,6 +1072,20 @@ def summarize_ip_reports(directory: Path, attempt: dict, ports: dict) -> dict:
             raise ValueError(f"perftest reports disagree on {key}")
     if attempt.get("test") == "latency":
         return summarize_latency(server, attempt)
+    if "requested_pacing_gbps" in attempt:
+        require_requested_pacing(settings["server"].get("requested_pacing_gbps"), attempt)
+        configured = settings["server"]
+        if ((configured.get("test"), configured.get("transport"), configured.get("topology"))
+                != ("bw", "udp", "same-host") or configured.get("bidirectional") is not False
+                or configured.get("udp_aligned_phase") is not True
+                or type(configured.get("queues")) is not int or configured["queues"] != attempt["queues"]):
+            raise ValueError("perftest JSON does not match this attempt's UDP bandwidth settings")
+        require_adaptive_duration(configured, server["measurements"], attempt)
+        for peer in server["participants"]:
+            require_udp_adaptive_config(peer["configuration"]["perftest"], attempt, peer["role"])
+        perftest.require_aligned_udp_windows(server["participants"], attempt["requested_measurement_seconds"])
+        if succeeded:
+            return summarize_measurements(server, attempt, assess_pacing=True)
     row = summarize_measurements(server, attempt)
     deltas = [row[f"{direction}_phy_packets_delta"] for direction in ROLE_DIRECTIONS.values()]
     rates = [row.get(f"{direction}_phy_median_gbps") for direction in ROLE_DIRECTIONS.values()]
@@ -879,6 +1101,23 @@ def summarize_ip_reports(directory: Path, attempt: dict, ports: dict) -> dict:
                    if row["wire_evidence"] == "directional_phy_samples" else
                    "local kernel path" if row["wire_evidence"] == "local_route" else "wire path unverified")
     return row
+
+
+def verify_adaptive_attempt(directory: Path, attempt: dict, ports: dict, row: dict) -> str | None:
+    try:
+        if attempt["transport"] == "raw":
+            report = benchmark_recipe.read_bundle_json(directory.resolve(), "perftest.json")
+            metrics = summarize_raw_report(report, attempt)
+        else:
+            metrics = summarize_ip_reports(directory, attempt, ports)
+        recorded = {key: row[key] for key in metrics if key in row}
+        if json_text(metrics) == json_text(recorded):
+            return None
+    except OSError:
+        return "evidence unavailable"
+    except (AttributeError, KeyError, OverflowError, TypeError, ValueError):
+        pass
+    return "evidence mismatch"
 
 
 def run_logged(argv: list[str], stdout: Path, stderr: Path) -> int:
@@ -1035,6 +1274,7 @@ def run_attempt(attempt: dict, directory: Path, tx_port: str, rx_port: str) -> d
     metadata = directory / "attempt.json"
     metadata.write_text(json_text(attempt | {"status": "started"}), encoding="utf-8")
     row = {key: attempt[key] for key in ("attempt", "transport", "engine", "packet_size", "repetition", "queues")}
+    row.update({key: attempt[key] for key in PACING_REQUEST_COLUMNS if key in attempt})
     if workload := attempt.get("workload"):
         row["workload_kind"] = workload["kind"]
         row.update({option: workload.get(option.removeprefix("workload_"))
@@ -1067,7 +1307,8 @@ def run_attempt(attempt: dict, directory: Path, tx_port: str, rx_port: str) -> d
         report = directory / "perftest.json"
         if not row["perftest_exit_code"] or report.exists():
             try:
-                measurements = summarize_report(report, attempt)
+                report_data = json.loads(report.read_text(encoding="utf-8"))
+                measurements = summarize_raw_report(report_data, attempt, succeeded=row["perftest_exit_code"] == 0)
                 json_text(measurements)
             except (AttributeError, KeyError, OSError, OverflowError, TypeError, ValueError) as exc:
                 row["error"] = f"{row['error']}; {exc}" if "error" in row else str(exc)
@@ -1091,6 +1332,7 @@ def run_ip_attempt(attempt: dict, directory: Path, endpoints: dict) -> dict:
     metadata = directory / "attempt.json"
     metadata.write_text(json_text(attempt | {"status": "started"}), encoding="utf-8")
     row = {key: attempt[key] for key in ("attempt", "transport", "engine", "message_size", "repetition", "queues")}
+    row.update({key: attempt[key] for key in PACING_REQUEST_COLUMNS if key in attempt})
     port_evidence = {}
     socket_routes = {}
     try:
@@ -1127,7 +1369,7 @@ def run_ip_attempt(attempt: dict, directory: Path, endpoints: dict) -> dict:
         reports = all((directory / role / "perftest.json").is_file() for role in attempt["roles"])
         if result.error is None or reports:
             try:
-                metrics = summarize_ip_reports(directory, attempt, port_evidence)
+                metrics = summarize_ip_reports(directory, attempt, port_evidence, succeeded=result.error is None)
                 json_text(metrics)
             except (AttributeError, KeyError, OSError, OverflowError, TypeError, ValueError) as exc:
                 row["error"] = f"{row['error']}; {exc}" if "error" in row else str(exc)
@@ -1147,23 +1389,99 @@ def run_ip_attempt(attempt: dict, directory: Path, endpoints: dict) -> dict:
     return row
 
 
-def run_plan(plan: dict, output: Path) -> int:
+def summarize_pacing_sweep(plan: dict, qualified_attempts: set[str], *, interrupted: bool) -> dict:
+    groups = {}
+    for attempt in plan["attempts"]:
+        rates = groups.setdefault(attempt["packet_size"], {})
+        rates.setdefault(attempt["requested_pacing_gbps"], set()).add(attempt["attempt"])
+    sizes = []
+    for size, rates in groups.items():
+        best = max((rate for rate, names in rates.items() if rate > 0 and names <= qualified_attempts), default=None)
+        sizes.append({
+            "packet_size": size,
+            "highest_no_drop_pacing_gbps": best,
+            "highest_no_drop_aggregate_pacing_gbps": best * plan["queues"] if best is not None else None,
+        })
+    return {"schema": 1, "queues": plan["queues"], "pacing_target_fraction": plan["pacing_target_fraction"],
+            "interrupted": interrupted, "frame_sizes": sizes}
+
+
+def search_no_drop(plan: dict, baseline: list[dict], run_probe) -> None:
+    settings = plan["adaptive_no_drop"]
+    repeats = settings["repeats"]
+    target_fraction = plan["pacing_target_fraction"]
+    baseline_outcome, usable = benchmark_recipe.adaptive_baseline(baseline, repeats, target_fraction)
+    if baseline_outcome != "packet_loss":
+        return
+    queues = plan["queues"]
+    observed = benchmark_recipe.measurement_median(
+        usable, "tx_gbps" if plan["transport"] == "ip" else "tx_phy_median_gbps")
+    speed = settings["tx_link_speed_mbps"]
+    link_limit = speed // (1000 * queues) if speed is not None else math.floor(observed / queues)
+    low, high = 1, min(perftest.MAX_PACING_GBPS, link_limit)
+    rate = min(high, max(low, math.floor(observed / queues)))
+    probed = {}
+    candidates = set()
+    while low <= high or candidates:
+        while low <= high:
+            if rate not in probed:
+                probed[rate] = benchmark_recipe.adaptive_outcome(run_probe(rate, 1), target_fraction)
+            outcome = probed[rate]
+            if outcome == "loss_free":
+                candidates.add(rate)
+                low = rate + 1
+            elif outcome in ("packet_loss", "under_target"):
+                high = rate - 1
+            else:
+                # There is no bound to infer from an inconclusive measurement or execution failure.
+                break
+            rate = (low + high) // 2
+        if not candidates:
+            return
+        candidate = max(candidates)
+        for repeat in range(2, repeats + 1):
+            outcome = benchmark_recipe.adaptive_outcome(run_probe(candidate, repeat), target_fraction)
+            if outcome != "loss_free":
+                break
+        else:
+            return
+        candidates.remove(candidate)
+        # A rate that failed confirmation cannot be reported. Search below it, reusing prior probes.
+        low, high = max(candidates, default=0) + 1, candidate - 1
+        rate = (low + high) // 2
+
+
+def prepare_run(plan: dict, output: Path) -> None:
     try:
         output.mkdir(parents=True)
     except FileExistsError as exc:
         raise ValueError(f"results directory already exists: {output}; choose a new --output-dir") from exc
-    (output / "plan.json").write_text(json_text(plan), encoding="utf-8")
+    benchmark_recipe.write_bundle_json(output / "plan.json", json_text(plan))
+
+
+def run_plan(plan: dict, output: Path, *, prepared: bool = False) -> int:
+    if not prepared:
+        prepare_run(plan, output)
     failed = False
+    interrupted = False
+    pacing_sweep = plan.get("offered_load") == "pacing_sweep"
+    adaptive = plan.get("offered_load") == "adaptive_no_drop"
+    qualified_attempts = set()
     with contextlib.ExitStack() as files:
         csv_out = files.enter_context((output / "summary.csv").open("w", encoding="utf-8", newline=""))
         columns = SUMMARY_COLUMNS + (WORKLOAD_SUMMARY_COLUMNS if plan.get("workload") else ())
+        if pacing_sweep or adaptive:
+            columns += PACING_SUMMARY_COLUMNS
+        if adaptive and plan["transport"] == "ip":
+            columns += ("tx_min_queue_payload_gbps",)
         writer = csv.DictWriter(csv_out, fieldnames=columns)
         writer.writeheader()
         if plan["test"] == "latency":
             latency_out = files.enter_context((output / "latency.csv").open("w", encoding="utf-8", newline=""))
             latency_writer = csv.DictWriter(latency_out, fieldnames=LATENCY_COLUMNS)
             latency_writer.writeheader()
-        for attempt in plan["attempts"]:
+        def execute(attempt: dict) -> dict:
+            nonlocal failed
             directory = output / attempt["attempt"]
             print(f"Running {attempt['attempt']}", file=sys.stderr, flush=True)
             if "roles" in attempt:
@@ -1181,25 +1499,155 @@ def run_plan(plan: dict, output: Path) -> int:
                 failed = True
                 print(f"{attempt['attempt']}: {row['error']} ({directory})", file=sys.stderr)
             if row["status"] == "interrupted":
-                return 130
+                raise KeyboardInterrupt
+            if (pacing_sweep and row["status"] == "completed" and row["loss_status"] == "loss_free"
+                    and row["wire_evidence"] == "directional_phy_samples" and row["rate_status"] == "reached"):
+                qualified_attempts.add(attempt["attempt"])
+            return attempt | row if adaptive else row
+
+        try:
+            baselines = {}
+            for attempt in plan["attempts"]:
+                row = execute(attempt)
+                if adaptive:
+                    size = attempt.get("packet_size", attempt.get("message_size"))
+                    base, rows = baselines.setdefault(size, (attempt, []))
+                    rows.append(row)
+            for base, rows in baselines.values():
+                def run_probe(rate: int, repeat: int) -> dict:
+                    attempt = paced_attempt(base, rate, repeat, output)
+                    plan["attempts"].append(attempt)
+                    benchmark_recipe.write_bundle_json(output / "plan.json", json_text(plan))
+                    return execute(attempt)
+
+                search_no_drop(plan, rows, run_probe)
+        except KeyboardInterrupt:
+            interrupted = True
+    if pacing_sweep:
+        summary = summarize_pacing_sweep(plan, qualified_attempts, interrupted=interrupted)
+        (output / "no-drop-summary.json").write_text(json_text(summary), encoding="utf-8")
+    if adaptive:
+        saved_plan = benchmark_recipe.read_bundle_json(output, "plan.json")
+        groups = benchmark_recipe.attempt_groups(output.parent, output.name, saved_plan,
+                                                  verify_adaptive=verify_adaptive_attempt)
+        summary = benchmark_recipe.summarize_adaptive_no_drop(saved_plan, groups, interrupted=interrupted)
+        benchmark_recipe.write_bundle_json(output / "no-drop-summary.json", json_text(summary))
+    if interrupted:
+        return 130
     print(f"Results written to {output}", file=sys.stderr)
     return int(failed)
 
 
-def main(argv: list[str] | None = None) -> int:
-    args = parse_args(argv)
+def resolve_plan(args: argparse.Namespace, launcher: list[str], output: Path) -> dict:
+    if args.tx_mr and args.rx_mr:
+        memory = MemoryChoice(None, 0, "both memory layouts explicitly overridden")
+    elif args.transport and "roce" not in args.transport:
+        memory = MemoryChoice("host", 0, "TCP and UDP use host memory")
+    else:
+        memory = detect_memory()
+    print(f"Payload memory: {memory.reason}", file=sys.stderr, flush=True)
+    return build_plan(args, launcher, output, memory)
+
+
+def run_recipe(args: argparse.Namespace) -> int:
+    recipe = benchmark_recipe.load(args.recipe)
+    setup = benchmark_recipe.load_setup(args.setup, recipe) if args.setup else None
+    output = args.output_dir.resolve()
+    defaults_parser = point_parser(prog=f"{Path(sys.argv[0]).name} (recipe defaults)")
+    benchmark_recipe.option_argv(defaults_parser, recipe.defaults)
+    plans = {}
+    bindings = {}
+    for case in recipe.cases:
+        parser = point_parser(prog=f"{Path(sys.argv[0]).name} (recipe case {case.id})")
+        options = recipe.defaults | case.options
+        if setup:
+            options = setup.apply(case.id, options)
+        runtime = ["--output-dir", str(output / case.id)]
+        for option in ("perftest", "build_dir"):
+            if value := getattr(args, option):
+                runtime += [f"--{option.replace('_', '-')}", str(value)]
+        bindings[case.id] = parse_args(benchmark_recipe.option_argv(parser, options) + runtime, parser=parser)
+
+    launcher = launcher_argv(args)
+    for case in recipe.cases:
+        try:
+            plans[case.id] = resolve_plan(bindings[case.id], launcher, output / case.id)
+        except (OSError, ValueError) as exc:
+            raise ValueError(f"recipe case {case.id}: {exc}") from exc
+    if args.dry_run:
+        failed = False
+        for case in recipe.cases:
+            print(f"\n# Recipe case {case.id}", flush=True)
+            failed |= bool(dry_run(plans[case.id], output / case.id))
+        return int(failed)
+
+    manifest = benchmark_recipe.bundle_manifest(recipe, bindings, plans, launcher, REPO_ROOT,
+                                                args.source_revision, system_model(), setup)
     try:
-        launcher = launcher_argv(args)
+        output.mkdir(parents=True)
+    except FileExistsError as exc:
+        raise ValueError(f"results directory already exists: {output}; choose a new --output-dir") from exc
+    (output / "recipe.yaml").write_bytes(recipe.source)
+    if setup:
+        (output / "setup.yaml").write_bytes(setup.source)
+    manifest_path = output / "manifest.json"
+
+    def save_manifest():
+        benchmark_recipe.write_bundle_json(manifest_path, json_text(manifest))
+
+    save_manifest()
+    exit_code = 1
+    try:
+        for case in recipe.cases:
+            prepare_run(plans[case.id], output / case.id)
+        exit_code = 0
+        for case in manifest["cases"]:
+            case["status"] = "running"
+            save_manifest()
+            name = case["id"]
+            print(f"Running recipe case {name}", file=sys.stderr, flush=True)
+            try:
+                code = run_plan(plans[name], output / name, prepared=True)
+            except (OSError, ValueError) as exc:
+                code = 1
+                case["error"] = str(exc)
+                print(f"recipe case {name}: {exc}", file=sys.stderr)
+            case["exit_code"] = code
+            case["status"] = {0: "completed", 130: "interrupted"}.get(code, "failed")
+            case["planned_attempts"] = len(plans[name]["attempts"])
+            save_manifest()
+            if code == 130:
+                exit_code = 130
+                break
+            exit_code |= code
+    except KeyboardInterrupt:
+        exit_code = 130
+        for case in manifest["cases"]:
+            if case["status"] == "running":
+                case.update(status="interrupted", exit_code=130)
+    finally:
+        manifest["exit_code"] = exit_code
+        manifest["status"] = {0: "completed", 130: "interrupted"}.get(exit_code, "failed")
+        save_manifest()
+        report = benchmark_recipe.render(output, verify_adaptive=verify_adaptive_attempt)
+        (output / "report.md").write_text(report, encoding="utf-8", newline="\n")
+    print(f"Recipe report written to {output / 'report.md'}", file=sys.stderr)
+    return exit_code
+
+
+def main(argv: list[str] | None = None) -> int:
+    argv = sys.argv[1:] if argv is None else argv
+    try:
+        if any(token.partition("=")[0] in ("--recipe", "--recipe-help", "--render-report") for token in argv):
+            args = benchmark_recipe.parse_args(argv)
+            if args.render_report:
+                print(benchmark_recipe.render(args.render_report, verify_adaptive=verify_adaptive_attempt), end="")
+                return 0
+            return run_recipe(args)
+        args = parse_args(argv)
         output = args.output_dir.resolve()
-        if args.tx_mr and args.rx_mr:
-            memory = MemoryChoice(None, 0, "both memory layouts explicitly overridden")
-        elif args.transport and "roce" not in args.transport:
-            memory = MemoryChoice("host", 0, "TCP and UDP use host memory")
-        else:
-            memory = detect_memory()
-        print(f"Payload memory: {memory.reason}", file=sys.stderr, flush=True)
-        plan = build_plan(args, launcher, output, memory)
-        return dry_run(plan) if args.dry_run else run_plan(plan, output)
+        plan = resolve_plan(args, launcher_argv(args), output)
+        return dry_run(plan, output) if args.dry_run else run_plan(plan, output)
     except (OSError, ValueError) as exc:
         print(f"benchmark harness: {exc}", file=sys.stderr)
         return 1

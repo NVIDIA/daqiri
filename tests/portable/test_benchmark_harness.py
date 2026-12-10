@@ -3,6 +3,7 @@
 
 import contextlib
 import csv
+import hashlib
 import importlib
 import json
 import os
@@ -66,10 +67,11 @@ def launcher(tmp_path, monkeypatch):
             path.write_text("{")
             sys.exit(0)
 
+        elapsed = int(value("--seconds")) if "--pacing-gbps" in args else 2.5
         rows = [
-            {"kind": kind, "queue": queue, "direction": "client->server", "seconds": 2.5,
+            {"kind": kind, "queue": queue, "direction": "client->server", "seconds": elapsed,
              "packets": packets, "bytes": packets * size, "errors": queue,
-             "gbps": packets * size * 8 / 2.5e9, "messages_per_second": packets / 2.5,
+             "gbps": packets * size * 8 / (elapsed * 1e9), "messages_per_second": packets / elapsed,
              "drain_packets": drain, "drain_bytes": drain * size}
             for queue in range(int(value("--queues")))
             for kind, packets, drain in (("submitted", 100, 0), ("received", 85, 7))
@@ -85,12 +87,48 @@ def launcher(tmp_path, monkeypatch):
         case = {"frame_size": size, "size_kind": "packet", "measurements": rows,
                 "counters": counters, "path": "example path",
                 "participants": [{"daqiri_version": "test-2026"}]}
+        if size == 73:
+            repeat = path.parent.name[-1]
+            case["path"] = ("wire path unverified" if repeat == "3"
+                            else "physical path verified by directional PHY counters")
+            for row in rows:
+                if row["kind"] == "received":
+                    row["drain_packets"] = {"1": 15, "2": 16, "3": 14}[repeat]
         result = {"engine": value("--engine"), "role": "local", "cases": [case]}
+        if "--pacing-gbps" in args:
+            rate, queues = int(value("--pacing-gbps")), int(value("--queues"))
+            result["settings"] = {"requested_pacing_gbps": rate + (size == 72), "test": "bw",
+                                  "topology": "same-host", "transport": "raw", "bidirectional": False,
+                                  "queues": queues, "seconds": elapsed,
+                                  "warmup_seconds": int(value("--warmup-seconds"))}
+            for row in rows:
+                row["errors"] = 0
+                if row["kind"] == "received":
+                    loss = rate == 10 and path.parent.name.endswith("r002") and row["queue"] == 0
+                    row["drain_packets"] = 15 - loss
+                    row["drain_bytes"] = row["drain_packets"] * size
+            if counters:
+                phy_gbps = (rate or 20) * queues * (0.97 if rate == 12 else 1)
+                for counter, direction in zip(counters, ("rx", "tx")):
+                    counter["phy_packet_delta"][f"{direction}_packets_phy"] = 150 * queues + (direction == "rx")
+                    counter["stable_gbps_samples"][f"{direction}_bytes_phy"] = [phy_gbps] * 3
+            if size in (106, 107):
+                loss = rate == 0 or rate > 10 or (rate == 10 and path.parent.name.endswith("r002"))
+                for row in rows:
+                    if row["kind"] == "received" and loss:
+                        row["drain_packets"] -= 1
+                        row["drain_bytes"] -= size
+                if rate and size == 107:
+                    case["counters"] = []
+            if size == 8064 and not rate:
+                counters[0]["stable_gbps_samples"]["rx_bytes_phy"] = [97.0, 98.0, 99.0]
+                counters[1]["stable_gbps_samples"]["tx_bytes_phy"] = [98.0, 99.0, 100.0]
         if "--workload" in args:
             window = int(value("--workload-window-packets"))
             length = int(value("--workload-fft-len"))
-            result["settings"] = {"workload": {"kind": value("--workload"), "window_packets": window,
-                                               "fft_len": length}}
+            result.setdefault("settings", {})["workload"] = {
+                "kind": value("--workload"), "window_packets": window, "fft_len": length,
+            }
             for row in rows:
                 if row["kind"] == "received":
                     windows, partial = divmod(row["packets"], window)
@@ -122,6 +160,340 @@ def launcher(tmp_path, monkeypatch):
 def harness_args(launcher, output):
     return ["--perftest", str(launcher), "--output-dir", str(output),
             "--tx-port", "enp1s0f0", "--rx-port", "0000:01:00.1", "--engine", "ibverbs"]
+
+
+def recipe_args(tmp_path, launcher, cases, *, defaults="", output="suite", bind_ports=True):
+    recipe = tmp_path / "recipe.yaml"
+    ports = "  tx_port: enp1s0f0\n  rx_port: 0000:01:00.1\n" if bind_ports else ""
+    recipe.write_text(dedent("""\
+        schema: 1
+        title: Cabled results
+        platform: Test platform
+        defaults:
+        """) + ports + defaults + "cases:\n" + dedent(cases), encoding="utf-8")
+    return (recipe, tmp_path / output,
+            ["--recipe", str(recipe), "--output-dir", str(tmp_path / output), "--perftest", str(launcher)])
+
+
+def test_recipe_validates_all_cases_without_writing_output(launcher, tmp_path, monkeypatch, capsys):
+    fake, trace = launcher
+    monkeypatch.setattr(harness, "detect_memory", lambda: harness.MemoryChoice("host_pinned", 0, "test"))
+    _, output, args = recipe_args(tmp_path, fake, """
+        - id: first
+          title: First
+          options:
+            packet_size: [65, 66]
+        - id: second
+          title: Second
+          options:
+            engine: dpdk
+            packet_size: 64
+        """, defaults="  engine: ibverbs\n  packet_size: [1024]\n")
+    assert harness.main([*args, "--dry-run"]) == 1
+    assert not output.exists()
+    calls = [json.loads(line) for line in trace.read_text(encoding="utf-8").splitlines()]
+    assert [(option_values(call, "--engine"), option_values(call, "--packet-size")) for call in calls] == [
+        (["ibverbs"], ["65"]), (["ibverbs"], ["66"]), (["dpdk"], ["64"]),
+    ]
+    assert all("--dry-run" in call and "--json" not in call for call in calls)
+    captured = capsys.readouterr()
+    assert "# Recipe case first" in captured.out
+    assert "# Recipe case second" in captured.out
+
+
+def test_recipe_setup_resolves_bindings_and_saves_local_snapshot(launcher, tmp_path, monkeypatch):
+    fake, _ = launcher
+    monkeypatch.setattr(harness, "detect_memory", lambda: harness.MemoryChoice("host_pinned", 0, "test"))
+    _, output, args = recipe_args(tmp_path, fake, """
+        - id: raw-test
+          title: Raw test
+          options:
+            tx_port: recipe-tx
+            master_core: 5
+        """, defaults="  engine: ibverbs\n  master_core: 4\n")
+    setup = tmp_path / "local.yaml"
+    setup.write_text(dedent("""\
+        defaults:
+          tx_port: setup-tx
+          master_core: 6
+        raw:
+          tx_port: enp1s0f0
+          master_core: 7
+          app_cores: "1,2"
+        ip:
+          tx_netns: sender
+        cases:
+          raw-test:
+            master_core: 9
+        """), encoding="utf-8")
+    assert harness.main([*args, "--setup", str(setup)]) == 0
+    assert (output / "setup.yaml").read_bytes() == setup.read_bytes()
+    manifest = json.loads((output / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["setup"] == {"source_path": str(setup.resolve()), "snapshot": "setup.yaml",
+                                 "sha256": hashlib.sha256(setup.read_bytes()).hexdigest()}
+    case, = manifest["cases"]
+    assert case["options"]["tx_port"] == "recipe-tx"
+    assert case["options"]["master_core"] == 5
+    assert case["effective_options"]["tx_port"] == "enp1s0f0"
+    assert case["effective_options"]["rx_port"] == "0000:01:00.1"
+    assert case["effective_options"]["master_core"] == 9
+    assert case["effective_options"]["app_cores"] == "1,2"
+    assert case["effective_options"]["tx_netns"] is None
+    plan = json.loads((output / "raw-test" / "plan.json").read_text(encoding="utf-8"))
+    attempt, = plan["attempts"]
+    assert option_values(attempt["perftest_argv"], "--master-core") == ["9"]
+    assert option_values(attempt["perftest_argv"], "--app-cores") == ["1,2"]
+
+
+@pytest.mark.parametrize(("setup_text", "diagnostic", "exit_code"), [
+    (None, "--tx-port, --rx-port", 2),
+    ("raw: {tx_port: named-port}", "--rx-port", 2),
+    ("raw: {seconds: 5}", "setup raw has unknown fields: seconds", 1),
+    ("defaults: {tx_port: [a, b]}", "setup defaults.tx_port must be a nonempty string", 1),
+    ("ip: {rx_netns: sender, rx_netns: receiver}", "duplicate key 'rx_netns'", 1),
+    ("cases: {typo: {master_core: 2}}", "setup cases has unknown fields: typo", 1),
+])
+def test_recipe_setup_rejects_missing_or_invalid_bindings(tmp_path, capsys, setup_text, diagnostic, exit_code):
+    _, output, args = recipe_args(tmp_path, tmp_path / "absent", """
+        - id: raw-test
+          title: Raw test
+          options: {engine: ibverbs}
+        """, defaults="  repeats: 1\n", bind_ports=False)
+    if setup_text is not None:
+        setup = tmp_path / "local.yaml"
+        setup.write_text(setup_text, encoding="utf-8")
+        args += ["--setup", str(setup)]
+    if exit_code == 2:
+        with pytest.raises(SystemExit) as exc:
+            harness.main([*args, "--dry-run"])
+        assert exc.value.code == 2
+    else:
+        assert harness.main([*args, "--dry-run"]) == 1
+    assert diagnostic in capsys.readouterr().err
+    assert not output.exists()
+
+
+def test_recipe_bundle_uses_native_attempts_and_can_render_offline(launcher, tmp_path, monkeypatch, capsys):
+    fake, _ = launcher
+    monkeypatch.setattr(harness, "detect_memory", lambda: harness.MemoryChoice("host_pinned", 0, "test"))
+    recipe, output, args = recipe_args(tmp_path, fake, """
+        - id: paced
+          title: Paced sweep
+          options:
+            packet_size: [64]
+            pacing_gbps: [0, 10, 11, 12]
+            repeats: 2
+        - id: failed
+          title: Failed attempt
+          options:
+            packet_size: 66
+        - id: unpaced
+          title: Unpaced count accounting
+          options:
+            packet_size: 73
+            repeats: 3
+        """, defaults="  engine: ibverbs\n")
+    assert harness.main([*args, "--source-revision", "example source"]) == 1
+    manifest = json.loads((output / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["platform"] == "Test platform"
+    assert manifest["provenance"]["source_revision"] == "example source"
+    assert manifest["status"] == "failed"
+    assert [(case["id"], case["status"], case["planned_attempts"]) for case in manifest["cases"]] == [
+        ("paced", "completed", 8), ("failed", "failed", 1), ("unpaced", "completed", 3),
+    ]
+    assert manifest["cases"][0]["options"]["engine"] == "ibverbs"
+    assert manifest["cases"][0]["effective_options"]["batch_size"] == harness.perftest.BW_DEFAULT_BATCH_SIZE
+    assert (output / "recipe.yaml").read_bytes() == recipe.read_bytes()
+    assert manifest["recipe"]["sha256"] == hashlib.sha256(recipe.read_bytes()).hexdigest()
+    report = (output / "report.md").read_text(encoding="utf-8")
+    assert "Source revision example source" in report
+    assert "TX port MTU 1500" in report
+    assert "setup" not in manifest
+    assert not (output / "setup.yaml").exists()
+    assert "enp1s0f0" not in report and "0000:01:00.0" not in report
+    assert "**Native no-drop verdict.**" in report
+    assert "| 64 | 11 | 11 |" in report
+    assert "| ibverbs | 66 | 0 / 1 | — | — | — | — | 0 / 1 | 0 / 1 | 1 run failed |" in report
+    assert "300 / 255 + 45 | 2 / 3 | 1 / 3" in report
+    assert "200 / 170 + 30" in report
+    fake.unlink()
+    recipe.unlink()
+    capsys.readouterr()
+    assert harness.main(["--render-report", str(output)]) == 0
+    assert capsys.readouterr().out == report
+
+
+def test_recipe_rejects_unbound_or_missing_no_drop_evidence(launcher, tmp_path, monkeypatch, capsys):
+    fake, _ = launcher
+    monkeypatch.setattr(harness, "detect_memory", lambda: harness.MemoryChoice("host_pinned", 0, "test"))
+    _, output, args = recipe_args(tmp_path, fake, """
+        - id: paced
+          title: Paced sweep
+          options:
+            seconds: 10
+            packet_size: 64
+            pacing_gbps: [5, 11]
+            repeats: 2
+        - id: other
+          title: Other pacing settings
+          options:
+            seconds: 9
+            packet_size: 64
+            pacing_gbps: 11
+        """, defaults="  engine: ibverbs\n")
+    assert harness.main(args) == 0
+    winner = "ibverbs-64B-11Gbps-r001/attempt.json"
+    path = output / "paced" / winner
+    original = path.read_bytes()
+    report = (output / "report.md").read_text(encoding="utf-8")
+    assert "\n| 64 | 11 | 11 |\n" in report.split("## Other pacing settings", 1)[0]
+
+    # Same engine, size, queue count, repeat and pacing rate, but a different command and case path.
+    swapped = (output / "other" / winner).read_bytes()
+    for evidence, expected_status in ((swapped, "evidence mismatch"), (b"{", "evidence unavailable"),
+                                      (None, "evidence unavailable")):
+        if evidence is None:
+            path.unlink()
+        else:
+            path.write_bytes(evidence)
+        capsys.readouterr()
+        assert harness.main(["--render-report", str(output)]) == 0
+        rendered = capsys.readouterr().out.split("## Other pacing settings", 1)[0]
+        assert f"1 {expected_status}" in rendered
+        assert "| 64 | Evidence mismatch | — |" in rendered
+        assert "| ibverbs | 64 | 5 | 5 | 2 / 2 |" in rendered
+        assert "\n| 64 | 11 | 11 |\n" not in rendered
+
+    # A stale native verdict cannot substitute for missing measured PHY rates either.
+    row = json.loads(original)
+    row["tx_phy_median_gbps"] = None
+    path.write_text(json.dumps(row), encoding="utf-8")
+    assert harness.main(["--render-report", str(output)]) == 0
+    assert "| 64 | Evidence mismatch | — |" in capsys.readouterr().out
+
+
+def test_recipe_interrupt_retains_future_plans(launcher, tmp_path, monkeypatch):
+    fake, _ = launcher
+    monkeypatch.setattr(harness, "detect_memory", lambda: harness.MemoryChoice("host_pinned", 0, "test"))
+    _, output, args = recipe_args(tmp_path, fake, """
+        - id: first
+          title: First
+          options:
+            packet_size: 64
+            pacing_gbps: [5, 11, 15]
+            repeats: 2
+        - id: later
+          title: Later
+          options:
+            packet_size: 1024
+        """, defaults="  engine: ibverbs\n")
+
+    run_logged = harness.run_logged
+
+    def interrupt(argv, stdout, stderr):
+        if stderr.parent.name.endswith("11Gbps-r002"):
+            raise KeyboardInterrupt
+        return run_logged(argv, stdout, stderr)
+
+    monkeypatch.setattr(harness, "run_logged", interrupt)
+    assert harness.main(args) == 130
+    manifest = json.loads((output / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["status"] == "interrupted"
+    assert [case["status"] for case in manifest["cases"]] == ["interrupted", "pending"]
+    assert (output / "later" / "plan.json").is_file()
+    report = (output / "report.md").read_text(encoding="utf-8")
+    assert "1 interrupted" in report
+    assert "| ibverbs | 64 | 15 | 15 | 0 / 2 |" in report
+    assert "**Native no-drop verdict (interrupted).**" in report
+    assert "| 64 | 5 | 5 |" in report
+    assert "| ibverbs | 1024 | 0 / 1 | — | — | — | — | 0 / 1 | 0 / 1 | 1 not run |" in report
+
+
+@pytest.mark.parametrize(("cases", "defaults", "message", "exit_code"), [
+    ("- {id: bad, title: Bad, options: {engine: ibverbs, engine: dpdk}}\n", "",
+     "duplicate key 'engine'", 1),
+    ("- {id: same, title: First, options: {}}\n- {id: same, title: Second, options: {}}\n", "",
+     "duplicate recipe case id", 1),
+    ("- {id: ../escape, title: Bad, options: {}}\n", "", "safe lowercase slug", 1),
+    ("- {id: com1, title: Bad, options: {}}\n", "", "safe lowercase slug", 1),
+    ("- {id: bad, title: Bad, options: {queues: true}}\n", "", "list of scalars", 1),
+    ("- {id: bad, title: Bad, options: {packet_size: []}}\n", "", "list of scalars", 1),
+    ("- {id: bad, title: Bad, options: {output_dir: elsewhere}}\n", "", "runtime-only recipe option", 2),
+    ("- {id: bad, title: Bad, options: {seconds: [2, 10]}}\n", "", "requires a single value", 2),
+    ("- {id: bad, title: Bad, options: {adaptive_no_drop: 'true'}}\n", "", "requires a boolean", 2),
+    ("- {id: bad, title: Bad, options: {adaptive_no_drop: 1}}\n", "", "requires a boolean", 2),
+    ("- {id: bad, title: Bad, options: {seconds: 10}}\n", "  seconds: [2, 10]\n",
+     "requires a single value", 2),
+])
+def test_recipe_rejects_invalid_inputs(tmp_path, capsys, cases, defaults, message, exit_code):
+    _, output, args = recipe_args(tmp_path, tmp_path / "absent", cases, defaults=defaults)
+    if exit_code == 2:
+        with pytest.raises(SystemExit) as exc:
+            harness.main(args)
+        assert exc.value.code == 2
+    else:
+        assert harness.main(args) == 1
+    assert message in capsys.readouterr().err
+    assert not output.exists()
+
+
+def test_recipe_reports_paired_ip_latency(ip_peers, tmp_path, monkeypatch, capsys):
+    fake, _ = ip_peers
+    monkeypatch.setattr(harness.benchmark_recipe.socket, "gethostname", lambda: "private-host")
+    monkeypatch.setattr(harness, "system_model", lambda: "Test system model")
+    _, output, args = recipe_args(tmp_path, fake, """
+        - id: tcp-latency
+          title: TCP latency
+          options:
+            test: lat
+            transport: tcp
+            message_size: [64, 67]
+            samples: 5
+        """, defaults="  repeats: 1\n", bind_ports=False)
+    setup = tmp_path / "local.yaml"
+    setup.write_text(dedent("""\
+        defaults:
+          master_core: 6
+        ip:
+          tx_port: eth0
+          rx_port: eth0
+          tx_netns: sender
+          rx_netns: receiver
+          tx_address: 192.0.2.1
+          rx_address: 192.0.2.2
+        cases:
+          tcp-latency:
+            rx_app_cores: 8
+        """), encoding="utf-8")
+    assert harness.main([*args, "--setup", str(setup)]) == 1
+    manifest_file = output / "manifest.json"
+    manifest = json.loads(manifest_file.read_text(encoding="utf-8"))
+    assert manifest["provenance"]["hostname"] == "private-host"
+    assert manifest["cases"][0]["effective_options"]["master_core"] == 6
+    assert manifest["cases"][0]["effective_options"]["tx_address"] == "192.0.2.1"
+    assert manifest["cases"][0]["effective_options"]["rx_app_cores"] == "8"
+    report = (output / "report.md").read_text(encoding="utf-8")
+    assert "TX port MTU 1500" in report
+    assert "System model Test system model" in report
+    for detail in ("private-host", "eth0", "0000:01:00.1", "192.0.2.1", "sender",
+                   "master core", "rx app cores", "local.yaml", "setup.yaml"):
+        assert detail not in report
+    assert "| tcp | 64 | 1 / 1 | — |" in report
+    assert "| tcp | 67 | 0 / 1 | 1 report invalid |" in report
+    assert report.count(r"application\_rtt") == 1
+    assert "client-&gt;server" in report
+    assert "Median (ns)" in report
+    assert "wire path as unverified by directional PHY evidence" in report
+
+    manifest["cases"][0]["error"] = "could not bind private network endpoint"
+    manifest_file.write_text(json.dumps(manifest), encoding="utf-8")
+    plan_file = output / "tcp-latency" / "plan.json"
+    plan = json.loads(plan_file.read_text(encoding="utf-8"))
+    plan["ports"]["tx"]["error"] = "failed to verify private address"
+    plan_file.write_text(json.dumps(plan), encoding="utf-8")
+    capsys.readouterr()
+    assert harness.main(["--render-report", str(output)]) == 0
+    assert capsys.readouterr().out == report
 
 
 def option_values(command, option):
@@ -180,6 +552,7 @@ def test_dry_run_validates_each_matrix_cell_without_creating_output(launcher, tm
     for call in calls:
         assert call[:7] == ["bw", "--transport", "raw", "--topology", "same-host", "--role", "local"]
         assert "--dry-run" in call and "--json" not in call
+        assert "--pacing-gbps" not in call
         assert "--samples" not in call and "--samples-csv" not in call
         assert option_values(call, "--client-interface") == ["enp1s0f0"]
         assert option_values(call, "--server-interface") == ["0000:01:00.1"]
@@ -197,6 +570,388 @@ def test_dry_run_validates_each_matrix_cell_without_creating_output(launcher, tm
     assert '"perftest_argv"' in captured.out
     assert 'daqiri: {"cfg": {"engine": "dpdk"' in captured.out
     assert "checking native configuration" in captured.err
+
+
+def test_pacing_dry_run_expands_sizes_rates_and_repeats(launcher, tmp_path, monkeypatch, capsys):
+    fake, trace = launcher
+    output = tmp_path / "pacing-results"
+    monkeypatch.setattr(harness, "detect_memory", lambda: harness.MemoryChoice("host_pinned", 0, "Spark"))
+    args = harness_args(fake, output) + [
+        "--packet-size", "64", "--packet-size", "1024", "--queues", "2", "--repeats", "2",
+        "--pacing-gbps", "0", "--pacing-gbps", "15", "--dry-run",
+    ]
+    assert harness.main(args) == 0
+    assert not output.exists()
+    plan, _ = json.JSONDecoder().raw_decode(capsys.readouterr().out)
+    assert plan["offered_load"] == "pacing_sweep"
+    assert plan["pacing_gbps"] == [0, 15]
+    expected = [(size, rate, repeat) for size in (64, 1024) for rate in (0, 15) for repeat in (1, 2)]
+    calls = [json.loads(line) for line in trace.read_text().splitlines()]
+    assert len(calls) == len(plan["attempts"]) == len(expected)
+    for (size, rate, repeat), attempt, call in zip(expected, plan["attempts"], calls):
+        assert attempt["attempt"] == f"ibverbs-{size}B-{rate}Gbps-r{repeat:03}"
+        assert attempt["requested_pacing_gbps"] == rate
+        assert attempt["requested_aggregate_pacing_gbps"] == 2 * rate
+        assert option_values(call, "--packet-size") == [str(size)]
+        for argv in (call, attempt["perftest_argv"]):
+            assert option_values(argv, "--pacing-gbps") == [str(rate)]
+        assert "--dry-run" in call
+
+
+@pytest.mark.parametrize(("engine", "options", "diagnostic"), [
+    (["--engine", "ibverbs"], ["--pacing-gbps", "-1"], "expected a whole Gbps value"),
+    (["--engine", "ibverbs"], ["--pacing-gbps", "4295"], "expected a whole Gbps value"),
+    (["--engine", "ibverbs"], ["--pacing-gbps", "1.5"], "expected a whole Gbps value"),
+    (["--engine", "ibverbs"], ["--pacing-gbps", "0", "--pacing-gbps", "0"], "selections must be distinct"),
+    (["--engine", "ibverbs"], ["--test", "lat", "--pacing-gbps", "0"], "requires raw ibverbs bandwidth"),
+    (["--engine", "dpdk"], ["--pacing-gbps", "1"], "requires raw ibverbs bandwidth"),
+    (["--engine", "ibverbs", "--engine", "dpdk"], ["--pacing-gbps", "1"], "requires raw ibverbs bandwidth"),
+    (["--transport", "roce"], ["--pacing-gbps", "1"], "requires raw ibverbs bandwidth"),
+    (["--engine", "ibverbs"], ["--adaptive-no-drop", "--pacing-gbps", "0"], "not allowed with argument"),
+    (["--engine", "ibverbs"], ["--test", "lat", "--adaptive-no-drop"], "requires raw ibverbs bandwidth"),
+    (["--engine", "dpdk"], ["--adaptive-no-drop"], "requires raw ibverbs bandwidth"),
+    (["--engine", "ibverbs", "--engine", "dpdk"], ["--adaptive-no-drop"], "requires raw ibverbs bandwidth"),
+    (["--transport", "roce"], ["--adaptive-no-drop"], "requires raw ibverbs bandwidth"),
+    (["--transport", "udp", "--transport", "tcp"], ["--adaptive-no-drop"], "UDP bandwidth exclusively"),
+    (["--transport", "udp"], ["--test", "lat", "--adaptive-no-drop"], "UDP bandwidth exclusively"),
+    (["--transport", "udp"], ["--pacing-gbps", "1"], "requires raw ibverbs bandwidth exclusively"),
+])
+def test_pacing_sweep_rejects_invalid_arguments(engine, options, diagnostic, capsys):
+    with pytest.raises(SystemExit) as exc:
+        harness.parse_args(harness_args("perftest", "results")[:-2] + engine + options)
+    assert exc.value.code == 2
+    assert diagnostic in capsys.readouterr().err
+
+
+def test_pacing_sweep_selects_only_rates_passing_all_repeats(launcher, tmp_path, monkeypatch):
+    fake, _ = launcher
+    output = tmp_path / "pacing-results"
+    monkeypatch.setattr(harness, "detect_memory", lambda: harness.MemoryChoice("host_pinned", 0, "Spark"))
+    base = harness_args(fake, output) + ["--queues", "2", "--repeats", "2"]
+    rates = ["--pacing-gbps", "0", "--pacing-gbps", "5", "--pacing-gbps", "10", "--pacing-gbps", "12"]
+    assert harness.main(base + rates + ["--packet-size", "64", "--packet-size", "69"]) == 0
+    with (output / "summary.csv").open(newline="") as stream:
+        rows = {row["attempt"]: row for row in csv.DictReader(stream)}
+    assert all(row["status"] == "completed" for row in rows.values())
+    assert rows["ibverbs-64B-0Gbps-r001"]["rate_status"] == "unpaced"
+    success = rows["ibverbs-64B-5Gbps-r002"]
+    assert success["requested_pacing_gbps"] == "5"
+    assert success["requested_aggregate_pacing_gbps"] == "10"
+    assert float(success["tx_phy_median_gbps"]) == 10
+    assert success["loss_status"] == "loss_free"
+    assert success["wire_evidence"] == "directional_phy_samples"
+    assert rows["ibverbs-64B-10Gbps-r001"]["loss_status"] == "loss_free"
+    loss = rows["ibverbs-64B-10Gbps-r002"]
+    assert loss["loss_reasons"] == "packet_loss"
+    assert loss["loss_status"] == "not_loss_free" and loss["rate_status"] == "reached"
+    low = rows["ibverbs-64B-12Gbps-r001"]
+    assert low["loss_status"] == "loss_free" and low["rate_status"] == "under_target"
+    missing = rows["ibverbs-69B-5Gbps-r001"]
+    assert missing["loss_status"] == "loss_free" and missing["rate_status"] == "missing_tx_phy_rate"
+    assert missing["wire_evidence"] == "unverified"
+    summary = json.loads((output / "no-drop-summary.json").read_text())
+    assert summary["queues"] == 2 and summary["pacing_target_fraction"] == 0.98
+    assert summary["interrupted"] is False
+    assert summary["frame_sizes"] == [
+        {"packet_size": 64, "highest_no_drop_pacing_gbps": 5, "highest_no_drop_aggregate_pacing_gbps": 10},
+        {"packet_size": 69, "highest_no_drop_pacing_gbps": None, "highest_no_drop_aggregate_pacing_gbps": None},
+    ]
+    metadata = json.loads((output / "ibverbs-64B-5Gbps-r002/attempt.json").read_text())
+    assert metadata["requested_pacing_gbps"] == 5 and metadata["rate_status"] == "reached"
+
+
+def test_pacing_sweep_excludes_failed_and_invalid_attempts(launcher, tmp_path, monkeypatch):
+    fake, _ = launcher
+    output = tmp_path / "failure-results"
+    monkeypatch.setattr(harness, "detect_memory", lambda: harness.MemoryChoice("host_pinned", 0, "Spark"))
+    args = harness_args(fake, output) + [
+        "--packet-size", "65", "--packet-size", "66", "--packet-size", "72", "--pacing-gbps", "5",
+    ]
+    assert harness.main(args) == 1
+    with (output / "summary.csv").open(newline="") as stream:
+        validation, failed_run, invalid_report = list(csv.DictReader(stream))
+    assert validation["status"] == "validation_failed"
+    assert failed_run["status"] == "run_failed" and failed_run["loss_status"] == ""
+    assert invalid_report["status"] == "report_invalid"
+    assert "requested pacing rate" in invalid_report["error"]
+    summary = json.loads((output / "no-drop-summary.json").read_text())
+    assert [entry["packet_size"] for entry in summary["frame_sizes"]] == [65, 66, 72]
+    assert all(entry["highest_no_drop_pacing_gbps"] is None for entry in summary["frame_sizes"])
+
+
+def test_pacing_sweep_marks_interrupted_summary(launcher, tmp_path, monkeypatch):
+    fake, _ = launcher
+    output = tmp_path / "interrupted-results"
+    monkeypatch.setattr(harness, "detect_memory", lambda: harness.MemoryChoice("host_pinned", 0, "Spark"))
+    run_attempt = harness.run_attempt
+
+    def interrupt_attempt(attempt, *args):
+        if attempt["requested_pacing_gbps"] == 10 and attempt["repetition"] == 2:
+            return {"attempt": attempt["attempt"], "status": "interrupted", "error": "interrupted"}
+        return run_attempt(attempt, *args)
+
+    monkeypatch.setattr(harness, "run_attempt", interrupt_attempt)
+    args = harness_args(fake, output) + ["--packet-size", "64", "--pacing-gbps", "5", "--pacing-gbps", "10",
+                                        "--pacing-gbps", "15", "--repeats", "2"]
+    assert harness.main(args) == 130
+    summary = json.loads((output / "no-drop-summary.json").read_text())
+    assert summary["interrupted"] is True
+    assert summary["frame_sizes"][0]["highest_no_drop_pacing_gbps"] == 5
+    assert not (output / "ibverbs-64B-15Gbps-r001").exists()
+
+
+def test_adaptive_dry_run_validates_baselines_and_one_example_per_size(launcher, tmp_path, monkeypatch, capsys):
+    fake, trace = launcher
+    output = tmp_path / "adaptive-dry-run"
+    monkeypatch.setattr(harness, "detect_memory", lambda: harness.MemoryChoice("host_pinned", 0, "Spark"))
+    args = harness_args(fake, output) + ["--adaptive-no-drop", "--packet-size", "106", "--packet-size", "8064",
+                                       "--repeats", "2", "--seconds", "30"]
+    assert harness.main(args + ["--dry-run"]) == 0
+    assert not output.exists()
+    plan, _ = json.JSONDecoder().raw_decode(capsys.readouterr().out)
+    assert plan["offered_load"] == "adaptive_no_drop"
+    assert plan["dry_run_pacing_example_gbps"] == 1
+    assert "runtime" in plan["dry_run_note"]
+    assert [attempt["requested_pacing_gbps"] for attempt in plan["attempts"]] == [0, 0, 0, 0, 1, 1]
+    assert all(attempt["requested_measurement_seconds"] == 30 and attempt["requested_warmup_seconds"] == 2
+               for attempt in plan["attempts"])
+    calls = [json.loads(line) for line in trace.read_text().splitlines()]
+    assert len(calls) == 6
+    assert all("--dry-run" in call and option_values(call, "--seconds") == ["30"] for call in calls)
+
+
+def test_adaptive_recipe_confirms_highest_rate_and_skips_clean_frame(launcher, tmp_path, monkeypatch, capsys):
+    fake, _ = launcher
+    monkeypatch.setattr(harness, "detect_memory", lambda: harness.MemoryChoice("host_pinned", 0, "Spark"))
+    for name in ("enp1s0f0", "enp1s0f1"):
+        (harness.SYSFS / "class/net" / name / "mtu").write_text("9000")
+    (harness.SYSFS / "class/net/enp1s0f0/speed").write_text("50000")
+    _, output, args = recipe_args(tmp_path, fake, """
+        - id: adaptive
+          title: Adaptive raw bandwidth
+          options:
+            adaptive_no_drop: true
+            packet_size: [106, 8064]
+            seconds: 30
+            queues: 2
+            repeats: 2
+        """, defaults="  engine: ibverbs\n")
+    case_dir = output / "adaptive"
+    run_attempt = harness.run_attempt
+
+    def require_persisted_plan(attempt, *args):
+        plan = json.loads((case_dir / "plan.json").read_text(encoding="utf-8"))
+        assert attempt in plan["attempts"]
+        assert option_values(attempt["perftest_argv"], "--seconds") == ["30"]
+        return run_attempt(attempt, *args)
+
+    monkeypatch.setattr(harness, "run_attempt", require_persisted_plan)
+    assert harness.main(args) == 0
+    plan = json.loads((case_dir / "plan.json").read_text(encoding="utf-8"))
+    assert plan["adaptive_no_drop"] == {"repeats": 2, "tx_link_speed_mbps": 50_000}
+    with (case_dir / "summary.csv").open(newline="") as stream:
+        rows = list(csv.DictReader(stream))
+    assert [row["attempt"] for row in rows] == [attempt["attempt"] for attempt in plan["attempts"]]
+    assert [int(row["requested_pacing_gbps"]) for row in rows if row["packet_size"] == "8064"] == [0, 0]
+    small = [row for row in rows if row["packet_size"] == "106"]
+    assert [int(row["requested_pacing_gbps"]) for row in small[:7]] == [0, 0, 20, 10, 15, 12, 11]
+    assert small[7]["loss_reasons"] == "packet_loss" and small[7]["repetition"] == "2"
+    under_target = small[5]
+    assert under_target["rate_status"] == "under_target"
+    assert under_target["loss_reasons"] == "packet_loss"
+    verdict = json.loads((case_dir / "no-drop-summary.json").read_text(encoding="utf-8"))
+    assert verdict["mode"] == "adaptive_no_drop" and not verdict["interrupted"]
+    assert verdict["frame_sizes"] == [
+        {"packet_size": 106, "unpaced_outcome": "packet_loss", "unpaced_tx_phy_median_gbps": 40.0,
+         "unpaced_rx_phy_median_gbps": 40.0, "highest_verified_pacing_gbps": 9,
+         "highest_verified_aggregate_pacing_gbps": 18, "highest_verified_rx_phy_median_gbps": 18.0},
+        {"packet_size": 8064, "unpaced_outcome": "loss_free", "unpaced_tx_phy_median_gbps": 99.0,
+         "unpaced_rx_phy_median_gbps": 98.0, "highest_verified_pacing_gbps": None,
+         "highest_verified_aggregate_pacing_gbps": None, "highest_verified_rx_phy_median_gbps": None},
+    ]
+    manifest = json.loads((output / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["cases"][0]["planned_attempts"] == len(rows)
+    report = (output / "report.md").read_text(encoding="utf-8")
+    assert "| 106 | packet loss | 40.000 | 9 | 18 | 18.000 |" in report
+    assert "| 8064 | loss free | 98.000 | — | — | — |" in report
+    assert "0 / 2 | 1 under target" in report
+    assert harness.main(["--render-report", str(output)]) == 0
+    assert capsys.readouterr().out == report
+    native_report = case_dir / "ibverbs-106B-9Gbps-r001" / "perftest.json"
+    original_report = native_report.read_bytes()
+    altered_report = json.loads(original_report)
+    altered_report["cases"][0]["counters"][0]["stable_gbps_samples"]["rx_bytes_phy"] = [17.0] * 3
+    native_report.unlink()
+    for status in ("unavailable", "mismatch"):
+        if status == "mismatch":
+            native_report.write_text(json.dumps(altered_report), encoding="utf-8")
+        assert harness.main(["--render-report", str(output)]) == 0
+        rendered = capsys.readouterr().out
+        assert f"1 evidence {status}" in rendered
+        assert "summary does not match the saved attempt evidence" in rendered
+        assert "| 106 | packet loss |" not in rendered
+    native_report.write_bytes(original_report)
+
+    # Even byte-for-byte identical evidence cannot satisfy the same saved attempt twice.
+    plan["attempts"].append(plan["attempts"][0])
+    (case_dir / "plan.json").write_text(harness.json_text(plan), encoding="utf-8")
+    assert harness.main(["--render-report", str(output)]) == 1
+    assert "duplicate attempt id" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(("field", "diagnostic"), [
+    ("seconds", "requested seconds"),
+    ("warmup_seconds", "requested warmup_seconds"),
+    ("measurement", "lane measurement duration"),
+])
+def test_adaptive_rejects_incorrect_native_duration(launcher, tmp_path, monkeypatch, field, diagnostic):
+    fake, _ = launcher
+    output = tmp_path / "adaptive-duration"
+    monkeypatch.setattr(harness, "detect_memory", lambda: harness.MemoryChoice("host_pinned", 0, "Spark"))
+    run_logged = harness.run_logged
+
+    def stale_report(argv, stdout, stderr):
+        code = run_logged(argv, stdout, stderr)
+        if "--json" in argv:
+            path = Path(option_values(argv, "--json")[0])
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if field == "measurement":
+                for lane in data["cases"][0]["measurements"]:
+                    lane["seconds"] = 1.0
+            else:
+                data["settings"][field] = 1
+            path.write_text(json.dumps(data), encoding="utf-8")
+        return code
+
+    monkeypatch.setattr(harness, "run_logged", stale_report)
+    args = harness_args(fake, output) + ["--adaptive-no-drop", "--packet-size", "64", "--seconds", "30"]
+    assert harness.main(args) == 1
+    plan = json.loads((output / "plan.json").read_text(encoding="utf-8"))
+    attempt, = plan["attempts"]
+    assert attempt["requested_measurement_seconds"] == 30
+    assert attempt["requested_warmup_seconds"] == 2
+    evidence = json.loads((output / attempt["attempt"] / "attempt.json").read_text(encoding="utf-8"))
+    assert evidence["status"] == "report_invalid"
+    assert diagnostic in evidence["error"]
+
+
+def test_adaptive_baseline_requires_distinct_repeats_and_excludes_damaged_phy_evidence():
+    one = {"status": "completed", "repetition": 1, "requested_pacing_gbps": 0, "rate_status": "unpaced",
+           "loss_status": "loss_free", "loss_reasons": "", "wire_evidence": "directional_phy_samples",
+           "validation_exit_code": 0, "perftest_exit_code": 0, "tx_packets": 100, "rx_packets": 98,
+           "rx_drain_packets": 2, "tx_errors": 0, "rx_errors": 0, "tx_phy_packets_delta": 110,
+           "rx_phy_packets_delta": 109, "tx_phy_samples": 3, "rx_phy_samples": 3,
+           "tx_phy_median_gbps": 100.0, "rx_phy_median_gbps": 99.0}
+    two = one | {"repetition": 2}
+    baseline = harness.benchmark_recipe.adaptive_baseline
+    assert baseline([one, two], 2, 0.98) == ("loss_free", [one, two])
+    assert baseline([one, one], 2, 0.98) == ("inconclusive", [])
+    assert baseline([one, two | {"repetition": 2.0}], 2, 0.98) == ("inconclusive", [])
+    assert baseline([one, two | {"loss_reasons": "packet_loss"}], 2, 0.98) == ("inconclusive", [one])
+    assert baseline([one, two | {"loss_status": "not_loss_free"}], 2, 0.98) == ("inconclusive", [one])
+    # A damaged attempt that mentions packet loss is excluded from the verdict and PHY medians.
+    damaged = {key: value for key, value in two.items() if key != "rx_phy_median_gbps"}
+    for attempt in (damaged, two | {"tx_phy_samples": 0}, two | {"rx_phy_packets_delta": 95},
+                    two | {"tx_phy_median_gbps": float("inf")}, two | {"perftest_exit_code": 1},
+                    two | {"requested_measurement_seconds": 30, "measurement_seconds": 1}):
+        attempt |= {"loss_status": "not_loss_free", "loss_reasons": "packet_loss"}
+        assert baseline([one, attempt], 2, 0.98) == ("inconclusive", [one])
+    under_target = one | {"requested_pacing_gbps": 120, "requested_aggregate_pacing_gbps": 120,
+                          "rate_status": "under_target"}
+    report = harness.benchmark_recipe.render_bandwidth({("ibverbs", 106, 120, 120): [under_target]}, "Frame bytes",
+                                                      raw=True, target_fraction=0.98, adaptive_repeats=2)
+    assert any(line.endswith("| 1 / 1 | 0 / 2 | 1 under target |") for line in report)
+
+
+@pytest.mark.parametrize(("link_speed_mbps", "probe_rate"), [(None, 20), (12_000, 12)])
+def test_adaptive_requires_wire_evidence_and_preserves_execution_failure(
+    launcher, tmp_path, monkeypatch, link_speed_mbps, probe_rate,
+):
+    fake, _ = launcher
+    output = tmp_path / "adaptive-inconclusive"
+    monkeypatch.setattr(harness, "detect_memory", lambda: harness.MemoryChoice("host_pinned", 0, "Spark"))
+    if link_speed_mbps is not None:
+        (harness.SYSFS / "class/net/enp1s0f0/speed").write_text(str(link_speed_mbps))
+    args = harness_args(fake, output) + ["--adaptive-no-drop", "--packet-size", "65", "--packet-size", "69",
+                                       "--packet-size", "107"]
+    assert harness.main(args) == 1
+    plan = json.loads((output / "plan.json").read_text(encoding="utf-8"))
+    assert plan["adaptive_no_drop"]["tx_link_speed_mbps"] == link_speed_mbps
+    assert [(a["packet_size"], a["requested_pacing_gbps"]) for a in plan["attempts"]] == [
+        (65, 0), (69, 0), (107, 0), (107, probe_rate),
+    ]
+    with (output / "summary.csv").open(newline="") as stream:
+        failed, missing_baseline, baseline, missing_probe = list(csv.DictReader(stream))
+    assert failed["status"] == "validation_failed"
+    assert baseline["loss_reasons"] == "packet_loss"
+    assert missing_probe["loss_reasons"] == "packet_loss" and missing_probe["wire_evidence"] == "unverified"
+    assert missing_baseline["wire_evidence"] == "unverified"
+    summary = json.loads((output / "no-drop-summary.json").read_text(encoding="utf-8"))
+    assert [row["unpaced_outcome"] for row in summary["frame_sizes"]] == ["inconclusive", "inconclusive", "packet_loss"]
+    assert all(row["highest_verified_pacing_gbps"] is None for row in summary["frame_sizes"])
+
+
+def test_adaptive_interrupt_preserves_next_confirmation_without_qualifying_probe(launcher, tmp_path, monkeypatch):
+    fake, _ = launcher
+    output = tmp_path / "adaptive-interrupted"
+    monkeypatch.setattr(harness, "detect_memory", lambda: harness.MemoryChoice("host_pinned", 0, "Spark"))
+    run_logged = harness.run_logged
+
+    def interrupt(argv, stdout, stderr):
+        if stderr.parent.name.endswith("10Gbps-r002"):
+            raise KeyboardInterrupt
+        return run_logged(argv, stdout, stderr)
+
+    monkeypatch.setattr(harness, "run_logged", interrupt)
+    args = harness_args(fake, output) + ["--adaptive-no-drop", "--packet-size", "106", "--repeats", "2"]
+    assert harness.main(args) == 130
+    plan = json.loads((output / "plan.json").read_text(encoding="utf-8"))
+    stopped = plan["attempts"][-1]
+    assert stopped["attempt"] == "ibverbs-106B-10Gbps-r002"
+    evidence = json.loads((output / stopped["attempt"] / "attempt.json").read_text(encoding="utf-8"))
+    assert evidence["status"] == "interrupted"
+    summary = json.loads((output / "no-drop-summary.json").read_text(encoding="utf-8"))
+    assert summary["interrupted"] and summary["frame_sizes"][0]["highest_verified_pacing_gbps"] is None
+
+
+@pytest.mark.parametrize(("changes", "loss_reasons", "deltas", "wire_evidence"), [
+    ({}, "", (500, 460), "directional_phy_samples"),
+    ({2: {"packets": 159}, 3: {"packets": 91}}, "excess_rx_packets|packet_loss",
+     (500, 460), "directional_phy_samples"),
+    ({2: {"errors": 1}}, "application_errors", (500, 460), "directional_phy_samples"),
+    ({2: {"packets": 0, "drain_packets": 180}}, "no_queue_traffic", (500, 460), "directional_phy_samples"),
+    ({}, "", (279, 460), "insufficient_directional_phy"),
+    ({}, "", (500, 250), "insufficient_directional_phy"),
+    ({}, "", (500, 0), "flat_or_incomplete_phy"),
+    ({}, "", (500, None), "unverified"),
+])
+def test_paced_measurements_require_per_queue_delivery_and_directional_wire_evidence(
+    changes, loss_reasons, deltas, wire_evidence,
+):
+    measurements = [
+        {"kind": kind, "queue": queue, "direction": "client->server", "seconds": 2,
+         "packets": packets, "drain_packets": drain, "errors": 0,
+         "drain_bytes": drain * 64, "bytes": packets * 64, "gbps": 5, "messages_per_second": packets / 2}
+        for kind, queue, packets, drain in (
+            ("submitted", 0, 100, 0), ("submitted", 1, 180, 0),
+            ("received", 1, 160, 20), ("received", 0, 90, 10),
+        )
+    ]
+    for index, patch in changes.items():
+        measurements[index].update(patch)
+    counters = [
+        {"endpoint_roles": [role], "phy_packet_delta": {f"{direction}_packets_phy": delta},
+         "stable_gbps_samples": {f"{direction}_bytes_phy": [9.8, 9.8, 9.8]}}
+        for direction, role, delta in zip(("tx", "rx"), ("client", "server"), deltas)
+    ]
+    case = {"measurements": measurements, "counters": counters,
+            "participants": [{"daqiri_version": "test-2026"}], "path": "example path"}
+    row = harness.summarize_measurements(case, {"queues": 2, "requested_aggregate_pacing_gbps": 10},
+                                         assess_pacing=True)
+    assert row["loss_reasons"] == loss_reasons
+    assert row["loss_status"] == ("not_loss_free" if loss_reasons else "loss_free")
+    assert row["wire_evidence"] == wire_evidence
+    assert row["rate_status"] == "reached"
 
 
 def test_receive_workload_is_forwarded_and_summarized(launcher, tmp_path, monkeypatch):
@@ -337,8 +1092,10 @@ def test_attempts_preserve_validation_traffic_failures_and_results(launcher, tmp
         args += ["--packet-size", str(size)]
     assert harness.main(args) == 1
     assert not (output / "latency.csv").exists()
+    assert not (output / "no-drop-summary.json").exists()
     with (output / "summary.csv").open(newline="") as stream:
         rows = list(csv.DictReader(stream))
+    assert tuple(rows[0]) == harness.SUMMARY_COLUMNS
     assert [row["status"] for row in rows] == [
         "completed", "validation_failed", "run_failed", "report_invalid",
         "report_invalid", "report_invalid", "report_invalid", "completed",
@@ -532,6 +1289,40 @@ def ip_args(launcher, output, *transports):
             "--rx-address", "192.0.2.2", *(flag for name in transports for flag in ("--transport", name))]
 
 
+def fake_adaptive_udp_results(argv, directory, role, size, participants):
+    rate = int(option_values(argv, "--pacing-gbps")[0])
+    seconds = int(option_values(argv, "--seconds")[0])
+    warmup = int(option_values(argv, "--warmup-seconds")[0])
+    queues = int(option_values(argv, "--queues")[0])
+    repeat = int(directory.name.rsplit("-r", 1)[1])
+    measurements = []
+    tx_rates = (13, 11) if rate == 0 else (13.5, 11.7) if rate == 12 else (rate,) * queues
+    loss = rate in (0, 11) or rate == 10 and repeat == 2
+    for queue, tx_rate in enumerate(tx_rates):
+        tx = round(tx_rate * seconds * 1e9 / (size * 8))
+        drain = 25
+        for kind, packets, drained in (("submitted", tx, 0), ("received", tx - drain - loss, drain)):
+            measurements.append(dict(kind=kind, queue=queue, direction="client->server", seconds=seconds,
+                                     packets=packets, bytes=packets * size, errors=0, drain_packets=drained,
+                                     drain_bytes=drained * size, gbps=packets * size * 8 / (seconds * 1e9),
+                                     messages_per_second=packets / seconds))
+    counters = [{"endpoint_roles": [peer], "phy_packet_delta": {f"{direction}_packets_phy": 150_000_000},
+                 "stable_gbps_samples": {f"{direction}_bytes_phy": [40, 40]}}
+                for peer, direction in (("server", "rx"), ("client", "tx"))]
+    settings = dict(transport="udp", test="bw", topology="same-host", bidirectional=False, queues=queues,
+                    udp_aligned_phase=True,
+                    seconds=seconds, warmup_seconds=warmup, requested_pacing_gbps=rate)
+    for peer in participants:
+        peer_role = peer["role"]
+        peer["configuration"] = harness.load_document(directory / peer_role / "configuration.yaml")
+        peer["window"] = {"start_ns": 1_000_000_000, "end_ns": (seconds + 1) * 10**9,
+                          "elapsed_ns": seconds * 10**9}
+    report = {"role": role, "engine": "socket", "settings": settings,
+              "cases": [dict(size=size, size_kind="message", measurements=measurements,
+                             path="wire path unverified", counters=counters, participants=participants)]}
+    (directory / role / "perftest.json").write_text(json.dumps(report), encoding="utf-8")
+
+
 @pytest.fixture
 def ip_peers(tmp_path, monkeypatch):
     launcher = tmp_path / "peer.py"
@@ -563,8 +1354,20 @@ def ip_peers(tmp_path, monkeypatch):
                     f"{int(option_values(argv, f'--{peer}-port')[0]) + queue}"
                     for direction, peer in (("local", local_role), ("remote", remote_role))}}
                     for queue in range(queues)]
+                config = {"role": role}
+                if "--pacing-gbps" in argv:
+                    rate = int(option_values(argv, "--pacing-gbps")[0])
+                    config.update(test="bw", transport=transport, size=size, bidirectional=False,
+                                  udp_aligned_phase=True,
+                                  seconds=int(option_values(argv, "--seconds")[0]),
+                                  warmup_seconds=int(option_values(argv, "--warmup-seconds")[0]),
+                                  lanes=[{"role": role, "queue": queue} for queue in range(queues)])
+                    if rate:
+                        config["udp_pacing_gbps"] = rate
                 (role_dir / "validation.stdout.log").write_text(
-                    f"daqiri: {json.dumps({'cfg': {'interfaces': interfaces}})}\nperftest:\n  role: {role}\n")
+                    f"daqiri: {json.dumps({'cfg': {'interfaces': interfaces}})}\nperftest:\n"
+                    + "".join(f"  {key}: {json.dumps(value) if not isinstance(value, str) else value}\n"
+                              for key, value in config.items()), encoding="utf-8")
                 continue
             if size == 65:
                 codes[role] = 7 if role == "client" else -15
@@ -573,6 +1376,9 @@ def ip_peers(tmp_path, monkeypatch):
                             for peer in ("server", "client")]
             if "lat" in argv:
                 fake_latency_results(argv, role, transport, size, participants)
+                continue
+            if "--pacing-gbps" in argv:
+                fake_adaptive_udp_results(argv, directory, role, size, participants)
                 continue
             measurements = [
                 {"kind": kind, "queue": 0, "direction": "client->server", "seconds": seconds,
@@ -602,6 +1408,128 @@ def ip_peers(tmp_path, monkeypatch):
     monkeypatch.setattr(harness, "read_ip_route", route)
     monkeypatch.setattr(harness, "run_ip_commands", run)
     return launcher, calls
+
+
+def test_udp_adaptive_recipe_requires_each_tx_queue_at_target_and_falls_back(ip_peers, tmp_path, monkeypatch, capsys):
+    launcher, calls = ip_peers
+    monkeypatch.setattr(harness, "link_speed_mbps", lambda netdev, namespace: 50_000)
+    _, output, args = recipe_args(tmp_path, launcher, """
+        - id: udp-adaptive
+          title: UDP adaptive bandwidth
+          options:
+            transport: udp
+            adaptive_no_drop: true
+            message_size: 1000
+            queues: 2
+            seconds: 30
+            repeats: 3
+            tx_port: eth0
+            rx_port: eth0
+            tx_netns: sender
+            rx_netns: receiver
+            tx_address: 192.0.2.1
+            rx_address: 192.0.2.2
+        """)
+    assert harness.main(args) == 0
+    case = output / "udp-adaptive"
+    plan = json.loads((case / "plan.json").read_text())
+    attempts = plan["attempts"]
+    rates = [(attempt["requested_pacing_gbps"], attempt["repetition"]) for attempt in attempts]
+    assert rates == [(0, 1), (0, 2), (0, 3), (12, 1), (6, 1), (9, 1), (10, 1), (11, 1),
+                     (10, 2), (9, 2), (9, 3)]
+    runs = [command for command in calls if len(command) == 2]
+    assert len(runs) == len(attempts)
+    files = set()
+    for attempt, run in zip(attempts, runs):
+        for role, argv in run.items():
+            assert option_values(argv, "--pacing-gbps") == [str(attempt["requested_pacing_gbps"])]
+            result_file, = option_values(argv, "--json")
+            assert Path(result_file) == case / attempt["attempt"] / role / "perftest.json"
+            files.add(result_file)
+    assert len(files) == 2 * len(attempts)
+    with (case / "summary.csv").open(newline="") as stream:
+        rows = list(csv.DictReader(stream))
+    under_target = rows[3]
+    assert under_target["tx_gbps"] == "25.2" and under_target["tx_phy_median_gbps"] == "40.0"
+    assert under_target["tx_min_queue_payload_gbps"] == "11.7"
+    assert under_target["rate_status"] == "under_target" and under_target["loss_status"] == "loss_free"
+    assert rows[8]["loss_reasons"] == "packet_loss"
+    verdict, = json.loads((case / "no-drop-summary.json").read_text())["message_sizes"]
+    assert verdict["message_size"] == 1000 and verdict["unpaced_outcome"] == "packet_loss"
+    assert verdict["unpaced_tx_payload_median_gbps"] == 24
+    assert verdict["highest_verified_pacing_gbps"] == 9
+    assert verdict["highest_verified_rx_payload_median_gbps"] < 18
+    assert verdict["highest_verified_rx_phy_median_gbps"] == 40
+    report = (output / "report.md").read_text(encoding="utf-8")
+    assert "Message (bytes)" in report and "L2 frame (bytes)" not in report
+    assert "Verified app RX Gbps" in report and "Verified RX PHY Gbps" in report
+    assert "| 1 / 1 | 0 / 3 | 1 under target |" in report
+    capsys.readouterr()
+    assert harness.main(["--render-report", str(output)]) == 0
+    assert capsys.readouterr().out == report
+
+    native_report = case / "udp-1000B-9Gbps-r001" / "client" / "perftest.json"
+    original_report = json.loads(native_report.read_text(encoding="utf-8"))
+    native_report.unlink()
+    assert harness.main(["--render-report", str(output)]) == 0
+    rendered = capsys.readouterr().out
+    assert "1 evidence unavailable" in rendered
+    assert "summary does not match the saved attempt evidence" in rendered
+    assert "| 1000 | packet loss |" not in rendered
+
+    original_report["cases"][0]["measurements"][0]["gbps"] = 11
+    native_report.write_text(json.dumps(original_report), encoding="utf-8")
+    assert harness.main(["--render-report", str(output)]) == 0
+    rendered = capsys.readouterr().out
+    assert "1 evidence mismatch" in rendered
+    assert "summary does not match the saved attempt evidence" in rendered
+    assert "| 1000 | packet loss |" not in rendered
+
+    # Both report files can agree on the recorded evidence yet show different phase starts.
+    other = native_report.parents[1] / "server" / "perftest.json"
+    native = json.loads(other.read_text(encoding="utf-8"))
+    first = native["cases"][0]["participants"][0]["window"]
+    for key in ("start_ns", "end_ns"):
+        first[key] += 1
+    for role, path in (("client", native_report), ("server", other)):
+        path.write_text(json.dumps(native | {"role": role}), encoding="utf-8")
+    assert harness.main(["--render-report", str(output)]) == 0
+    rendered = capsys.readouterr().out
+    assert "1 evidence mismatch" in rendered
+    assert "| 1000 | packet loss |" not in rendered
+
+
+@pytest.mark.parametrize(("field", "value", "diagnostic"), [
+    ("udp_pacing_gbps", 2, "requested pacing rate"),
+    ("udp_aligned_phase", False, "UDP bandwidth settings"),
+    ("seconds", 25, "requested seconds"),
+    ("role", "client", "UDP bandwidth settings"),
+])
+def test_udp_adaptive_dry_run_checks_config_of_each_role(ip_peers, tmp_path, monkeypatch, capsys,
+                                                         field, value, diagnostic):
+    launcher, calls = ip_peers
+    monkeypatch.setattr(harness, "link_speed_mbps", lambda *args: None)
+    original = harness.run_ip_commands
+
+    def run(commands, directory, prefix, timeout):
+        result = original(commands, directory, prefix, timeout)
+        if "server" in commands and option_values(commands["server"], "--pacing-gbps") == ["1"]:
+            path = directory / "server" / "validation.stdout.log"
+            document = harness.load_document(path)
+            document["perftest"][field] = value
+            path.write_text(json.dumps(document), encoding="utf-8")
+        return result
+
+    monkeypatch.setattr(harness, "run_ip_commands", run)
+    output = tmp_path / "udp-adaptive-dry-run"
+    args = ip_args(launcher, output, "udp") + ["--adaptive-no-drop", "--message-size", "1000", "--dry-run"]
+    assert harness.main(args) == 1
+    result = capsys.readouterr()
+    assert diagnostic in result.err
+    assert [option_values(argv, "--pacing-gbps") for call in calls for argv in call.values()] == [
+        ["0"], ["0"], ["1"], ["1"],
+    ]
+    assert not output.exists()
 
 
 @pytest.mark.parametrize("memory", ["host_pinned", "device"])

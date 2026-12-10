@@ -1,0 +1,78 @@
+# Supply local network and CPU bindings with --setup.
+schema: 1
+title: DGX Spark cabled bandwidth across all protocols
+platform: NVIDIA DGX Spark
+
+defaults:
+  test: bw
+  seconds: 30
+  repeats: 3
+
+cases:
+  - id: raw-ibverbs-bandwidth
+    title: Raw ibverbs bandwidth and adaptive no-drop sweep
+    options:
+      engine: ibverbs
+      # L2 frame sizes exclude the FCS. The 106-byte frame carries a 64-byte UDP payload.
+      packet_size: [8064, 4160, 1088, 320, 128, 106]
+      adaptive_no_drop: true
+      queues: 1
+
+  - id: raw-dpdk-bandwidth
+    title: Unpaced raw DPDK bandwidth
+    options:
+      engine: dpdk
+      packet_size: [8064, 4160, 1088, 320, 128, 106]
+      queues: 1
+
+  - id: roce-bandwidth
+    title: RoCE bandwidth with one connection
+    options:
+      transport: roce
+      message_size: [8000000, 1048576, 65536, 8192, 4096]
+      queues: 1
+
+  - id: tcp-1-pair
+    title: TCP bandwidth with one pair
+    options:
+      transport: tcp
+      message_size: [1048576, 8000, 1000]
+      queues: 1
+
+  - id: tcp-2-pairs
+    title: TCP bandwidth with two pairs
+    options:
+      transport: tcp
+      message_size: [1048576, 8000, 1000]
+      queues: 2
+
+  - id: tcp-4-pairs
+    title: TCP bandwidth with four pairs
+    options:
+      transport: tcp
+      message_size: [1048576, 8000, 1000]
+      queues: 4
+
+  - id: udp-1-pair
+    title: UDP bandwidth with one pair
+    options:
+      transport: udp
+      adaptive_no_drop: true
+      message_size: [8000, 1000]
+      queues: 1
+
+  - id: udp-2-pairs
+    title: UDP bandwidth with two pairs
+    options:
+      transport: udp
+      adaptive_no_drop: true
+      message_size: [8000, 1000]
+      queues: 2
+
+  - id: udp-4-pairs
+    title: UDP bandwidth with four pairs
+    options:
+      transport: udp
+      adaptive_no_drop: true
+      message_size: [8000, 1000]
+      queues: 4
