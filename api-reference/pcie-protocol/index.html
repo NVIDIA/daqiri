@@ -1,0 +1,1899 @@
+
+<!doctype html>
+<html lang="en" class="no-js">
+  <head>
+    
+  
+      <meta charset="utf-8">
+      <meta name="viewport" content="width=device-width,initial-scale=1">
+      
+      
+      
+        <link rel="canonical" href="https://nvidia.github.io/daqiri/api-reference/pcie-protocol/">
+      
+      
+        <link rel="prev" href="../cpp/">
+      
+      
+        <link rel="next" href="../python/">
+      
+      
+        
+      
+      
+      <link rel="icon" href="../../images/favicon-32.png">
+      <meta name="generator" content="mkdocs-1.6.1, mkdocs-material-9.8.2">
+    
+  <link rel="icon" href="../../images/favicon.svg" sizes="any" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="../../images/apple-touch-icon.png">
+
+    
+      
+        <title>PCIe Device Protocol (Experimental) - DAQIRI: Data Acquisition for Integrated Real-time Instruments</title>
+      
+    
+    
+      <link rel="stylesheet" href="../../assets/stylesheets/main.57a0d79d.min.css">
+      
+        
+        <link rel="stylesheet" href="../../assets/stylesheets/palette.fb2fffe2.min.css">
+      
+      
+
+
+    
+    
+      
+    
+    
+      
+        
+        
+        <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+        <link rel="stylesheet" href="https://fonts.googleapis.com/css?family=Inter:300,300i,400,400i,700,700i%7CJetBrains+Mono:400,400i,700,700i&display=fallback">
+        <style>:root{--md-text-font:"Inter";--md-code-font:"JetBrains Mono"}</style>
+      
+    
+    
+      <link rel="stylesheet" href="../../stylesheets/extra.css">
+    
+    <script>__md_scope=new URL("../..",location),__md_hash=e=>[...e].reduce(((e,_)=>(e<<5)-e+_.charCodeAt(0)),0),__md_get=(e,_=localStorage,t=__md_scope)=>JSON.parse(_.getItem(t.pathname+"."+e)),__md_set=(e,_,t=localStorage,a=__md_scope)=>{try{t.setItem(a.pathname+"."+e,JSON.stringify(_))}catch(e){}}</script>
+    
+      
+
+    
+    
+  <script>window.NV_NAV = {"Benchmarking": [{"label": "DAQIRI perftest", "url": "benchmarks/perftest/"}, {"label": "Overview", "url": "benchmarks/"}, {"label": "PCIe / GPUDirect Benchmarking (Experimental)", "url": "benchmarks/pcie_benchmarking/"}, {"label": "Socket and RDMA Benchmarking", "url": "benchmarks/socket_benchmarking/"}, {"label": "Raw Ethernet Benchmarking", "url": "benchmarks/raw_benchmarking/"}, {"label": "Performance: DGX Spark", "url": "benchmarks/performance-dgx-spark/"}, {"label": "Performance: IGX Thor", "url": "benchmarks/performance-igx-thor/"}], "API Reference": [{"label": "API Guide", "url": "api-reference/"}, {"label": "Configuration YAML Reference", "url": "api-reference/configuration/"}, {"label": "Configuration Generation", "url": "config-generation/"}, {"label": "C++ API Usage", "url": "api-reference/cpp/"}, {"label": "PCIe Device Protocol (Experimental)", "url": "api-reference/pcie-protocol/"}, {"label": "Python API Usage", "url": "api-reference/python/"}], "Tutorials": [{"label": "System Configuration", "url": "tutorials/system_configuration/"}, {"label": "Bare-Metal CMake Build", "url": "tutorials/bare-metal-cmake-build/"}, {"label": "Configuration YAML Walkthrough", "url": "tutorials/configuration-walkthrough/"}, {"label": "Capture and Replay UDP Traffic", "url": "tutorials/pcap-replay/"}, {"label": "DAQIRI + Holoscan SDK (HSDK) Integration", "url": "tutorials/daqiri-holoscan-integration/"}, {"label": "DAQIRI + TensorRT Inference", "url": "tutorials/daqiri-resnet-inference/"}]};</script></head>
+  
+  
+    
+    
+      
+    
+    
+    
+    
+    <body dir="ltr" data-md-color-scheme="slate" data-md-color-primary="black" data-md-color-accent="light-green">
+  
+    
+    <input class="md-toggle" data-md-toggle="drawer" type="checkbox" id="__drawer" autocomplete="off">
+    <input class="md-toggle" data-md-toggle="search" type="checkbox" id="__search" autocomplete="off">
+    <label class="md-overlay" for="__drawer"></label>
+    <div data-md-component="skip">
+      
+        
+        <a href="#daqiri-pcie-protocol-for-device-implementers" class="md-skip">
+          Skip to content
+        </a>
+      
+    </div>
+    <div data-md-component="announce">
+      
+    </div>
+    
+    
+      
+
+<header class="md-header" data-md-component="header">
+  <nav class="md-header__inner md-grid" aria-label="Header">
+    <a href="../.." title="DAQIRI: Data Acquisition for Integrated Real-time Instruments" class="md-header__button md-logo" aria-label="DAQIRI: Data Acquisition for Integrated Real-time Instruments" data-md-component="logo">
+      
+  <img src="../../images/logo.svg" alt="logo">
+
+    </a>
+    <label class="md-header__button md-icon" for="__drawer">
+      
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M3 6h18v2H3zm0 5h18v2H3zm0 5h18v2H3z"/></svg>
+    </label>
+    <div class="md-header__title" data-md-component="header-title">
+      <div class="md-header__ellipsis">
+        <div class="md-header__topic">
+          <span class="md-ellipsis">
+            DAQIRI: Data Acquisition for Integrated Real-time Instruments
+          </span>
+        </div>
+        <div class="md-header__topic" data-md-component="header-topic">
+          <span class="md-ellipsis">
+            
+              PCIe Device Protocol (Experimental)
+            
+          </span>
+        </div>
+      </div>
+    </div>
+    
+      
+        <form class="md-header__option" data-md-component="palette">
+  
+    
+    
+    
+    <input class="md-option" data-md-color-media="" data-md-color-scheme="slate" data-md-color-primary="black" data-md-color-accent="light-green"  aria-label="Switch to light mode"  type="radio" name="__palette" id="__palette_0">
+    
+      <label class="md-header__button md-icon" title="Switch to light mode" for="__palette_1" hidden>
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 18c-.89 0-1.74-.2-2.5-.55C11.56 16.5 13 14.42 13 12s-1.44-4.5-3.5-5.45C10.26 6.2 11.11 6 12 6a6 6 0 0 1 6 6 6 6 0 0 1-6 6m8-9.31V4h-4.69L12 .69 8.69 4H4v4.69L.69 12 4 15.31V20h4.69L12 23.31 15.31 20H20v-4.69L23.31 12z"/></svg>
+      </label>
+    
+  
+    
+    
+    
+    <input class="md-option" data-md-color-media="" data-md-color-scheme="default" data-md-color-primary="black" data-md-color-accent="light-green"  aria-label="Switch to dark mode"  type="radio" name="__palette" id="__palette_1">
+    
+      <label class="md-header__button md-icon" title="Switch to dark mode" for="__palette_0" hidden>
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a4 4 0 0 0-4 4 4 4 0 0 0 4 4 4 4 0 0 0 4-4 4 4 0 0 0-4-4m0 10a6 6 0 0 1-6-6 6 6 0 0 1 6-6 6 6 0 0 1 6 6 6 6 0 0 1-6 6m8-9.31V4h-4.69L12 .69 8.69 4H4v4.69L.69 12 4 15.31V20h4.69L12 23.31 15.31 20H20v-4.69L23.31 12z"/></svg>
+      </label>
+    
+  
+</form>
+      
+    
+    
+      <script>var palette=__md_get("__palette");if(palette&&palette.color){if("(prefers-color-scheme)"===palette.color.media){var media=matchMedia("(prefers-color-scheme: light)"),input=document.querySelector(media.matches?"[data-md-color-media='(prefers-color-scheme: light)']":"[data-md-color-media='(prefers-color-scheme: dark)']");palette.color.media=input.getAttribute("data-md-color-media"),palette.color.scheme=input.getAttribute("data-md-color-scheme"),palette.color.primary=input.getAttribute("data-md-color-primary"),palette.color.accent=input.getAttribute("data-md-color-accent")}for(var[key,value]of Object.entries(palette.color))document.body.setAttribute("data-md-color-"+key,value)}</script>
+    
+    
+    
+      
+      
+        <label class="md-header__button md-icon" for="__search">
+          
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9.5 3A6.5 6.5 0 0 1 16 9.5c0 1.61-.59 3.09-1.56 4.23l.27.27h.79l5 5-1.5 1.5-5-5v-.79l-.27-.27A6.52 6.52 0 0 1 9.5 16 6.5 6.5 0 0 1 3 9.5 6.5 6.5 0 0 1 9.5 3m0 2C7 5 5 7 5 9.5S7 14 9.5 14 14 12 14 9.5 12 5 9.5 5"/></svg>
+        </label>
+        <div class="md-search" data-md-component="search" role="dialog">
+  <label class="md-search__overlay" for="__search"></label>
+  <div class="md-search__inner" role="search">
+    <form class="md-search__form" name="search">
+      <input type="text" class="md-search__input" name="query" aria-label="Search" placeholder="Search" autocapitalize="off" autocorrect="off" autocomplete="off" spellcheck="false" data-md-component="search-query" required>
+      <label class="md-search__icon md-icon" for="__search">
+        
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9.5 3A6.5 6.5 0 0 1 16 9.5c0 1.61-.59 3.09-1.56 4.23l.27.27h.79l5 5-1.5 1.5-5-5v-.79l-.27-.27A6.52 6.52 0 0 1 9.5 16 6.5 6.5 0 0 1 3 9.5 6.5 6.5 0 0 1 9.5 3m0 2C7 5 5 7 5 9.5S7 14 9.5 14 14 12 14 9.5 12 5 9.5 5"/></svg>
+        
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M20 11v2H8l5.5 5.5-1.42 1.42L4.16 12l7.92-7.92L13.5 5.5 8 11z"/></svg>
+      </label>
+      <nav class="md-search__options" aria-label="Search">
+        
+        <button type="reset" class="md-search__icon md-icon" title="Clear" aria-label="Clear" tabindex="-1">
+          
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M19 6.41 17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/></svg>
+        </button>
+      </nav>
+      
+        <div class="md-search__suggest" data-md-component="search-suggest"></div>
+      
+    </form>
+    <div class="md-search__output">
+      <div class="md-search__scrollwrap" tabindex="0" data-md-scrollfix>
+        <div class="md-search-result" data-md-component="search-result">
+          <div class="md-search-result__meta">
+            Initializing search
+          </div>
+          <ol class="md-search-result__list" role="presentation"></ol>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+      
+    
+    
+      <div class="md-header__source">
+        <a href="https://github.com/nvidia/daqiri" title="Go to repository" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 7.1.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2025 Fonticons, Inc.--><path d="M173.9 397.4c0 2-2.3 3.6-5.2 3.6-3.3.3-5.6-1.3-5.6-3.6 0-2 2.3-3.6 5.2-3.6 3-.3 5.6 1.3 5.6 3.6m-31.1-4.5c-.7 2 1.3 4.3 4.3 4.9 2.6 1 5.6 0 6.2-2s-1.3-4.3-4.3-5.2c-2.6-.7-5.5.3-6.2 2.3m44.2-1.7c-2.9.7-4.9 2.6-4.6 4.9.3 2 2.9 3.3 5.9 2.6 2.9-.7 4.9-2.6 4.6-4.6-.3-1.9-3-3.2-5.9-2.9M252.8 8C114.1 8 8 113.3 8 252c0 110.9 69.8 205.8 169.5 239.2 12.8 2.3 17.3-5.6 17.3-12.1 0-6.2-.3-40.4-.3-61.4 0 0-70 15-84.7-29.8 0 0-11.4-29.1-27.8-36.6 0 0-22.9-15.7 1.6-15.4 0 0 24.9 2 38.6 25.8 21.9 38.6 58.6 27.5 72.9 20.9 2.3-16 8.8-27.1 16-33.7-55.9-6.2-112.3-14.3-112.3-110.5 0-27.5 7.6-41.3 23.6-58.9-2.6-6.5-11.1-33.3 2.6-67.9 20.9-6.5 69 27 69 27 20-5.6 41.5-8.5 62.8-8.5s42.8 2.9 62.8 8.5c0 0 48.1-33.6 69-27 13.7 34.7 5.2 61.4 2.6 67.9 16 17.7 25.8 31.5 25.8 58.9 0 96.5-58.9 104.2-114.8 110.5 9.2 7.9 17 22.9 17 46.4 0 33.7-.3 75.4-.3 83.6 0 6.5 4.6 14.4 17.3 12.1C436.2 457.8 504 362.9 504 252 504 113.3 391.5 8 252.8 8M105.2 352.9c-1.3 1-1 3.3.7 5.2 1.6 1.6 3.9 2.3 5.2 1 1.3-1 1-3.3-.7-5.2-1.6-1.6-3.9-2.3-5.2-1m-10.8-8.1c-.7 1.3.3 2.9 2.3 3.9 1.6 1 3.6.7 4.3-.7.7-1.3-.3-2.9-2.3-3.9-2-.6-3.6-.3-4.3.7m32.4 35.6c-1.6 1.3-1 4.3 1.3 6.2 2.3 2.3 5.2 2.6 6.5 1 1.3-1.3.7-4.3-1.3-6.2-2.2-2.3-5.2-2.6-6.5-1m-11.4-14.7c-1.6 1-1.6 3.6 0 5.9s4.3 3.3 5.6 2.3c1.6-1.3 1.6-3.9 0-6.2-1.4-2.3-4-3.3-5.6-2"/></svg>
+  </div>
+  <div class="md-source__repository">
+    nvidia/daqiri
+  </div>
+</a>
+      </div>
+    
+  </nav>
+  
+</header>
+    
+    <div class="md-container" data-md-component="container">
+      
+      
+        
+          
+            
+<nav class="md-tabs" aria-label="Tabs" data-md-component="tabs">
+  <div class="md-grid">
+    <ul class="md-tabs__list">
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../.." class="md-tabs__link">
+        
+  
+  
+    
+  
+  Home
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../../getting-started/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  Getting Started
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../../concepts/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  Concepts
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    
+    
+      <li class="md-tabs__item">
+        <a href="../../benchmarks/perftest/" class="md-tabs__link">
+          
+  
+  
+  Benchmarking
+
+        </a>
+      </li>
+    
+  
+
+      
+        
+  
+  
+  
+    
+  
+  
+    
+    
+      <li class="md-tabs__item md-tabs__item--active">
+        <a href="../" class="md-tabs__link">
+          
+  
+  
+  API Reference
+
+        </a>
+      </li>
+    
+  
+
+      
+        
+  
+  
+  
+  
+    
+    
+      <li class="md-tabs__item">
+        <a href="../../tutorials/system_configuration/" class="md-tabs__link">
+          
+  
+  
+  Tutorials
+
+        </a>
+      </li>
+    
+  
+
+      
+    </ul>
+  </div>
+</nav>
+          
+        
+      
+      <main class="md-main" data-md-component="main">
+        <div class="md-main__inner md-grid">
+          
+            
+              
+              <div class="md-sidebar md-sidebar--primary" data-md-component="sidebar" data-md-type="navigation" >
+                <div class="md-sidebar__scrollwrap">
+                  <div class="md-sidebar__inner">
+                    
+
+
+  
+
+
+<nav class="md-nav md-nav--primary md-nav--lifted" aria-label="Navigation" data-md-level="0">
+  <label class="md-nav__title" for="__drawer">
+    <a href="../.." title="DAQIRI: Data Acquisition for Integrated Real-time Instruments" class="md-nav__button md-logo" aria-label="DAQIRI: Data Acquisition for Integrated Real-time Instruments" data-md-component="logo">
+      
+  <img src="../../images/logo.svg" alt="logo">
+
+    </a>
+    DAQIRI: Data Acquisition for Integrated Real-time Instruments
+  </label>
+  
+    <div class="md-nav__source">
+      <a href="https://github.com/nvidia/daqiri" title="Go to repository" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 7.1.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2025 Fonticons, Inc.--><path d="M173.9 397.4c0 2-2.3 3.6-5.2 3.6-3.3.3-5.6-1.3-5.6-3.6 0-2 2.3-3.6 5.2-3.6 3-.3 5.6 1.3 5.6 3.6m-31.1-4.5c-.7 2 1.3 4.3 4.3 4.9 2.6 1 5.6 0 6.2-2s-1.3-4.3-4.3-5.2c-2.6-.7-5.5.3-6.2 2.3m44.2-1.7c-2.9.7-4.9 2.6-4.6 4.9.3 2 2.9 3.3 5.9 2.6 2.9-.7 4.9-2.6 4.6-4.6-.3-1.9-3-3.2-5.9-2.9M252.8 8C114.1 8 8 113.3 8 252c0 110.9 69.8 205.8 169.5 239.2 12.8 2.3 17.3-5.6 17.3-12.1 0-6.2-.3-40.4-.3-61.4 0 0-70 15-84.7-29.8 0 0-11.4-29.1-27.8-36.6 0 0-22.9-15.7 1.6-15.4 0 0 24.9 2 38.6 25.8 21.9 38.6 58.6 27.5 72.9 20.9 2.3-16 8.8-27.1 16-33.7-55.9-6.2-112.3-14.3-112.3-110.5 0-27.5 7.6-41.3 23.6-58.9-2.6-6.5-11.1-33.3 2.6-67.9 20.9-6.5 69 27 69 27 20-5.6 41.5-8.5 62.8-8.5s42.8 2.9 62.8 8.5c0 0 48.1-33.6 69-27 13.7 34.7 5.2 61.4 2.6 67.9 16 17.7 25.8 31.5 25.8 58.9 0 96.5-58.9 104.2-114.8 110.5 9.2 7.9 17 22.9 17 46.4 0 33.7-.3 75.4-.3 83.6 0 6.5 4.6 14.4 17.3 12.1C436.2 457.8 504 362.9 504 252 504 113.3 391.5 8 252.8 8M105.2 352.9c-1.3 1-1 3.3.7 5.2 1.6 1.6 3.9 2.3 5.2 1 1.3-1 1-3.3-.7-5.2-1.6-1.6-3.9-2.3-5.2-1m-10.8-8.1c-.7 1.3.3 2.9 2.3 3.9 1.6 1 3.6.7 4.3-.7.7-1.3-.3-2.9-2.3-3.9-2-.6-3.6-.3-4.3.7m32.4 35.6c-1.6 1.3-1 4.3 1.3 6.2 2.3 2.3 5.2 2.6 6.5 1 1.3-1.3.7-4.3-1.3-6.2-2.2-2.3-5.2-2.6-6.5-1m-11.4-14.7c-1.6 1-1.6 3.6 0 5.9s4.3 3.3 5.6 2.3c1.6-1.3 1.6-3.9 0-6.2-1.4-2.3-4-3.3-5.6-2"/></svg>
+  </div>
+  <div class="md-source__repository">
+    nvidia/daqiri
+  </div>
+</a>
+    </div>
+  
+  <ul class="md-nav__list" data-md-scrollfix>
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../.." class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Home
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../getting-started/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Getting Started
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../concepts/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Concepts
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+      
+      
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_4" >
+        
+          
+          <label class="md-nav__link" for="__nav_4" id="__nav_4_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Benchmarking
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_4_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_4">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Benchmarking
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../benchmarks/perftest/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    DAQIRI perftest
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../benchmarks/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Overview
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../benchmarks/pcie_benchmarking/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    PCIe / GPUDirect Benchmarking (Experimental)
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../benchmarks/socket_benchmarking/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Socket and RDMA Benchmarking
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../benchmarks/raw_benchmarking/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Raw Ethernet Benchmarking
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../benchmarks/performance-dgx-spark/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Performance: DGX Spark
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../benchmarks/performance-igx-thor/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Performance: IGX Thor
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+    
+  
+  
+  
+    
+    
+    
+    
+      
+        
+        
+      
+      
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--active md-nav__item--section md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_5" checked>
+        
+          
+          <label class="md-nav__link" for="__nav_5" id="__nav_5_label" tabindex="">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    API Reference
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_5_label" aria-expanded="true">
+          <label class="md-nav__title" for="__nav_5">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    API Reference
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    API Guide
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../configuration/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Configuration YAML Reference
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../config-generation/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Configuration Generation
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../cpp/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    C++ API Usage
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+    
+  
+  
+  
+    <li class="md-nav__item md-nav__item--active">
+      
+      <input class="md-nav__toggle md-toggle" type="checkbox" id="__toc">
+      
+      
+        
+      
+      
+        <label class="md-nav__link md-nav__link--active" for="__toc">
+          
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    PCIe Device Protocol (Experimental)
+  
+
+    
+  </span>
+  
+  
+
+          <span class="md-nav__icon md-icon"></span>
+        </label>
+      
+      <a href="./" class="md-nav__link md-nav__link--active">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    PCIe Device Protocol (Experimental)
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+      
+        
+
+<nav class="md-nav md-nav--secondary" aria-label="Table of contents">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      Table of contents
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#host-driver-and-endpoint" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Host, driver, and endpoint
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Host, driver, and endpoint">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#addressing-and-queues" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Addressing and queues
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#start-and-stop-a-session" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Start and stop a session
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#shared-memory-layouts" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Shared-memory layouts
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Shared-memory layouts">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#ring-control-block" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Ring control block
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#work-and-completion-entry" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Work and completion entry
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#example-rx-entry-bytes" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Example RX entry bytes
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#ring-progress-and-dma-ordering" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Ring progress and DMA ordering
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Ring progress and DMA ordering">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#rx-and-tx-slot-ownership" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        RX and TX slot ownership
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#quiescence-and-bring-up" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Quiescence and bring-up
+      
+    </span>
+  </a>
+  
+</li>
+      
+    </ul>
+  
+</nav>
+      
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../python/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Python API Usage
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+      
+      
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_6" >
+        
+          
+          <label class="md-nav__link" for="__nav_6" id="__nav_6_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Tutorials
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_6_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_6">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Tutorials
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../tutorials/system_configuration/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    System Configuration
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../tutorials/bare-metal-cmake-build/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Bare-Metal CMake Build
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../tutorials/configuration-walkthrough/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Configuration YAML Walkthrough
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../tutorials/pcap-replay/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Capture and Replay UDP Traffic
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../tutorials/daqiri-holoscan-integration/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    DAQIRI + Holoscan SDK (HSDK) Integration
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../tutorials/daqiri-resnet-inference/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    DAQIRI + TensorRT Inference
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+  </ul>
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+            
+              
+              <div class="md-sidebar md-sidebar--secondary" data-md-component="sidebar" data-md-type="toc" >
+                <div class="md-sidebar__scrollwrap">
+                  <div class="md-sidebar__inner">
+                    
+
+<nav class="md-nav md-nav--secondary" aria-label="Table of contents">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      Table of contents
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#host-driver-and-endpoint" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Host, driver, and endpoint
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Host, driver, and endpoint">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#addressing-and-queues" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Addressing and queues
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#start-and-stop-a-session" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Start and stop a session
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#shared-memory-layouts" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Shared-memory layouts
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Shared-memory layouts">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#ring-control-block" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Ring control block
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#work-and-completion-entry" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Work and completion entry
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#example-rx-entry-bytes" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Example RX entry bytes
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#ring-progress-and-dma-ordering" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Ring progress and DMA ordering
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Ring progress and DMA ordering">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#rx-and-tx-slot-ownership" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        RX and TX slot ownership
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#quiescence-and-bring-up" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Quiescence and bring-up
+      
+    </span>
+  </a>
+  
+</li>
+      
+    </ul>
+  
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+          
+          
+            <div class="md-content" data-md-component="content">
+              
+              <article class="md-content__inner md-typeset">
+                
+                  
+
+
+  
+  
+
+
+<!--
+SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+SPDX-License-Identifier: Apache-2.0
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+-->
+
+<h1 id="daqiri-pcie-protocol-for-device-implementers">DAQIRI PCIe protocol for device implementers<a class="headerlink" href="#daqiri-pcie-protocol-for-device-implementers" title="Permanent link">&para;</a></h1>
+<p>DAQIRI PCIe streams and their device ABI are <strong>experimental</strong>. This guide describes ABI v1.1 for a board driver and a DMA-capable PCIe endpoint, such as an FPGA. The <a href="https://github.com/NVIDIA/daqiri/blob/main/include/daqiri/pcie_abi.h">canonical C header</a> defines the Linux ioctls and the three shared-memory layouts. Use the <a href="../../benchmarks/pcie_benchmarking/">benchmark guide</a> to build DAQIRI and run the software loopback.</p>
+<h2 id="host-driver-and-endpoint">Host, driver, and endpoint<a class="headerlink" href="#host-driver-and-endpoint" title="Permanent link">&para;</a></h2>
+<pre class="mermaid"><code>flowchart LR
+    H["DAQIRI userspace"]
+    D["Board driver"]
+    R["Host coherent memory&lt;br/&gt;Per queue: work ring + completion ring"]
+    F["FPGA PCIe endpoint&lt;br/&gt;Queue scheduler and DMA engine"]
+    G["GPU device memory&lt;br/&gt;One fixed-slot region per queue"]
+    H --&gt;|ioctl and mmap| D
+    H &lt;--&gt;|Work and completions| R
+    D --&gt;|DMA addresses and doorbell writes| F
+    F &lt;--&gt;|Descriptor and counter DMA| R
+    F &lt;--&gt;|Peer payload DMA| G
+    H --&gt;|CUDA buffer ownership| G</code></pre>
+<table>
+<thead>
+<tr>
+<th>Boundary</th>
+<th>Contract</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>DAQIRI ↔ board driver</td>
+<td>Versioned Linux character-device ioctls and one shared mapping for the queue rings.</td>
+</tr>
+<tr>
+<td>DAQIRI ↔ endpoint</td>
+<td>Little-endian ring entries and counters in coherent host memory. GPU memory holds opaque payload bytes.</td>
+</tr>
+<tr>
+<td>Board driver ↔ endpoint</td>
+<td>Board-defined register map, queue setup, doorbell signaling, and DMA quiescence. The driver supplies endpoint-visible DMA addresses.</td>
+</tr>
+</tbody>
+</table>
+<p>The FPGA parses the shared ring layouts. The Linux ioctl layouts stay on the host. The ABI leaves BAR offsets, endpoint register widths other than the logical doorbell value, and any board-specific queue configuration record to the driver and bitstream. Design those together. An RX queue moves data <strong>from the endpoint to GPU memory</strong>. A TX queue moves data <strong>from GPU memory to the endpoint</strong>.</p>
+<h3 id="addressing-and-queues">Addressing and queues<a class="headerlink" href="#addressing-and-queues" title="Permanent link">&para;</a></h3>
+<ul>
+<li>Identify each queue by <code>(direction, queue_id)</code>. Direction is RX <code>0</code> or TX <code>1</code>. Queue IDs are 16-bit values unique within one direction. An interface can have up to eight queues per direction and up to sixteen total.</li>
+<li>Bind each queue to a distinct registered GPU region. Each queue gets a work ring, a completion ring, and a doorbell. Both rings use the same requested depth, the next power of two at least as large as the slot count, with a minimum of two.</li>
+<li>Import each region's DMA-BUF in the board driver and retain the attachment for the full DMA lifetime. The mapping must cover the registered byte range. Give the FPGA DMA addresses from that mapping, using a contiguous device-visible range when the mapping provides one or board-specific scatter/gather metadata when it spans multiple segments. A CUDA virtual address, DMA-BUF file descriptor, or userspace mmap offset cannot serve as a DMA address.</li>
+<li>The byte offset of a slot within a region is <code>uint64_t(slot_id) * slot_stride</code>. DAQIRI rounds slot stride up to a multiple of 256 bytes. The descriptor length bounds the operation, including when stride includes padding. Check <code>slot_id &lt; slot_count</code>, <code>length &lt;= slot_stride</code>, and that the complete interval is inside the mapped region before issuing DMA. Check arithmetic for overflow and split transactions where the DMA mapping requires it.</li>
+</ul>
+<h2 id="start-and-stop-a-session">Start and stop a session<a class="headerlink" href="#start-and-stop-a-session" title="Permanent link">&para;</a></h2>
+<pre class="mermaid"><code>sequenceDiagram
+    participant H as DAQIRI
+    participant D as Board driver
+    participant F as FPGA
+    H-&gt;&gt;D: Exclusive open, GET_CAPS, GET_STATUS
+    H-&gt;&gt;D: REGISTER_REGION for each GPU queue
+    H-&gt;&gt;D: CONFIGURE_QUEUES with epoch and queue bindings
+    D-&gt;&gt;F: Provide queue context while DMA is disabled
+    D--&gt;&gt;H: Return ring mmap layout and doorbell IDs
+    H-&gt;&gt;D: mmap coherent queue memory
+    H-&gt;&gt;H: Publish initial RX credits
+    H-&gt;&gt;D: RING_DOORBELL for each initialized RX queue
+    H-&gt;&gt;D: START with the configured epoch
+    D-&gt;&gt;F: Enable queue DMA and inspect preposted work
+    Note over H,F: Exchange descriptors and payloads
+    H-&gt;&gt;D: STOP with timeout
+    D-&gt;&gt;F: Stop fetching work and quiesce all DMA
+    F--&gt;&gt;D: All DMA stopped
+    D--&gt;&gt;H: quiesced = 1
+    H-&gt;&gt;D: Unmap, UNREGISTER_REGION, close</code></pre>
+<p>For discovery, DAQIRI opens an explicit <code>/dev/…</code> address directly. For a PCI BDF such as <code>0000:65:00.0</code>, it reads <code>/sys/bus/pci/devices/0000:65:00.0/daqiri_pcie/char</code> and opens <code>/dev/char/&lt;major&gt;:&lt;minor&gt;</code>. If the attribute cannot supply a device number, the fallback is <code>/dev/daqiri-pcie-0000_65_00_0</code>. Enforce one open session per device.</p>
+<p>Each ioctl request begins with the native Linux UAPI header below. The magic
+is encoded as the bytes <code>44 51 50 43</code> (<code>DQPC</code>) on the supported little-endian host. The ioctl type is <code>0xD1</code>. The operation table gives command numbers within that type. Use the definitions in the <a href="https://github.com/NVIDIA/daqiri/blob/main/include/daqiri/pcie_abi.h">canonical C header</a> for the complete ioctl encodings and payload structs.</p>
+<p><img alt="16-byte Linux ioctl header. Byte offsets 0x00 magic, 0x04 major, 0x06 minor, 0x08 struct size, 0x0c flags." src="../../images/pcie-ioctl-header.svg" /></p>
+<table>
+<thead>
+<tr>
+<th>Command</th>
+<th>Input and result</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>0x00 GET_CAPS</code></td>
+<td>Report ABI header, capability bits, and limits for regions, queues, ring depth, and minimum slot alignment. DAQIRI checks magic and major version. The driver must support the actual v1.1 layouts used by the client.</td>
+</tr>
+<tr>
+<td><code>0x01 REGISTER_REGION</code></td>
+<td>Import the file descriptor for the given direction, byte size, slot stride, and slot count. Return a region ID unique within the device session.</td>
+</tr>
+<tr>
+<td><code>0x02 UNREGISTER_REGION</code></td>
+<td>Release the region identified by ID after DMA can no longer reference it.</td>
+</tr>
+<tr>
+<td><code>0x03 CONFIGURE_QUEUES</code></td>
+<td>Bind the epoch and each queue to its region and requested depth. Return <code>mmap_offset</code>, <code>mmap_bytes</code>, and per-queue doorbell ID and ring mappings. Both ring depths must match the request.</td>
+</tr>
+<tr>
+<td><code>0x04 START</code></td>
+<td>Enable DMA for the configured epoch. RX work may already be visible and its doorbell may already have been written before this call. Check the producer counter when enabling the queue.</td>
+</tr>
+<tr>
+<td><code>0x05 STOP</code></td>
+<td>Stop accepting work. Set <code>quiesced</code> only after all payload, descriptor, and counter DMA has stopped. A timeout does not authorize releasing memory.</td>
+</tr>
+<tr>
+<td><code>0x06 RESET</code></td>
+<td>Synchronously stop DMA, invalidate stale queue context, and use <code>new_epoch</code> for the reset. Return failure when synchronous quiescence cannot be guaranteed.</td>
+</tr>
+<tr>
+<td><code>0x07 GET_STATUS</code></td>
+<td>Report status flags, a fatal code, reset count, and RX/TX completion counts. DAQIRI rejects an already-running or fatal device on open and monitors these flags and reset count while active.</td>
+</tr>
+<tr>
+<td><code>0x08 RING_DOORBELL</code></td>
+<td>Signal the queue identified by direction, queue ID, and driver-assigned doorbell ID. Forward the 32-bit value to the endpoint.</td>
+</tr>
+</tbody>
+</table>
+<p>Capability bits <code>0 DMABUF_PCIE</code> and <code>2 DMA_FENCE</code> are required by the hardware provider. <code>1 NV_P2P</code> is reserved, <code>3 DEVICE_RESET</code> advertises reset support, and <code>4 MULTI_QUEUE</code> is required when either direction has more than one queue. The minimum slot alignment returned by the driver must be a positive divisor of 256. Status bits are <code>0 RUNNING</code>, <code>1 QUIESCED</code>, and <code>2 FATAL</code>.</p>
+<h2 id="shared-memory-layouts">Shared-memory layouts<a class="headerlink" href="#shared-memory-layouts" title="Permanent link">&para;</a></h2>
+<p>The two ring mappings for a queue are ordered work at index <code>0</code> and completion at index <code>1</code>. Each mapping gives a control offset, entry-array offset, and depth. The offsets are relative to byte zero of the userspace mapping returned by <code>mmap</code> at <code>mmap_offset</code>. The driver must supply the corresponding DMA addresses to the endpoint through its board-specific setup interface.</p>
+<h3 id="ring-control-block">Ring control block<a class="headerlink" href="#ring-control-block" title="Permanent link">&para;</a></h3>
+<p>Each ring uses a 192-byte control block aligned to 64 bytes. Initialize both counters to zero and set <code>mask = depth - 1</code> before exposing the mapping. Each counter has exactly one writer. Reserved bytes should be zero on initialization.</p>
+<p><img alt="192-byte ring control. Byte offsets 0x000 producer, 0x040 consumer, 0x080 depth, 0x084 mask. Each row ends in 56 reserved bytes." src="../../images/pcie-ring-control.svg" /></p>
+<h3 id="work-and-completion-entry">Work and completion entry<a class="headerlink" href="#work-and-completion-entry" title="Permanent link">&para;</a></h3>
+<p>Both rings use the same 32-byte entry, with no gaps between entries. All fields are little-endian. The queue context supplies direction, so an entry carries no direction field.</p>
+<p><img alt="32-byte ring entry. Byte offsets 0x00 epoch, 0x08 sequence, 0x10 region ID, 0x14 slot ID, 0x18 length, 0x1c status, 0x1e flags." src="../../images/pcie-ring-entry.svg" /></p>
+<table>
+<thead>
+<tr>
+<th>Field</th>
+<th>Work ring</th>
+<th>Completion ring</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>epoch</code></td>
+<td>Session value supplied to <code>CONFIGURE_QUEUES</code> and <code>START</code>.</td>
+<td>Echo the work entry. Reject work for any other epoch before touching its slot.</td>
+</tr>
+<tr>
+<td><code>sequence</code></td>
+<td>DAQIRI's per-queue submission token. Reusing a slot gives it a new token.</td>
+<td>Echo the work entry. The token is independent of ring index and payload contents.</td>
+</tr>
+<tr>
+<td><code>region_id</code>, <code>slot_id</code></td>
+<td>The queue's region ID and zero-based slot index.</td>
+<td>Echo both fields from the work entry.</td>
+</tr>
+<tr>
+<td><code>length</code></td>
+<td>RX capacity in bytes or exact TX read length.</td>
+<td>Actual RX byte count, at most the advertised capacity. Echo exact TX length on success.</td>
+</tr>
+<tr>
+<td><code>status</code></td>
+<td>Zero.</td>
+<td>One of the completion status values below.</td>
+</tr>
+<tr>
+<td><code>flags</code></td>
+<td>Zero.</td>
+<td>Emit zero for v1.1.</td>
+</tr>
+</tbody>
+</table>
+<p>Completion status values are <code>0 OK</code>, <code>1 BAD_DESCRIPTOR</code>, <code>2 LENGTH_ERROR</code>, <code>3 DMA_FAULT</code>, <code>4 DEVICE_RESET</code>, and <code>5 INTERNAL_ERROR</code>. A nonzero status or malformed completion makes DAQIRI mark the interface unhealthy and stop accepting TX submissions. If an error cannot be safely reported in a completion, stop the affected DMA path and report <code>FATAL</code> through the driver.</p>
+<h3 id="example-rx-entry-bytes">Example RX entry bytes<a class="headerlink" href="#example-rx-entry-bytes" title="Permanent link">&para;</a></h3>
+<p>For epoch <code>0x0102030405060708</code>, sequence 42, region 3, and slot 7, this
+credit offers 4096 bytes. The successful completion reports 1500 bytes. The
+two entries differ only in the four length bytes at offset <code>0x18</code>.</p>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a>           0x00 epoch              0x08 sequence           0x10 region 0x14 slot   0x18 length 0x1c  0x1e
+<a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a>RX credit  08 07 06 05 04 03 02 01 2a 00 00 00 00 00 00 00 03 00 00 00 07 00 00 00 00 10 00 00 00 00 00 00
+<a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a>RX done    08 07 06 05 04 03 02 01 2a 00 00 00 00 00 00 00 03 00 00 00 07 00 00 00 dc 05 00 00 00 00 00 00
+</code></pre></div>
+<h2 id="ring-progress-and-dma-ordering">Ring progress and DMA ordering<a class="headerlink" href="#ring-progress-and-dma-ordering" title="Permanent link">&para;</a></h2>
+<table>
+<thead>
+<tr>
+<th>Ring</th>
+<th>Producer</th>
+<th>Consumer</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Work, RX or TX</td>
+<td>DAQIRI</td>
+<td>Endpoint</td>
+</tr>
+<tr>
+<td>Completion, RX or TX</td>
+<td>Endpoint</td>
+<td>DAQIRI</td>
+</tr>
+</tbody>
+</table>
+<ol>
+<li>Read the peer's counter with acquire semantics before using newly published entries or newly freed ring space. Each side owns and updates its own 64-bit counter. Ensure counter accesses are coherent and untorn across the host and endpoint.</li>
+<li>Compute occupancy as unsigned 64-bit <code>producer - consumer</code>. Zero means empty, <code>depth</code> means full, and a difference greater than <code>depth</code> signals corruption. Use <code>counter &amp; mask</code> only to index the array. The counters themselves keep advancing across ring wraps. For example, depth 8 with producer 11 and consumer 7 has four occupied entries at indices 7, 0, 1, and 2.</li>
+<li>Finish writing entries before publishing the producer counter with release semantics. Finish reading entries into local storage before publishing the consumer counter with release semantics. A hardware producer uses the ordering and fencing mechanisms of its DMA engine and PCIe requester to enforce these relationships.</li>
+<li>A full completion ring applies backpressure. Keep completions until entries can be published, or reserve completion space before accepting more work. Freeing a work-ring entry only frees descriptor storage. The slot remains owned by that operation until its completion.</li>
+<li>DAQIRI increments the queue's doorbell value after publishing work and again after consuming completions. The doorbell signals that either host-owned counter may have advanced. Re-read both as needed; the value itself is independent of either ring index and wraps at 32 bits. A queue stalled on completion capacity must resume when space is available. DAQIRI polls the completion producer. If notification fails after publication, DAQIRI stops further submissions and retains device-owned slots until completion or DMA quiescence.</li>
+</ol>
+<h3 id="rx-and-tx-slot-ownership">RX and TX slot ownership<a class="headerlink" href="#rx-and-tx-slot-ownership" title="Permanent link">&para;</a></h3>
+<pre class="mermaid"><code>sequenceDiagram
+    participant H as DAQIRI and application
+    participant F as FPGA
+    participant G as GPU payload memory
+    rect rgba(50, 120, 210, 0.1)
+    Note over H,G: RX from FPGA to GPU
+    H-&gt;&gt;F: Post credit with slot, capacity and sequence
+    F-&gt;&gt;G: Write payload within the advertised capacity
+    F-&gt;&gt;F: Fence payload writes
+    F--&gt;&gt;H: Publish RX completion with actual length
+    H-&gt;&gt;H: Apply CUDA visibility operation if needed
+    H-&gt;&gt;G: Application reads payload and finishes CUDA work
+    H-&gt;&gt;F: Free returns credit with a new sequence
+    end
+    rect rgba(60, 150, 90, 0.1)
+    Note over H,G: TX from GPU to FPGA
+    H-&gt;&gt;G: Application writes payload and finishes CUDA work
+    H-&gt;&gt;F: Submit slot, exact length and sequence
+    F-&gt;&gt;G: Issue payload reads
+    G--&gt;&gt;F: All payload read data returned
+    F--&gt;&gt;H: Publish TX completion with original length
+    H-&gt;&gt;H: Reclaim slot for later TX
+    end</code></pre>
+<p>For RX, enforce <strong>payload DMA writes visible → completion entry visible → completion producer visible</strong>. Use a DMA fence that covers the payload path to GPU memory. Prevent PCIe Relaxed Ordering or traffic routed through independent DMA channels from letting the completion pass the writes it acknowledges. DAQIRI's CUDA visibility operation is a separate step after the host reads a valid RX completion. For TX, wait for every payload read to return before publishing completion. For both directions, advance the completion producer only after the completion entry is visible in host memory.</p>
+<h2 id="quiescence-and-bring-up">Quiescence and bring-up<a class="headerlink" href="#quiescence-and-bring-up" title="Permanent link">&para;</a></h2>
+<p>An epoch change invalidates old descriptors and completions, but cannot cancel DMA already on the fabric. Stop new descriptor fetches, retire or safely cancel outstanding work, and fence writes and drain reads before returning quiescence. DAQIRI attempts reset when stop cannot confirm quiescence. If both fail, DAQIRI retains the provider and DMA-backed allocations to avoid freeing memory the device might still access.</p>
+<ol>
+<li>Run the <a href="../../benchmarks/pcie_benchmarking/">software loopback and fault cases</a> to establish the application ownership and payload-validation baseline.</li>
+<li>Bring up one RX queue and one TX queue independently on the endpoint. Inspect both counters on each ring and compare echoed fields against the work entries.</li>
+<li>Use small rings to exercise wrap and completion backpressure. Hold an RX burst while the device writes other slots and confirm its data stays intact. Verify a delayed TX read prevents the slot from being reclaimed.</li>
+<li>Test reset and stop with outstanding DMA, and verify a new epoch never consumes stale work. Exercise malformed lengths, unknown slots, and duplicate completions in a test setup.</li>
+<li>Add queues with overlapping numeric RX and TX IDs and distinct regions. Confirm doorbells, ring counters, and DMA addresses stay scoped to the intended queue.</li>
+</ol>
+<p>For a hardware test with an emulated endpoint, see
+<a href="../../benchmarks/pcie_benchmarking/#test-with-bluefield-3-pcie-emulation">BlueField-3 PCIe emulation</a>.</p>
+
+
+
+
+
+
+
+
+
+
+
+
+                
+              </article>
+            </div>
+          
+          
+  <script>var tabs=__md_get("__tabs");if(Array.isArray(tabs))e:for(var set of document.querySelectorAll(".tabbed-set")){var labels=set.querySelector(".tabbed-labels");for(var tab of tabs)for(var label of labels.getElementsByTagName("label"))if(label.innerText.trim()===tab){var input=document.getElementById(label.htmlFor);input.checked=!0;continue e}}</script>
+
+<script>var target=document.getElementById(location.hash.slice(1));target&&target.name&&(target.checked=target.name.startsWith("__tabbed_"))</script>
+        </div>
+        
+          <button type="button" class="md-top md-icon" data-md-component="top" hidden>
+  
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M13 20h-2V8l-5.5 5.5-1.42-1.42L12 4.16l7.92 7.92-1.42 1.42L13 8z"/></svg>
+  Back to top
+</button>
+        
+      </main>
+      
+        <footer class="md-footer">
+  
+    
+      
+      <nav class="md-footer__inner md-grid" aria-label="Footer" >
+        
+          
+          <a href="../cpp/" class="md-footer__link md-footer__link--prev" aria-label="Previous: C++ API Usage">
+            <div class="md-footer__button md-icon">
+              
+              <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M20 11v2H8l5.5 5.5-1.42 1.42L4.16 12l7.92-7.92L13.5 5.5 8 11z"/></svg>
+            </div>
+            <div class="md-footer__title">
+              <span class="md-footer__direction">
+                Previous
+              </span>
+              <div class="md-ellipsis">
+                C++ API Usage
+              </div>
+            </div>
+          </a>
+        
+        
+          
+          <a href="../python/" class="md-footer__link md-footer__link--next" aria-label="Next: Python API Usage">
+            <div class="md-footer__title">
+              <span class="md-footer__direction">
+                Next
+              </span>
+              <div class="md-ellipsis">
+                Python API Usage
+              </div>
+            </div>
+            <div class="md-footer__button md-icon">
+              
+              <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M4 11v2h12l-5.5 5.5 1.42 1.42L19.84 12l-7.92-7.92L10.5 5.5 16 11z"/></svg>
+            </div>
+          </a>
+        
+      </nav>
+    
+  
+  <div class="md-footer-meta md-typeset">
+    <div class="md-footer-meta__inner md-grid">
+      <div class="md-copyright">
+  
+  
+    Made with
+    <a href="https://squidfunk.github.io/mkdocs-material/" target="_blank" rel="noopener">
+      Material for MkDocs
+    </a>
+  
+</div>
+      
+    </div>
+  </div>
+</footer>
+      
+    </div>
+    <div class="md-dialog" data-md-component="dialog">
+      <div class="md-dialog__inner md-typeset"></div>
+    </div>
+    
+    
+    
+      
+      
+      <script id="__config" type="application/json">{"annotate": null, "base": "../..", "features": ["content.code.annotate", "content.code.copy", "content.tabs.link", "navigation.tabs", "navigation.sections", "navigation.top", "navigation.footer", "search.highlight", "search.suggest", "toc.follow"], "search": "../../assets/javascripts/workers/search.a7633da7.min.js", "tags": null, "translations": {"clipboard.copied": "Copied to clipboard", "clipboard.copy": "Copy to clipboard", "search.result.more.one": "1 more on this page", "search.result.more.other": "# more on this page", "search.result.none": "No matching documents", "search.result.one": "1 matching document", "search.result.other": "# matching documents", "search.result.placeholder": "Type to start searching", "search.result.term.missing": "Missing", "select.version": "Select version"}, "version": null}</script>
+    
+    
+      <script src="../../assets/javascripts/bundle.a5f9d56c.min.js"></script>
+      
+        <script src="../../javascripts/platform-tab-toc.js"></script>
+      
+        <script src="../../javascripts/tab-dropdowns.js"></script>
+      
+        <script src="../../javascripts/image-overlay.js"></script>
+      
+    
+  </body>
+</html>
