@@ -94,7 +94,7 @@ CSV="$OUT_DIR/runs.csv"
 echo "cell,tx_cores,rx_cores,payload,rep,gbps,pps,drops,cpu8,cpu16,cpu15,cpu19,cpu6,cpu18,cpu17,cpu9,cpu7" > "$CSV"
 
 # Capture slow-moving environment state once per result set (mirrors
-# run_cabled_loopback_bench.sh). Best-effort -- skip if the helper is unavailable.
+# the cabled benchmark harness). Best-effort -- skip if the helper is unavailable.
 if [[ -x "$SCRIPT_DIR/bench_capture_environment.sh" ]]; then
   "$SCRIPT_DIR/bench_capture_environment.sh" "$OUT_DIR" || true
 fi
@@ -147,7 +147,7 @@ CPU_CORES=(8 16 15 19 6 18 17 9 7)
 FAILURES=0
 
 # --------------------------------------------------------------------------
-# Helpers (conventions shared with run_cabled_loopback_bench.sh)
+# Helpers
 # --------------------------------------------------------------------------
 
 # Sum a numeric field across EVERY matching "<prefix> ..." stdout line. The

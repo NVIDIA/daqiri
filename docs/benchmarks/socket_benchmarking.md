@@ -7,7 +7,7 @@ hide:
 
 Use this page when the peer transport is TCP, UDP, or RoCE/RDMA. These benchmarks use the Linux networking stack for TCP/UDP and RDMA verbs for RoCE, so the same client/server namespace shape is useful for proving that traffic leaves the host through the expected NIC path.
 
-For new unpaced two-port bandwidth baselines on one host, use the [standalone cabled benchmark harness](perftest.md#sweep-cabled-roce-tcp-and-udp-bandwidth). The example configurations and workflows below also cover the published large-message profiles and application workloads.
+For new unpaced two-port bandwidth baselines on one host, use the [cabled benchmark harness](perftest.md#run-a-cabled-benchmark-recipe). Use the example configurations below for application workloads and direct control of the transport setup.
 
 For **two-host Spark cross-cable** tests (not netns), RoCE/RDMA needs kernel reachability to the peer. Set up the host routes on both machines as shown in [System Configuration → Cross-host variant](../tutorials/system_configuration.md#cross-host-variant-two-sparks) before running `daqiri_bench_rdma` with the generated client and server configs. The setup script permits dynamic ARP or an optional static neighbor.
 

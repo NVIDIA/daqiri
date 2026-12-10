@@ -236,8 +236,7 @@ python3 scripts/gen_daqiri_config.py socket-pair \
   --role both --output-dir generated/roce
 ```
 
-`examples/run_cabled_loopback_bench.sh` uses these profiles directly for its
-namespace and benchmark matrix. `scripts/resolve_benchmark_hardware.py` supplies
+`scripts/resolve_benchmark_hardware.py` supplies
 platform defaults and resolves live NIC and GPU identities. For a manual raw
 benchmark, fill the existing generic TX/RX template in place:
 
@@ -332,28 +331,9 @@ pull-request check:
 scripts/check_pr.sh
 ```
 
-Inspect the detected hardware defaults, then run one generated cell per
-transport. Bring the namespace wire loopback up for RoCE/TCP/UDP and down for
-DPDK:
-
-```bash
-examples/run_cabled_loopback_bench.sh --platform igx-thor --show-hardware
-
-# Default namespace, physical p0-to-p1 cable
-sudo scripts/setup_cabled_loopback_netns.sh --platform igx-thor down
-RUN_SECONDS=10 examples/run_cabled_loopback_bench.sh --platform igx-thor dpdk smoke
-
-# dq_wire_client / dq_wire_server namespaces
-sudo scripts/setup_cabled_loopback_netns.sh --platform igx-thor up
-RUN_SECONDS=10 examples/run_cabled_loopback_bench.sh --platform igx-thor rdma smoke
-RUN_SECONDS=10 examples/run_cabled_loopback_bench.sh --platform igx-thor --pairs 1 socket-udp smoke
-RUN_SECONDS=10 examples/run_cabled_loopback_bench.sh --platform igx-thor --pairs 1 socket-tcp smoke
-```
-
-Use `--payload-size 8000` to select a payload/message size and `--pairs 3` to
-select concurrent socket pairs. Repeat either flag to select a sweep; flags may
-appear before or after the engine/mode and take precedence over the corresponding
-environment overrides. Run the harness with `--help` for usage.
+Check carrier, MTU, and namespace routes before a cabled test.
+See the [cabled benchmark harness](benchmarks/perftest.md#run-a-cabled-benchmark-recipe) for the setup file,
+recipe command, and dry-run validation.
 
 Finally, exercise every raw multi-queue topology at one payload:
 

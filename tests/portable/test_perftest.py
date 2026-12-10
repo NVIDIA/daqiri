@@ -365,6 +365,30 @@ def test_multi_pair_bandwidth_report_samples_each_physical_port_once(
     assert frontend.path_label(args, counters, measurements, False) == "wire path unverified"
 
 
+@pytest.mark.parametrize("paired", [False, True])
+def test_raw_receive_workload_report_keeps_all_columns(frontend, raw_ports, capsys, paired):
+    ports = RAW_PAIRS if paired else LOCAL_RAW_IBVERBS
+    args = frontend.parse_args(["bw", *ports, "--packet-size", "106",
+                                "--workload", "fft", "--workload-fft-len", "10"])
+    frontend.resolve(args)
+    row = {"direction": "client->server", "queue": 0, "kind": "received",
+           "packets": 2051, "messages_per_second": 205.1, "gbps": 0.000174, "errors": 0,
+           "drain_packets": 0, "workload": {"windows": 2, "payload_bytes": 131072,
+                                           "input_bytes": 131040, "partial_packets": 3}}
+    if paired:
+        row.update(pair_id=2, netdev="p3")
+    case = {"size": 106, "participants": [], "measurements": [row], "counters": [],
+            "wire_bandwidth": {"tx_gbps": None, "rx_gbps": None}, "path": "test path"}
+    frontend.print_report({"settings": frontend.settings(args), "engine": "ibverbs",
+                           "role": "local", "cases": [case]})
+    table = capsys.readouterr().out.split("GPU receive workload", 1)[1].splitlines()
+    pair_headings = " Pair Interface" if paired else ""
+    assert " ".join(table[1].split()) == (
+        f"Frame B{pair_headings} Direction Q Windows Payload B Compute input B Partial packets")
+    assert table[3].split() == ["106", *(("2", "p3") if paired else ()), "client->server", "0",
+                                "2", "131,072", "131,040", "3"]
+
+
 def test_socket_queue_pairs_have_distinct_ports_and_regions(frontend):
     args = frontend.parse_args(["bw", *LOCAL_UDP, "--queues", "2", "--sizes", "64,1024"])
     frontend.resolve(args)
@@ -468,15 +492,75 @@ def test_invalid_pacing_rate(frontend, capsys, value):
 
 @pytest.mark.parametrize("command", [
     ["lat", *RAW_IBVERBS],
+    ["lat", *LOCAL_UDP],
     ["bw", "--transport", "raw", "--engine", "dpdk", "--topology", "sw-loopback"],
-    *(["bw", "--transport", transport, *LOCAL_STREAM] for transport in ("roce", "tcp", "udp")),
+    *(["bw", "--transport", transport, *LOCAL_STREAM] for transport in ("roce", "tcp")),
 ])
-def test_nonzero_pacing_requires_raw_ibverbs_bandwidth(frontend, capsys, command):
+def test_nonzero_pacing_requires_raw_ibverbs_or_udp_bandwidth(frontend, capsys, command):
     assert frontend.parse_args([*command, "--pacing-gbps", "0"]).pacing_gbps == 0
     with pytest.raises(SystemExit) as error:
         frontend.parse_args([*command, "--pacing-gbps", "10"])
     assert error.value.code == 2
     assert "--pacing-gbps requires bw --transport raw --engine ibverbs" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(("role", "topology", "aligned"), [
+    ("local", "same-host", False), ("client", "same-host", True), ("server", "same-host", True),
+    ("client", "two-host", False), ("server", "two-host", False),
+])
+@pytest.mark.parametrize("rate", [0, 4])
+def test_udp_pacing_is_worker_only_and_matches_peer_settings(frontend, monkeypatch, role, topology, aligned, rate):
+    monkeypatch.setattr("daqiri_config.perftest.socket_interfaces", lambda *_: {})
+    command = ["bw", "--transport", "udp", "--topology", topology,
+               "--client-address", "127.0.0.1", "--server-address", "127.0.0.2",
+               "--role", role, "--message-size", "1000", "--batch-size", "16"]
+    if role != "local":
+        command += ["--control", "127.0.0.1:18500"]
+    unpaced = frontend.parse_args(command)
+    paced = frontend.parse_args([*command, "--pacing-gbps", str(rate)])
+    for args in (unpaced, paced):
+        frontend.resolve(args)
+    baseline = frontend.build_config(unpaced, 0, hardware=False, rtt=False)
+    document = frontend.build_config(paced, 0, hardware=False, rtt=False)
+    assert document["perftest"].pop("udp_pacing_gbps", None) == (rate or None)
+    assert document["perftest"].pop("udp_aligned_phase", None) == (aligned or None)
+    assert document == baseline
+    assert baseline["perftest"]["batch"] == 16 and baseline["perftest"]["size"] == 1000
+    unpaced_settings = frontend.settings(unpaced, for_peer=True)
+    assert "requested_pacing_gbps" not in unpaced_settings and "udp_aligned_phase" not in unpaced_settings
+    peer_settings = frontend.settings(paced, for_peer=True)
+    assert peer_settings.get("requested_pacing_gbps") == (rate or None)
+    assert peer_settings.get("udp_aligned_phase") == (aligned or None)
+
+
+@pytest.mark.parametrize(("accepts_alignment", "offset", "diagnostic"), [
+    (False, ["0", "0"], "peer settings or roles do not match"),
+    (True, ["1", "0"], "requires a shared monotonic clock"),
+])
+def test_udp_alignment_rejects_incompatible_peers_before_traffic(frontend, monkeypatch, capsys,
+                                                                accepts_alignment, offset, diagnostic):
+    monkeypatch.setattr("daqiri_config.perftest.socket_interfaces", lambda *_: {})
+    monkeypatch.setattr(frontend, "executable", lambda *args: Path("/unused"))
+    monkeypatch.setattr(frontend.subprocess, "check_output", lambda *a, **kw: "socket")
+    monkeypatch.setattr(frontend.subprocess, "run", lambda *a, **kw: subprocess.CompletedProcess(a, 0))
+    monkeypatch.setattr(frontend, "tuning_preflight", lambda _: [])
+    monkeypatch.setattr(frontend, "cpu_clock", lambda: {"boot": "test", "offset": ["0", "0"]})
+    monkeypatch.setattr(frontend, "run_case", lambda *args: pytest.fail("incompatible peers must not launch"))
+
+    class Peer:
+        def __init__(self, *_):
+            pass
+
+        def exchange(self, hello):
+            settings = hello["settings"].copy()
+            assert settings["udp_aligned_phase"] is True and "requested_pacing_gbps" not in settings
+            if not accepts_alignment:
+                settings.pop("udp_aligned_phase")
+            return hello | {"role": "server", "settings": settings, "clock": {"boot": "test", "offset": offset}}
+
+    monkeypatch.setattr(frontend, "Peer", Peer)
+    assert frontend.main(["bw", *LOCAL_UDP, "--role", "client", "--pacing-gbps", "0"]) == 1
+    assert diagnostic in capsys.readouterr().err
 
 
 def test_zero_pacing_matches_omitted_pacing(frontend, raw_ports):

@@ -53,6 +53,7 @@ using namespace std::chrono_literals;
 constexpr int kTimestampUnavailable = 3;
 constexpr int kRawHeader = sizeof(daqiri::UDPIPV4Pkt);
 constexpr auto kDrainTime = 500ms;
+constexpr auto kPhaseLeadTime = 100ms;
 
 struct TimestampUnavailable : std::runtime_error {
   using std::runtime_error::runtime_error;
@@ -120,6 +121,20 @@ class Control {
     if (fd_ < 0) return;
     send({phase, 0, 0});
     if (receive(extra)[0] != phase) throw std::runtime_error("peer phase mismatch");
+  }
+
+  uint64_t shared_phase_start(uint64_t phase) const {
+    if (fd_ < 0) throw std::runtime_error("aligned bandwidth phase requires a benchmark peer");
+    const uint64_t ready = now_ns();
+    send({phase, ready, 0});
+    const auto peer = receive();
+    const uint64_t now = now_ns();
+    if (peer[0] != phase || !peer[1] || peer[1] > now) {
+      throw std::runtime_error("invalid ready time for aligned bandwidth phase");
+    }
+    const uint64_t start = std::max(ready, peer[1]) + ns(kPhaseLeadTime);
+    if (start <= now) throw std::runtime_error("aligned bandwidth phase start expired");
+    return start;
   }
 
   void abort() const {
@@ -208,7 +223,9 @@ struct Settings {
   std::string transport, role, client_ip, server_ip;
   bool raw, roce, tcp, latency, hardware, rtt, hardware_rtt, bidirectional, tx_direct, rx_direct;
   bool direct_roce_rtt, named_sender, prepared_device_frames, opaque_payload;
+  bool udp_aligned_phase;
   int bytes, message_size, batch, rx_depth, tx_depth, samples, warmup_samples, realtime_priority;
+  int udp_pacing_gbps;
   uint64_t duration, warmup, timeout;
   WorkloadSettings workload;
 
@@ -231,6 +248,7 @@ struct Settings {
         named_sender(cfg["named_sender"].as<bool>(false)),
         prepared_device_frames(cfg["prepared_device_frames"].as<bool>(false)),
         opaque_payload(cfg["opaque_payload"].as<bool>(false)),
+        udp_aligned_phase(cfg["udp_aligned_phase"].as<bool>(false)),
         bytes(cfg["size"].as<int>()),
         message_size(cfg["message_size"].as<int>(0)),
         batch(cfg["batch"].as<int>()),
@@ -239,10 +257,20 @@ struct Settings {
         samples(cfg["samples"].as<int>()),
         warmup_samples(cfg["warmup_samples"].as<int>()),
         realtime_priority(cfg["realtime_priority"].as<int>(0)),
+        udp_pacing_gbps(cfg["udp_pacing_gbps"] ? cfg["udp_pacing_gbps"].as<int>() : 0),
         duration(ns(std::chrono::seconds(cfg["seconds"].as<int>()))),
         warmup(ns(std::chrono::seconds(cfg["warmup_seconds"].as<int>()))),
         timeout(ns(std::chrono::seconds(cfg["timeout"].as<int>()))),
-        workload(cfg["workload"], raw && !latency && engine == "ibverbs", bytes, message_size) {}
+        workload(cfg["workload"], raw && !latency && engine == "ibverbs", bytes, message_size) {
+    if (udp_pacing_gbps < 0 ||
+        (udp_pacing_gbps && (transport != "udp" || latency || batch < 1 || batch > 32 ||
+                             application_bytes() < 1 || application_bytes() > 65507))) {
+      throw std::runtime_error("positive UDP pacing requires UDP bandwidth with a valid batch and payload");
+    }
+    if (udp_aligned_phase && (transport != "udp" || latency || (role != "client" && role != "server"))) {
+      throw std::runtime_error("aligned UDP bandwidth phases require a paired UDP bandwidth run");
+    }
+  }
 
   int application_bytes() const {
     return message_size ? message_size : bytes;
@@ -993,8 +1021,10 @@ class Bandwidth {
     wait_for_workers();
   }
 
-  Phase run(uint64_t duration, bool measure) {
-    const Phase phase{now_ns() + ns(100ms), duration};
+  Phase run(uint64_t duration, bool measure, uint64_t start = 0) {
+    const uint64_t now = now_ns();
+    if (start && start <= now) throw std::runtime_error("aligned bandwidth phase start expired");
+    const Phase phase{start ? start : now + ns(kPhaseLeadTime), duration};
     {
       std::lock_guard<std::mutex> lock(mutex_);
       phase_ = phase;
@@ -1098,19 +1128,37 @@ class Bandwidth {
   BandwidthResult measure_lane(Lane& lane, Phase phase, bool tx, bool rx, GpuReceiver* gpu) const {
     BandwidthResult result;
     Counts before;
+    if (cfg_.udp_aligned_phase && now_ns() >= phase.start) {
+      throw std::runtime_error("UDP bandwidth lane missed the aligned phase start");
+    }
     while (!stopping_ && now_ns() < phase.start) {
-      if (rx || cfg_.roce) lane.poll_bandwidth(before, false);
+      if (!cfg_.udp_aligned_phase && (rx || cfg_.roce)) lane.poll_bandwidth(before, false);
       if (rx) lane.refill();
       std::this_thread::yield();
     }
     const uint64_t end = phase.start + phase.duration;
     const bool wait_for_tcp_rx =
         cfg_.tcp && !cfg_.bidirectional && rx && !tx && lane.tcp_rx_shares_app_cpu;
+    const auto rate = cfg_.udp_pacing_gbps;
+    // A whole Gbps is one bit per nanosecond. Round up to avoid exceeding the target rate.
+    const uint64_t send_interval = tx && rate
+                                       ? (static_cast<uint64_t>(cfg_.batch) * cfg_.application_bytes() * 8 +
+                                          rate - 1) / rate
+                                       : 0;
+    uint64_t next_send = phase.start;
     while (!stopping_ && now_ns() < end) {
       bool active = false;
       if (rx || cfg_.roce) active = lane.poll_bandwidth(result.rx, rx, gpu);
       if (rx) lane.refill();
-      if (tx) active = lane.send_bandwidth(result.tx) || active;
+      if (tx && !send_interval) active = lane.send_bandwidth(result.tx) || active;
+      if (send_interval) {
+        const uint64_t now = now_ns();
+        if (now >= next_send && now < end && lane.send_bandwidth(result.tx)) {
+          // Permit at most one immediately due batch after falling behind.
+          next_send = std::max(next_send + send_interval, now_ns());
+          active = true;
+        }
+      }
       if (!active && wait_for_tcp_rx) {
         // Let a co-located TCP I/O thread refill the receive queue.
         std::this_thread::sleep_for(100us);
@@ -1384,10 +1432,14 @@ YAML::Node benchmark(const char* input, const YAML::Node& document, const Settin
   } else {
     Bandwidth workers(cfg, lanes);
     workers.ready();
-    control.barrier(3);
-    if (cfg.warmup) workers.run(cfg.warmup, false);
-    control.barrier(4);
-    const auto window = workers.run(cfg.duration, true);
+    const auto phase_start = [&](uint64_t phase) -> uint64_t {
+      if (cfg.udp_aligned_phase) return control.shared_phase_start(phase);
+      control.barrier(phase);
+      return 0;
+    };
+    const uint64_t warmup_start = phase_start(3);
+    if (cfg.warmup) workers.run(cfg.warmup, false, warmup_start);
+    const auto window = workers.run(cfg.duration, true, phase_start(4));
     control.barrier(6, ns(kDrainTime));
     result["window"]["start_ns"] = window.start;
     result["window"]["end_ns"] = window.start + window.duration;
