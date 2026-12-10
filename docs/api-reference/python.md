@@ -802,6 +802,7 @@ The workflow sections above show the common call order and ownership rules.
 | `parse_network_config_from_yaml_string(yaml_string)` | `(Status, NetworkConfig)` |
 | `parse_network_config_from_yaml_file(yaml_path)` | `(Status, NetworkConfig)` |
 | `get_engine_type()` | `EngineType` |
+| `get_stream_type()` | `StreamType`. Returns `StreamType.INVALID` while uninitialized. |
 | `shutdown()` | `None` |
 | `pause_rx()` / `resume_rx()` | Return `Status` and pause/resume raw ibverbs RX workers during idle intervals. |
 | `print_stats()` | `None` |
@@ -948,8 +949,10 @@ stays on one queue; balanced packet totals require enough distinct, reasonably
 balanced tuples. Multi-queue RSS is unsupported for eCPRI and reorder-owned
 flows, and hardware creation errors are returned rather than falling back to a
 single queue. Use ordered `actions` when a raw DPDK or raw ibverbs dynamic rule needs hardware
-VLAN pop or VXLAN/GRE/NVGRE decapsulation before the final queue action. Static TX
-encapsulation/push rules are configured in YAML under `tx.flows`.
+VLAN pop or VXLAN/GRE/NVGRE decapsulation before the final queue action. On raw
+ibverbs, the async completion reports `NOT_SUPPORTED` for VLAN rules if the mlx5
+provider reports that non-root NIC steering is unsupported. Configure static TX
+encapsulation and VLAN push under `tx.flows` in YAML.
 
 ## Constants
 
@@ -982,7 +985,7 @@ encapsulation/push rules are configured in YAML under `tx.flows`.
 | `Direction` | `RX`, `TX`, `TX_RX` |
 | `BufferLocation` | `CPU`, `GPU`, `CPU_GPU_SPLIT` |
 | `MemoryKind` | `HOST`, `HOST_PINNED`, `HUGE`, `DEVICE`, `NULL_MR`, `INVALID` |
-| `StreamType` | `RAW`, `SOCKET`, `INVALID` |
+| `StreamType` | `RAW`, `SOCKET`, `PCIE` (experimental), `INVALID` |
 | `QueuePollMode` | `INDIRECT`, `DIRECT`, `INVALID` |
 | `TxBufferMode` | `CYCLIC`, `SHARED` |
 | `LoopbackType` | `DISABLED`, `LOOPBACK_TYPE_SW`, `LOOPBACK_TYPE_HW` |
