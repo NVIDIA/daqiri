@@ -5,12 +5,18 @@ hide:
 
 # Performance: DGX Spark
 
+Before benchmarking, tune the system using the
+[DGX Spark profile in the System Configuration guide](../tutorials/system_configuration.md#dgx-spark-profile).
+Verify that the PCIe Maximum Read Request Size (MRRS) is 4096 B on both test
+functions before starting DAQIRI perftest.
+
 This report covers DAQIRI receive performance in two configurations.
 [Cross-host measurements](#cross-host-benchmarks) include [I/O throughput](#raw-ethernet-gpudirect-ibverbs-throughput-by-payload-size),
 [I/O with GPU workloads](#two-link-receive-throughput-with-gpu-workloads), and
 [I/O with ResNet inference](#end-to-end-resnet-inference-throughput).
 [Single-host wire-loopback diagnostics](#single-host-loopback-benchmarks) cover I/O only.
-The transport setup and validation checks are described in
+The 200 GbE loopback measurements use [DAQIRI perftest](perftest.md). The
+transport setup and validation checks are described in
 [Raw Ethernet Benchmarking](raw_benchmarking.md) and
 [Socket and RDMA Benchmarking](socket_benchmarking.md).
 
@@ -46,7 +52,7 @@ is the average of three independent samples.
 
 | Stream / Protocol | Message size | Receive setup | Delivered <span class="unit">Gbps</span> |
 | ----------------- | -----------: | ------------- | -------------: |
-| Raw Ethernet / GPUDirect (DPDK) | 8 KB | 1 queue/link | 197.2 |
+| Raw Ethernet / GPUDirect (ibverbs) | 8000 B payload | 1 RX queue/link | 199.0 |
 | Socket / RoCE (RC SEND) | 8 MB | 1 RX queue/link | **194.5 ±0.1** |
 | Socket / TCP | 1 MiB | 4 RX cores/link | 174 ±1 |
 | Socket / UDP (paced) | 8 KB | 4 pairs/link; 8 pinned CPUs/link | 96 |
@@ -163,7 +169,120 @@ offered rate for that model.
 
 ## Single-host loopback benchmarks
 
-### Single-host loopback benchmark setup
+### 200 GbE cabled loopback
+
+#### Bidirectional throughput
+
+| Queue pairs per port | Frame (B) | Combined wire (Gbps) | Combined app (Gbps) |
+| -------------------: | --------: | -------------------: | ------------------: |
+| 1 | 4160 | 167.1 | 165.3 |
+| 1 | 8064 | 198.5 | 196.1 |
+| 2 | 4096 | 205.4 | 202.6 |
+| 2 | 8192 | **205.8** | **203.1** |
+
+Both ports transmitted and received simultaneously using raw ibverbs.
+Matching TX and peer RX PHY packet counts verified that traffic crossed
+the cable in both directions. Application receive counts, including drain,
+matched submissions.
+
+Combined wire throughput sums the median `rx_bytes_phy` rates on the two
+ports, counting each direction's traffic once. Combined application throughput
+sums the application receive rates across both ports.
+
+Both two-queue cases cleared the target in two independent runs. Every
+retained one-second sample on all four counters exceeded 100 Gbps in those
+cases. The table shows the first run, which retained 11 samples per counter
+for 4096 B frames and 10 per counter for 8192 B frames. The repeat with
+8192 B frames measured 205.7 Gbps combined on the wire and 203.1 Gbps
+combined at the application.
+
+#### Raw loopback setup
+
+The benchmark used one DGX Spark and a cable between two ConnectX-7 ports.
+Link checks during the runs showed both interfaces up with carrier at
+200 Gbps, full duplex.
+
+| Perftest endpoint | Interface | PCI BDF | Link during run |
+| ----------------- | --------- | ------- | --------------- |
+| Client (TX and RX) | `enp1s0f0np0` | `0000:01:00.0` | Up, 200 Gbps, full duplex |
+| Server (TX and RX) | `enP2p1s0f1np1` | `0002:01:00.1` | Up, 200 Gbps, full duplex |
+
+The Spark ran Ubuntu 24.04.4 LTS with Linux 6.17.0-1031-nvidia, NIC firmware
+28.51.1002, NVIDIA driver 610.43.02, and CUDA 13.1.80. Both NIC functions
+negotiated PCIe Gen5 x4. The test used jumbo frames and a Release build of
+DAQIRI 2026.11.0 with `DAQIRI_ENGINE="dpdk ibverbs"` at revision
+`130ada2`. Both test functions used 4096 B MRRS. Each measurement ran for
+12 seconds after 2 seconds of warmup.
+
+Each of the two QSFP ports can negotiate 200 GbE. In this benchmark, DAQIRI
+uses one PCIe function per port, with the two functions on separate host links.
+A PCIe Gen5 x4 link carries about 126 Gbps per direction after line encoding
+and before PCIe transaction overhead. NIC DMA reads and writes consume that
+bandwidth, and PCIe transaction overhead reduces the rate available to packet
+data. This limits host-memory throughput through a single function and explains
+why the measured rate is just over 100 Gbps per port in each direction.
+[DGX Spark ConnectX-7 topology](https://docs.nvidia.com/dgx/dgx-spark/spark-clustering.html#understand-the-connectx-7-network) ·
+[PCI-SIG link rates and encoding](https://pcisig.com/sites/default/files/files/PCIe_Specification_Webinar_Rev%206_FINAL_0.pdf#page=4)
+
+Wire rates are medians of complete one-second `mlnx_perf` samples. Perftest
+reports the transmitting and receiving ports' PHY counters for each traffic
+direction. App rates cover the application receive window. Raw frame sizes
+and app rates include the Ethernet header and exclude FCS.
+
+The bidirectional and unidirectional runs both used the kernel CPU
+isolation mask `18-19`. The benchmark threads were pinned outside that
+mask. Both ports had Ethernet pause enabled in both directions
+(`RX: on`, `TX: on`) for both run types.
+
+| Run | Application CPUs | RX poller CPUs | TX poller CPUs |
+| --- | ---------------- | -------------- | -------------- |
+| Bidirectional, one queue pair per port | 5, 6 | 7, 8 | 9, 15 |
+| Bidirectional, two queue pairs per port | 5, 16, 6, 17 | 7, 8 | 9, 15 |
+| Unidirectional | 5, 6 | 7 | 8 |
+
+All runs used GPU-accessible `host_pinned` buffers, indirect polling, and
+a batch size of 256. The two-queue runs used one TX poller and one RX
+poller per port.
+
+To reproduce the two-queue run, set MTU 9000 and MRRS 4096 B on both
+test ports. Append `--dry-run` to print the generated YAML and validate
+the queue, CPU, and memory assignments without sending traffic.
+
+```bash
+sudo daqiri_perftest bw --transport raw --engine ibverbs --topology same-host \
+  --client-interface enp1s0f0np0 --server-interface enP2p1s0f1np1 \
+  --bidirectional --packet-sizes 4096,8192 --queues 2 --batch-size 256 \
+  --master-core 0 --app-cores 5,16,6,17 --rx-cores 7,7,8,8 --tx-cores 9,9,15,15 \
+  --seconds 12 --json spark-200g-bidirectional.json
+```
+
+The [perftest worker](https://github.com/NVIDIA/daqiri/blob/130ada24ba6f8dcf2dba3c88f712a314c73d8a67/examples/perftest/worker.cpp)
+runs the generated configuration. For example application code and YAML,
+see the [raw TX/RX example source](https://github.com/NVIDIA/daqiri/blob/main/examples/raw_gpudirect_bench.cpp)
+and [`daqiri_bench_raw_tx_rx.yaml`](https://github.com/NVIDIA/daqiri/blob/main/examples/daqiri_bench_raw_tx_rx.yaml).
+
+#### Unidirectional raw Ethernet throughput
+
+| Frame (B) | Wire (Gbps) | App (Gbps) |
+| --------: | ----------: | ---------: |
+| 8064 | 101.3 | 100.4 |
+| 4160 | 101.8 | 100.6 |
+| 1088 | 97.8 | 96.5 |
+
+The 200 GbE raw loopback uses ibverbs through perftest. The
+[previous 100 GbE report](https://github.com/NVIDIA/daqiri/blob/a4bc614f64215adb2647366623067735545cd692/docs/benchmarks/performance-dgx-spark.md#single-host-loopback-benchmarks)
+has the DPDK small-packet throughput and CPU-utilization baselines.
+
+In every raw case, the application receive count plus the separately reported
+drain count matched the submitted frame count. The wire rates use 10 or 11
+samples per case.
+
+### Historical 100 GbE cabled loopback
+
+The following setup and results are from the earlier 100 GbE example-based
+measurements.
+
+#### Single-host loopback benchmark setup
 
 | Component | Detail |
 | --------- | ------ |
@@ -178,52 +297,21 @@ offered rate for that model.
 | Host software | Ubuntu 24.04.4 LTS; Linux 6.17.0-1014-nvidia |
 | GPU software | NVIDIA driver 580.142; CUDA Toolkit 13.1.0 in the benchmark container |
 | DAQIRI build | Release; `DAQIRI_ENGINE="dpdk ibverbs"` |
-| CPU placement | Dedicated isolated CPU placement for raw/RDMA pollers and workers. Socket worker and I/O-thread placement is stated with each scaling result. |
-| Transport setup | Raw/DPDK uses the physical ports directly; sockets and RoCE use a network-namespace wire loopback |
+| CPU placement | Dedicated isolated CPUs for RDMA pollers and workers. Socket worker and I/O-thread placement is stated with each scaling result. |
+| Transport setup | Sockets and RoCE use a network-namespace wire loopback |
 
 These I/O-only diagnostics isolate polling, batching, queue, and CPU-placement
 effects. They are not cross-host performance claims.
 
-### Results summary for single-host loopback throughput
+#### Results summary for single-host loopback throughput
 
 | Stream / Protocol | Message size | Receive setup | Delivered <span class="unit">Gbps</span> |
 | ----------------- | -----------: | ------------- | -----------------------------------------: |
-| Raw Ethernet / GPUDirect (DPDK) | 8 KB | 1 RX queue | **98.7** |
 | Socket / RoCE | 8 KB | one receive queue, TX depth 512 | **96.4 ±0.1** |
 | Socket / TCP | 1 MiB | 4 RX workers | **97.7 ±0.2** |
 | Socket / UDP | 8 KiB | 4 RX workers | **64.7 ±0.7** |
 
-### Raw Ethernet / GPUDirect throughput by payload size
-
-| Payload | App <span class="unit">Gbps</span> |
-| ------- | -----------------------------------: |
-| 8000 B | **98.7** |
-| 4096 B | 98.5 |
-| 1024 B | 97.1 |
-
-#### Paced small-packet throughput
-
-| Payload | Offered rate | App <span class="unit">Gbps</span> |
-| ------- | -----------: | -----------------------------------: |
-| 256 B | 50 Gbps | **46.1 ±0.1** |
-| 64 B  | 24.5 Gbps | **20.1 ±0.1** |
-
-Unpaced 256 B and 64 B transmission overruns the receive buffer. The paced rows
-are the highest offered rates with no reported DPDK hardware-buffer discards.
-
-#### CPU utilization at 8 KB
-
-Batch size is 10,240 and transmission is unpaced.
-
-| Core            | Busy% | Note                            |
-| --------------- | ----: | ------------------------------- |
-| Master          |  3.7% | Orchestration only, mostly idle |
-| TX queue poller |  ~92% | Poll-mode busy-spin             |
-| RX queue poller |  ~92% | Poll-mode busy-spin             |
-
-The GPU is a DMA target in this test (SM and memory-controller utilization ~0%).
-
-### RoCE RC SEND throughput by message size
+#### RoCE RC SEND throughput by message size
 
 | Message size | TX depth | App <span class="unit">Gbps</span> |
 | -----------: | -------: | -----------------------------------: |
@@ -233,9 +321,9 @@ The GPU is a DMA target in this test (SM and memory-controller utilization ~0%).
 | 8 KiB | 512 | 96.4 ±0.1 |
 | 4 KiB | 512 | 57 ±1 |
 
-### TCP receive throughput
+#### TCP receive throughput
 
-#### Single-core throughput by message size
+##### Single-core throughput by message size
 
 | Message size | App <span class="unit">Gbps</span> |
 | ------------ | -----------------------------------: |
@@ -243,7 +331,7 @@ The GPU is a DMA target in this test (SM and memory-controller utilization ~0%).
 | 8000 B | 49.1 ±0.3 |
 | 1000 B | 13.2 ±0.1 |
 
-#### Multi-core throughput by worker count at 1 MiB
+##### Multi-core throughput by worker count at 1 MiB
 
 | Rx workers | App <span class="unit">Gbps</span> |
 | ---------: | -----------------------------------: |
@@ -251,7 +339,7 @@ The GPU is a DMA target in this test (SM and memory-controller utilization ~0%).
 | 2 | 79 ±2 |
 | 4 | **97.7 ±0.2** |
 
-### UDP throughput by message size
+#### UDP throughput by message size
 
 | Message size | Pacer target | App <span class="unit">Gbps</span> |
 | -----------: | -----------: | -----------------------------------: |
@@ -259,7 +347,7 @@ The GPU is a DMA target in this test (SM and memory-controller utilization ~0%).
 | 1000 B  | 6 Gbps  | 5.0 ±0.1 |
 | 65507 B | 15 Gbps | 15 |
 
-#### UDP throughput by worker count at 8 KB
+##### UDP throughput by worker count at 8 KB
 
 | RX workers | Pacer target / worker | App <span class="unit">Gbps</span> |
 | ---------: | ---------------------: | -----------------------------------: |
