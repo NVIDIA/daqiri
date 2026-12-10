@@ -23,7 +23,7 @@ capabilities. Start with the hardware you plan to exercise.
 | **Linux host** | All paths | Linux kernel 5.15+; Ubuntu 22.04 or 24.04 recommended |
 | **NVIDIA NIC** | Raw Ethernet, RoCE, GPUDirect | ConnectX-6 Dx or later. Packet pacing, accurate timed transmission, and hardware reorder require ConnectX-7 or later. |
 | **NVIDIA GPU** | GPUDirect and GPU post-processing | RTX or Data Center GPU. GeForce is not supported. |
-| **Hugepages** | DPDK Raw Ethernet or `kind: huge` memory regions | Reserved hugepages on the host or in the container runtime environment. |
+| **Hugepages** | `kind: huge` memory regions | Reserved hugepages on the host or in the container runtime environment. |
 
 Supported platforms include NVIDIA Data Center systems, NVIDIA IGX, NVIDIA DGX
 Spark, and `x86_64` systems with the NIC/GPU requirements above.
@@ -31,7 +31,7 @@ Spark, and `x86_64` systems with the NIC/GPU requirements above.
 ### Required Libraries And Tools
 
 The container build is the recommended starting point because it bundles the
-user-space libraries and builds the patched DPDK used by DAQIRI. For bare-metal
+user-space libraries required by DAQIRI. For bare-metal
 builds, install the matching packages yourself by following the
 [Bare-Metal CMake Build](tutorials/bare-metal-cmake-build.md) tutorial.
 
@@ -39,7 +39,6 @@ builds, install the matching packages yourself by following the
 |---|---|---|
 | **CUDA Toolkit 12.2+** | Build and GPU paths | The container currently ships CUDA 13.1. CUDA Toolkit 13.0+ adds the default GB10 (`sm_121`) build target. |
 | **CMake 3.20+ and C++ build tools** | All source builds | `cmake`, a C++ compiler, `git`, `pkg-config`, Python, and standard build tooling. |
-| **DPDK** | DPDK Raw Ethernet engine | Included in the DAQIRI container and patched for dma-buf GPUDirect, so `nvidia-peermem` is not required inside the container. |
 | **libibverbs / librdmacm / mlx5 provider** | RoCE and ibverbs Raw Ethernet engine | Needed for `roce://` socket endpoints and the pure-DevX ibverbs raw engine. |
 | **NIC diagnostic utilities** | System setup and benchmarks | `ibstat`, `ibv_devinfo`, `ibdev2netdev`, `mlnx_perf`, `mlxconfig`, and related tools are strongly recommended. |
 | **Vendored submodules** | All source builds | `third_party/yaml-cpp` and `third_party/spdlog`; initialize submodules before configuring. |
@@ -60,28 +59,28 @@ builds, install the matching packages yourself by following the
 
 Choose either the container build or a bare-metal CMake build. The container is
 the recommended first pass because it carries the DAQIRI source build, patched
-DPDK, CUDA user-space dependencies, and RDMA libraries in one image.
+CUDA user-space dependencies, and RDMA libraries in one image.
 
 === "Container build (recommended)"
 
     ```bash
     git clone git@github.com:NVIDIA/daqiri.git
     cd daqiri
-    BASE_TARGET=dpdk DAQIRI_ENGINE="dpdk ibverbs" scripts/build-container.sh
+    BASE_TARGET=rdma DAQIRI_ENGINE="ibverbs" scripts/build-container.sh
     ```
 
     IGX Thor ships CUDA 13.0. Match that version instead of the default CUDA
     13.1 image:
 
     ```bash
-    CUDA_VERSION=13.0.0 BASE_TARGET=dpdk DAQIRI_ENGINE="dpdk ibverbs" \
+    CUDA_VERSION=13.0.0 BASE_TARGET=rdma DAQIRI_ENGINE="ibverbs" \
       scripts/build-container.sh
     ```
 
     Use `BASE_IMAGE=torch` when you need the Torch or TensorRT dependencies:
 
     ```bash
-    BASE_IMAGE=torch BASE_TARGET=dpdk DAQIRI_ENGINE="dpdk ibverbs" scripts/build-container.sh
+    BASE_IMAGE=torch BASE_TARGET=rdma DAQIRI_ENGINE="ibverbs" scripts/build-container.sh
     ```
 
     This selects the base image only; building the opt-in TensorRT example
@@ -91,15 +90,15 @@ DPDK, CUDA user-space dependencies, and RDMA libraries in one image.
 === "CMake build (bare-metal)"
 
     Bare-metal builds are supported, but the full setup depends on the host
-    distribution, DOCA/CUDA repositories, and DPDK install prefix. Follow
+    distribution, and DOCA/CUDA repositories. Follow
     [Bare-Metal CMake Build](tutorials/bare-metal-cmake-build.md) for the full
-    dependency list, DPDK patch workflow, installation checks, cleanup commands,
+    dependency list, installation checks, cleanup commands,
     and troubleshooting.
 
     ```bash
     git clone git@github.com:NVIDIA/daqiri.git
     cd daqiri
-    cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON -DDAQIRI_BUILD_PYTHON=OFF -DDAQIRI_ENGINE="dpdk ibverbs"
+    cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON -DDAQIRI_BUILD_PYTHON=OFF -DDAQIRI_ENGINE="ibverbs"
     cmake --build build -j
     cmake --install build --prefix /opt/daqiri
     ```
@@ -175,12 +174,12 @@ generator accepts explicit local values.
 
 Other smoke tests exist if you do not have a cable loopback, including
 [single-port hardware loopback without a cable](benchmarks/raw_benchmarking.md#single-port-hardware-loopback-without-a-cable)
-on supported NICs and software loopback when no NIC is available. For
+on supported NICs and a local UDP benchmark when no NIC is available. For
 those paths, or for throughput and latency measurements, follow the benchmark
 guide that matches your stream:
 
 - [Benchmarking overview](benchmarks/index.md): choose a stream type and engine.
-- [Raw Ethernet Benchmarking](benchmarks/raw_benchmarking.md): DPDK or ibverbs
+- [Raw Ethernet Benchmarking](benchmarks/raw_benchmarking.md): ibverbs
   raw packet benchmarks, loopback setup, flow programming, hardware reorder, and
   throughput measurement with `mlnx_perf`.
 - [Socket and RDMA Benchmarking](benchmarks/socket_benchmarking.md): UDP/TCP and

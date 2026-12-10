@@ -67,7 +67,7 @@ constexpr int kMaxWorkloadInflight = 63;
 // more receive/compute jitter before stalling reposts, bounded by the event pool
 // (kMaxWorkloadInflight) and the posted-receive window (rx_depth). Returns 0 when
 // unset, so the caller applies its computed default (min(rx_depth/2, 32)). Mirrors
-// parse_workload's stride. Ignored by the run()+sync() DPDK/socket path.
+// parse_workload's stride. Ignored by the run()+sync() socket path.
 int parse_workload_max_inflight(int argc, char** argv);
 
 // Lower-case name ("none"/"fft"/"gemm"); used for the cabled-loopback harness
@@ -104,7 +104,7 @@ class GpuWorkload {
   // fixed so 2*n^3 FLOPs/call stays constant across the I/O sweep (>0 required for
   // GEMM; <=0 falls back to the 1024 default). kind == None leaves the object an
   // inert no-op. sync_interval bounds outstanding GPU work (sync every N runs) for
-  // the run()+sync() callers (DPDK/socket); the RoCE path bounds work with events
+  // the run()+sync() callers (socket); the RoCE path bounds work with events
   // instead and ignores it. `fft_len` is the 1-D FFT transform length for the FFT
   // kind (>0; <=0 falls back to the 1024 default), ignored by the GEMM kinds.
   // Logs the chosen problem shape (GEMM n / FFT length+batch) and FLOP count so

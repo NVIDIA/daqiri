@@ -38,7 +38,7 @@ container:
 cmake -S . -B build \
   -DBUILD_SHARED_LIBS=ON \
   -DDAQIRI_BUILD_PYTHON=ON \
-  -DDAQIRI_ENGINE="dpdk ibverbs"
+  -DDAQIRI_ENGINE="ibverbs"
 cmake --build build -j
 cmake --install build --prefix /opt/daqiri
 ```
@@ -163,10 +163,8 @@ daqiri.shutdown()
 del gpu_owner
 ```
 
-Bindings may cover only a subset of regions. They are supported by DPDK, raw ibverbs, and
-RoCE/RDMA, but not direct TCP/UDP sockets. DPDK rejects external `huge` regions because EAL cannot
-preserve ownership of hugepage mappings that predate initialization; use `host`, `host_pinned`, or
-ibverbs/RDMA for caller-owned CPU hugepages.
+Bindings may cover only a subset of regions. They are supported by raw ibverbs and
+RoCE/RDMA.
 
 Parse without starting the engine:
 
@@ -176,7 +174,7 @@ if status == daqiri.Status.SUCCESS:
     print(parsed.common.engine_type)
 ```
 
-If GPU RX `reorder_configs` are configured for the DPDK engine, set one CUDA
+For software GPU RX reorder, set one CUDA
 stream per GPU reorder plan before pulling reordered bursts. Pass the CUDA
 stream as an integer address. Pass `0` to use the default stream. See the
 [Configuration YAML Reference](configuration.md#rx-reorder-configs)
@@ -544,7 +542,7 @@ owner thread to call the getter to poll completions. Indirect TX uses the worker
 Scheduled sends are supported on both engines; raw ibverbs additionally supports
 gathered segments, named endpoints, and shared-buffer clones. Clones need separate
 requests. Requested operations get individual signaled WQEs, which increases CQ
-traffic. Raw bursts with requests bypass multi-packet packing. DPDK and plain
+traffic. Raw bursts with requests bypass multi-packet packing. Plain
 UDP/TCP return `NOT_SUPPORTED`.
 
 For RDMA, `packet_index` selects a `SEND`, `RDMA_READ`, `RDMA_WRITE`, or
@@ -948,7 +946,7 @@ duplicate-free, and contain configured RX queue IDs. An unchanged five tuple
 stays on one queue; balanced packet totals require enough distinct, reasonably
 balanced tuples. Multi-queue RSS is unsupported for eCPRI and reorder-owned
 flows, and hardware creation errors are returned rather than falling back to a
-single queue. Use ordered `actions` when a raw DPDK or raw ibverbs dynamic rule needs hardware
+single queue. Use ordered `actions` when a raw ibverbs dynamic rule needs hardware
 VLAN pop or VXLAN/GRE/NVGRE decapsulation before the final queue action. On raw
 ibverbs, the async completion reports `NOT_SUPPORTED` for VLAN rules if the mlx5
 provider reports that non-root NIC steering is unsupported. Configure static TX
@@ -981,7 +979,7 @@ encapsulation and VLAN push under `tx.flows` in YAML.
 | `Status` | `SUCCESS`, `NULL_PTR`, `NO_FREE_BURST_BUFFERS`, `NO_FREE_PACKET_BUFFERS`, `NOT_READY`, `INVALID_PARAMETER`, `NO_SPACE_AVAILABLE`, `NOT_SUPPORTED`, `GENERIC_FAILURE`, `CONNECT_FAILURE`, `INTERNAL_ERROR`, `RESOURCE_IN_USE`, `ALREADY_EXISTS`, `END_OF_STREAM` |
 | `RDMAOpCode` | `CONNECT`, `SEND`, `RECEIVE`, `RDMA_WRITE`, `RDMA_WRITE_IMM`, `RDMA_READ`, `RDMA_READ_IMM`, `INVALID` |
 | `RDMACompletionType` | `RX`, `TX`, `INVALID` |
-| `EngineType` | `UNKNOWN`, `DEFAULT`, `DPDK`, `SOCKET`, `RDMA`, `IBVERBS` |
+| `EngineType` | `UNKNOWN`, `DEFAULT`, `SOCKET`, `RDMA`, `IBVERBS` |
 | `Direction` | `RX`, `TX`, `TX_RX` |
 | `BufferLocation` | `CPU`, `GPU`, `CPU_GPU_SPLIT` |
 | `MemoryKind` | `HOST`, `HOST_PINNED`, `HUGE`, `DEVICE`, `NULL_MR`, `INVALID` |

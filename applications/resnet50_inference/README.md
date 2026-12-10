@@ -21,7 +21,7 @@ New here? Run [software loopback smoke](#software-loopback-smoke-no-nic) first
 
 ```
 TX host:  pcap / synthetic → pcap_tx_worker → wire (int8 samples + header seq)
-RX host:  DPDK RX + GPU reorder (int8→fp16, packets_per_batch=4096)
+RX host:  Raw Ethernet RX + GPU reorder (int8→fp16, packets_per_batch=4096)
        → rx_producer_worker → InferenceQueue (SPSC)
        → inference_consumer_worker → TrtRunner (fp16 in) → FeatureSink
 ```
@@ -33,10 +33,10 @@ One reordered burst is one contiguous fp16 NCHW batch `[32,3,224,224]`. TRT read
 
 ```bash
 # Container with TensorRT
-BASE_IMAGE=torch BASE_TARGET=dpdk DAQIRI_ENGINE="dpdk ibverbs" scripts/build-container.sh
+BASE_IMAGE=torch BASE_TARGET=rdma DAQIRI_ENGINE="ibverbs" scripts/build-container.sh
 
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON \
-  -DDAQIRI_BUILD_PYTHON=OFF -DDAQIRI_ENGINE="dpdk ibverbs" -DDAQIRI_BUILD_APPLICATIONS=ON
+  -DDAQIRI_BUILD_PYTHON=OFF -DDAQIRI_ENGINE="ibverbs" -DDAQIRI_BUILD_APPLICATIONS=ON
 cmake --build build -j --target daqiri_resnet50_inference
 ```
 
@@ -93,17 +93,6 @@ sudo -E ./build/applications/resnet50_inference/daqiri_resnet50_inference \
 
 Expect: `kHALF` input binding, `set_reorder_cuda_stream OK`, per-class mean
 features with CIFAR-10 class names, clean shutdown.
-
-## Software loopback smoke (no NIC)
-
-```bash
-sudo ./build/applications/resnet50_inference/daqiri_resnet50_inference \
-  ./build/applications/resnet50_inference/configs/resnet50_sw_loopback.yaml \
-  --replay-once --dataset data/cifar10_resnet.pcap --expected-images 256
-```
-
-Uses `loopback: "sw"` / `address: "loopback"` (same pattern as
-`daqiri_bench_raw_sw_loopback.yaml`). No PCIe placeholders or cable required.
 
 ## Config keys (app `reorder:`)
 

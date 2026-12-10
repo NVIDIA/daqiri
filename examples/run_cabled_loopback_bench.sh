@@ -8,7 +8,6 @@
 # CPU/GPU/NIC counters, and emits one CSV row per cell into bench-results/.
 #
 # Drop sources per backend (per the report methodology):
-#   DPDK    : grep imissed/ierrors/rx_nombuf from bench log (DAQIRI_LOG_INFO).
 #   ibverbs : sum CQ errors and application/TX-ring packet drops from engine stats.
 #   RDMA    : grep "CQ error" lines from bench log (DAQIRI_LOG_ERROR).
 #   socket  : diff /proc/net/udp drops column (UDP, read inside the server netns);
@@ -17,7 +16,7 @@
 # Usage:
 #   ./run_cabled_loopback_bench.sh --platform dgx-spark|igx-thor [options] <backend> [mode]
 #   ./run_cabled_loopback_bench.sh --platform dgx-spark|igx-thor --show-hardware
-#     backend ∈ {dpdk, ibverbs, rdma, socket-udp, socket-tcp}
+#     backend ∈ {ibverbs, rdma, socket-udp, socket-tcp}
 #     mode    ∈ {smoke, sweep, drop-curve, drop-curve-matrix, latency}  (default: smoke)
 #
 # Options:
@@ -33,9 +32,8 @@
 #   WORKLOAD         — representative GPU workload run on the REAL received data
 #                      in the receive path (preceded by a reorder/gather step):
 #                      none (default) | fft | gemm (FP32) | gemm_fp16 (FP16
-#                      tensor-core matmul). Honoured by all backends (dpdk,
-#                      ibverbs, rdma, socket-udp, socket-tcp); recorded in the CSV post_process
-#                      column.
+#                      tensor-core matmul). Recorded in the CSV post_process
+#                      column for every backend.
 #   GEMM_DIM         — the square GEMM side length n (--workload-gemm-dim; default
 #                      1024), held fixed so FLOPs/call (2·n³) is constant. The
 #                      compute working set is n·n·elem_size, read from the front of
@@ -65,13 +63,13 @@
 # It compares direct and indirect polling across 64–8192-byte L2 frames.
 #
 # Hardware defaults live in scripts/resolve_benchmark_hardware.py. DAQIRI_GPU_UUID,
-# DPDK_{TX,RX}_PCI, DPDK_{TX,RX}_NETDEV, ETH_{SRC,DST}_ADDR, and the DAQIRI_*_CORE
+# RAW_{TX,RX}_PCI, RAW_{TX,RX}_NETDEV, ETH_{SRC,DST}_ADDR, and the DAQIRI_*_CORE
 # variables override resolved values for one-off experiments.
 #
 # rdma and socket-{udp,tcp} run split server/client processes inside the
 # dq_wire_server / dq_wire_client namespaces, so bring up the netns wire loopback
 # first (`scripts/setup_cabled_loopback_netns.sh --platform <platform> up`). Raw
-# dpdk/ibverbs runs use the default namespace and need the netns torn down.
+# ibverbs runs use the default namespace and need the netns torn down.
 #
 # Run inside the project container as root (per AGENTS.md).
 
@@ -87,7 +85,7 @@ usage() {
 Usage: run_cabled_loopback_bench.sh --platform dgx-spark|igx-thor [options] <backend> [mode]
        run_cabled_loopback_bench.sh --platform dgx-spark|igx-thor --show-hardware
 
-Backends: dpdk, ibverbs, rdma, socket-udp, socket-tcp
+Backends: ibverbs, rdma, socket-udp, socket-tcp
 Modes: smoke (default), sweep, drop-curve, drop-curve-matrix, latency (ibverbs only)
 
 Options may appear before or after the backend/mode:
@@ -208,17 +206,14 @@ GPU_MONITOR_ID="${DAQIRI_GPU_UUID:-$DEFAULT_GPU_UUID}"
 export CUDA_VISIBLE_DEVICES="$GPU_MONITOR_ID"
 
 MASTER_CORE="${DAQIRI_MASTER_CORE:-$DEFAULT_MASTER_CORE}"
-DPDK_TX_QUEUE_CORE="${DAQIRI_DPDK_TX_QUEUE_CORE:-$DEFAULT_DPDK_TX_QUEUE_CORE}"
-DPDK_RX_QUEUE_CORE="${DAQIRI_DPDK_RX_QUEUE_CORE:-$DEFAULT_DPDK_RX_QUEUE_CORE}"
-DPDK_TX_WORKER_CORE="${DAQIRI_DPDK_TX_WORKER_CORE:-$DEFAULT_DPDK_TX_WORKER_CORE}"
-DPDK_RX_WORKER_CORE="${DAQIRI_DPDK_RX_WORKER_CORE:-$DEFAULT_DPDK_RX_WORKER_CORE}"
+RAW_TX_QUEUE_CORE="${DAQIRI_RAW_TX_QUEUE_CORE:-$DEFAULT_RAW_TX_QUEUE_CORE}"
+RAW_RX_QUEUE_CORE="${DAQIRI_RAW_RX_QUEUE_CORE:-$DEFAULT_RAW_RX_QUEUE_CORE}"
+RAW_TX_WORKER_CORE="${DAQIRI_RAW_TX_WORKER_CORE:-$DEFAULT_RAW_TX_WORKER_CORE}"
+RAW_RX_WORKER_CORE="${DAQIRI_RAW_RX_WORKER_CORE:-$DEFAULT_RAW_RX_WORKER_CORE}"
 RDMA_CLIENT_RX_CORE="${DAQIRI_RDMA_CLIENT_RX_CORE:-$DEFAULT_RDMA_CLIENT_RX_CORE}"
 RDMA_CLIENT_TX_CORE="${DAQIRI_RDMA_CLIENT_TX_CORE:-$DEFAULT_RDMA_CLIENT_TX_CORE}"
 RDMA_SERVER_RX_CORE="${DAQIRI_RDMA_SERVER_RX_CORE:-$DEFAULT_RDMA_SERVER_RX_CORE}"
 RDMA_SERVER_TX_CORE="${DAQIRI_RDMA_SERVER_TX_CORE:-$DEFAULT_RDMA_SERVER_TX_CORE}"
-DPDK_MEMORY_KIND="${DAQIRI_DPDK_MEMORY_KIND:-$DEFAULT_DPDK_MEMORY_KIND}"
-DPDK_PAYLOAD_BATCHES="${DAQIRI_DPDK_PAYLOAD_BATCHES:-$DEFAULT_DPDK_PAYLOAD_BATCHES}"
-DPDK_PAYLOAD_PACING_GBPS="${DAQIRI_DPDK_PAYLOAD_PACING_GBPS:-$DEFAULT_DPDK_PAYLOAD_PACING_GBPS}"
 IBVERBS_MEMORY_KIND="${DAQIRI_IBVERBS_MEMORY_KIND:-$DEFAULT_IBVERBS_MEMORY_KIND}"
 IBVERBS_BATCH_SIZE="${DAQIRI_IBVERBS_BATCH_SIZE:-$DEFAULT_IBVERBS_BATCH_SIZE}"
 IBVERBS_NUM_BUFS="${DAQIRI_IBVERBS_NUM_BUFS:-$DEFAULT_IBVERBS_NUM_BUFS}"
@@ -252,11 +247,11 @@ python3 "$HARDWARE_RESOLVER" "${resolver_args[@]}" > "$OUT_DIR/resolved-hardware
 "$SCRIPT_DIR/bench_capture_environment.sh" "$OUT_DIR"
 if [[ "$MODE" == "latency" ]]; then
   DAQIRI_ETH_DST_ADDR="${ETH_DST_ADDR:-$DEFAULT_ETH_DST_ADDR}" \
-  DAQIRI_RX_NETDEV="${DPDK_RX_NETDEV:-$DEFAULT_DPDK_RX_NETDEV}" \
+  DAQIRI_RX_NETDEV="${RAW_RX_NETDEV:-$DEFAULT_RAW_RX_NETDEV}" \
   DAQIRI_MASTER_CORE="$MASTER_CORE" \
-  DAQIRI_DPDK_TX_QUEUE_CORE="$DPDK_TX_QUEUE_CORE" \
-  DAQIRI_DPDK_RX_QUEUE_CORE="$DPDK_RX_QUEUE_CORE" \
-  DAQIRI_DPDK_TX_WORKER_CORE="$DPDK_TX_WORKER_CORE" \
+  DAQIRI_RAW_TX_QUEUE_CORE="$RAW_TX_QUEUE_CORE" \
+  DAQIRI_RAW_RX_QUEUE_CORE="$RAW_RX_QUEUE_CORE" \
+  DAQIRI_RAW_TX_WORKER_CORE="$RAW_TX_WORKER_CORE" \
     python3 - "$REPO_DIR" "$BUILD_DIR" "$OUT_DIR" <<'LATENCY_PY'
 import csv
 import json
@@ -284,14 +279,14 @@ def make_config(hardware: dict, mode: str, memory: str, ptp: str) -> dict:
     for region in cfg["memory_regions"]:
         region["kind"] = memory
     for interface, direction in zip(cfg["interfaces"], ("tx", "rx")):
-        interface["address"] = hardware[f"DEFAULT_DPDK_{direction.upper()}_PCI"]
+        interface["address"] = hardware[f"DEFAULT_RAW_{direction.upper()}_PCI"]
         queue = interface[direction]["queues"][0]
         queue["poll_mode"] = mode
         if mode == "indirect":
             queue["batch_size"] = 1
-            queue["cpu_core"] = int(os.environ[f"DAQIRI_DPDK_{direction.upper()}_QUEUE_CORE"])
+            queue["cpu_core"] = int(os.environ[f"DAQIRI_RAW_{direction.upper()}_QUEUE_CORE"])
     bench = config["bench_latency"]
-    bench["cpu_core"] = int(os.environ["DAQIRI_DPDK_TX_WORKER_CORE"])
+    bench["cpu_core"] = int(os.environ["DAQIRI_RAW_TX_WORKER_CORE"])
     bench["eth_dst_addr"] = os.environ["DAQIRI_ETH_DST_ADDR"]
     bench["ptp_device"] = ptp
     return config
@@ -475,7 +470,7 @@ REPEATS="${REPEATS:-1}"
 # Representative GPU workload run on the REAL received data (after a reorder/
 # gather step) in the receive path: none | fft | gemm (FP32 SGEMM) | gemm_fp16
 # (mixed-precision FP16/tensor-core matmul, the inference-style GEMM). Recorded in
-# the CSV post_process column. Honoured by ALL backends (dpdk, ibverbs, rdma,
+# the CSV post_process column. Honoured by ALL backends (ibverbs, rdma,
 # socket-udp, socket-tcp). Default none = bare loopback (no GPU compute).
 WORKLOAD="${WORKLOAD:-none}"
 case "$WORKLOAD" in
@@ -510,7 +505,7 @@ fi
 # in-flight GPU work before the receive thread blocks on the oldest event
 # (--workload-max-inflight). Larger absorbs more jitter before stalling reposts;
 # clamped in the bench to the event pool (63) and rx_depth. Empty = bench default
-# (min(rx_depth/2, 32)). Ignored by the run()+sync() DPDK/socket path.
+# (min(rx_depth/2, 32)). Ignored by the run()+sync() socket path.
 MAX_INFLIGHT="${MAX_INFLIGHT:-}"
 if [[ -n "$MAX_INFLIGHT" && ! "$MAX_INFLIGHT" =~ ^[0-9]+$ ]]; then
   echo "Invalid MAX_INFLIGHT '$MAX_INFLIGHT' (expected a positive integer)" >&2; exit 1
@@ -555,31 +550,22 @@ FAILURES=0
 # Per-backend sweep matrices (see the platform performance reports).
 # Native-shape sizes are the leftmost entry; "matched 8K" cell is also included.
 case "$BACKEND" in
-  dpdk|ibverbs)
+  ibverbs)
     PAYLOADS_SWEEP=(8000 4096 1024 256 64)
     PAYLOADS_HEADLINE=(8000)
-    if [[ "$BACKEND" == "ibverbs" ]]; then
-      BATCHES_SWEEP=("$IBVERBS_BATCH_SIZE")
-      BATCHES_HEADLINE=("$IBVERBS_BATCH_SIZE")
-    else
-      BATCHES_SWEEP=(10240 4096 1024 256)
-      BATCHES_HEADLINE=(10240)
-    fi
+    BATCHES_SWEEP=("$IBVERBS_BATCH_SIZE")
+    BATCHES_HEADLINE=("$IBVERBS_BATCH_SIZE")
     PAIRS_SWEEP=(1)
     PAIRS_HEADLINE=(1)
     BENCH_BIN="$BUILD_DIR/examples/daqiri_bench_raw_gpudirect"
-    CPU_MASTER="$MASTER_CORE"; CPU_TX="$DPDK_TX_QUEUE_CORE"; CPU_RX="$DPDK_RX_QUEUE_CORE"
+    CPU_MASTER="$MASTER_CORE"; CPU_TX="$RAW_TX_QUEUE_CORE"; CPU_RX="$RAW_RX_QUEUE_CORE"
     ETH_DST_ADDR="${ETH_DST_ADDR:-$DEFAULT_ETH_DST_ADDR}"
     ETH_SRC_ADDR="${ETH_SRC_ADDR:-$DEFAULT_ETH_SRC_ADDR}"
-    # Resolve the tx_port (p0) / rx_port (p1) netdevs so each cell can assert wire
-    # transit via their *_phy SerDes counters -- the MLX5 bifurcated driver keeps
-    # these live even while the DPDK PMD owns the port, so a non-advancing
-    # rx_packets_phy flags the on-chip eswitch short-cut instead of a true cable
-    # loopback. Override DPDK_{TX,RX}_PCI / DPDK_{TX,RX}_NETDEV if auto-detect fails.
-    DPDK_TX_PCI="${DPDK_TX_PCI:-$DEFAULT_DPDK_TX_PCI}"
-    DPDK_RX_PCI="${DPDK_RX_PCI:-$DEFAULT_DPDK_RX_PCI}"
-    DPDK_TX_NETDEV="${DPDK_TX_NETDEV:-$DEFAULT_DPDK_TX_NETDEV}"
-    DPDK_RX_NETDEV="${DPDK_RX_NETDEV:-$DEFAULT_DPDK_RX_NETDEV}"
+    # Use PHY counters to verify that packets crossed the cable.
+    RAW_TX_PCI="${RAW_TX_PCI:-$DEFAULT_RAW_TX_PCI}"
+    RAW_RX_PCI="${RAW_RX_PCI:-$DEFAULT_RAW_RX_PCI}"
+    RAW_TX_NETDEV="${RAW_TX_NETDEV:-$DEFAULT_RAW_TX_NETDEV}"
+    RAW_RX_NETDEV="${RAW_RX_NETDEV:-$DEFAULT_RAW_RX_NETDEV}"
     ;;
   rdma)
     PAYLOADS_SWEEP=(8000000 1048576 65536 8192 4096)
@@ -593,9 +579,8 @@ case "$BACKEND" in
     # cpu_tx_pct and cpu_rx_pct reflect the active RoCE RC data path.
     CPU_MASTER="$MASTER_CORE"; CPU_TX="$RDMA_CLIENT_TX_CORE"; CPU_RX="$RDMA_SERVER_RX_CORE"
     # Resolve the server (RX) / client (TX) netdevs inside the wire-loopback
-    # namespaces so each cell can assert wire transit via *_phy SerDes counters,
-    # exactly like the dpdk path. RoCE loops over the SAME cable, so a non-advancing
-    # server rx_packets_phy flags the on-chip eswitch short-cut instead of a true
+    # namespaces to verify cable transit via *_phy SerDes counters. Flat
+    # server rx_packets_phy counters indicate an on-chip shortcut instead of a true
     # over-the-cable loopback -- the tell for a RoCE number above the ~99 Gb/s
     # 100GbE line-rate ceiling. Empty if the netns is not up yet (the per-cell check
     # then just skips with a WARN). Override RDMA_{SERVER,CLIENT}_NETDEV if needed.
@@ -651,8 +636,8 @@ if [[ "$BACKEND" == "rdma" || "$BACKEND" =~ ^socket- ]]; then
     echo "Missing namespace $SERVER_NS; run scripts/setup_cabled_loopback_netns.sh --platform $BENCH_PLATFORM up" >&2
     exit 1
   }
-  NETNS_CLIENT_NETDEV="$DEFAULT_DPDK_TX_NETDEV"
-  NETNS_SERVER_NETDEV="$DEFAULT_DPDK_RX_NETDEV"
+  NETNS_CLIENT_NETDEV="$DEFAULT_RAW_TX_NETDEV"
+  NETNS_SERVER_NETDEV="$DEFAULT_RAW_RX_NETDEV"
   [[ -n "$NETNS_CLIENT_NETDEV" && -n "$NETNS_SERVER_NETDEV" ]] || {
     echo "Could not resolve cabled netdevs in $CLIENT_NS and $SERVER_NS" >&2
     exit 1
@@ -721,9 +706,7 @@ if [[ -n "${PAIRS_OVERRIDE:-}" ]]; then
   done
 fi
 
-# All backends (dpdk, rdma, socket-udp, socket-tcp) now run the workload on real
-# received data, so the CSV post_process column records the requested workload
-# for every backend.
+# Every backend runs the workload on received data and records it in post_process.
 WORKLOAD_EFF="$WORKLOAD"
 
 DROP_CURVE_TARGETS=(1 5 10 25 50 75 100 0)  # 0 means unpaced (line rate)
@@ -773,10 +756,10 @@ preflight_hardware() {
   }
   local cores=("$MASTER_CORE")
   case "$BACKEND" in
-    dpdk|ibverbs)
-      cores+=("$DPDK_TX_QUEUE_CORE" "$DPDK_RX_QUEUE_CORE" "$DPDK_TX_WORKER_CORE" "$DPDK_RX_WORKER_CORE")
-      preflight_netdev "" "$DPDK_TX_NETDEV" || return 1
-      preflight_netdev "" "$DPDK_RX_NETDEV" || return 1
+    ibverbs)
+      cores+=("$RAW_TX_QUEUE_CORE" "$RAW_RX_QUEUE_CORE" "$RAW_TX_WORKER_CORE" "$RAW_RX_WORKER_CORE")
+      preflight_netdev "" "$RAW_TX_NETDEV" || return 1
+      preflight_netdev "" "$RAW_RX_NETDEV" || return 1
       ;;
     rdma)
       cores+=("$RDMA_CLIENT_RX_CORE" "$RDMA_CLIENT_TX_CORE" "$RDMA_SERVER_RX_CORE" "$RDMA_SERVER_TX_CORE")
@@ -804,17 +787,6 @@ preflight_hardware() {
 extract_field() {
   local prefix="$1" field="$2" file="$3"
   grep -E "^$prefix" "$file" | tail -n1 | grep -oE " $field=[^ ]+" | head -n1 | sed -E "s/.*$field=//"
-}
-
-# Sum DPDK drop counters from the engine log emitted via DAQIRI_LOG_INFO.
-parse_dpdk_drops() {
-  local log="$1"
-  local sum=0 v
-  for key in imissed ierrors rx_nombuf; do
-    v="$(grep -oE "$key=[0-9]+" "$log" 2>/dev/null | tail -n1 | sed -E "s/.*=//" || true)"
-    [[ -n "${v:-}" ]] && sum=$((sum + v))
-  done
-  echo "$sum"
 }
 
 parse_ibverbs_drops() {
@@ -894,7 +866,7 @@ cpu_busy_pct() {
 }
 
 # Sum a NIC *_phy SerDes counter (proves traffic crossed the cable, not an on-chip
-# eswitch short-cut). Empty netdev -> 0. Mirrors run_spark_mq_bench.sh's phy check.
+# eswitch short-cut). Empty netdev -> 0.
 # Optional third arg is a network namespace (the RoCE/socket wire loopback moves the
 # cabled netdevs into dq_wire_{server,client}); empty reads the current namespace.
 phy_counter() {
@@ -935,34 +907,24 @@ PACING_PY
 generate_yaml() {
   local out="$1" payload="$2" batch="$3" target_gbps="$4"
   case "$BACKEND" in
-    dpdk|ibverbs)
-      # DPDK retains the report's 8064-byte capacity; ibverbs right-sizes MPRQ strides.
-      local raw_memory_kind="$DPDK_MEMORY_KIND"
-      local raw_num_bufs=51200
-      local raw_buffer_size=8064
-      local raw_source_args=()
+    ibverbs)
+      local raw_buffer_size=$((payload + 64))
+      (( raw_buffer_size < 256 )) && raw_buffer_size=256
       local raw_pacing_args=()
       local raw_pacing_mbps
       raw_pacing_mbps="$(gbps_to_mbps "$target_gbps")" || return 1
       if [[ "$raw_pacing_mbps" != "0" ]]; then
         raw_pacing_args=(--pacing-mbps "$raw_pacing_mbps")
       fi
-      if [[ "$BACKEND" == "ibverbs" ]]; then
-        raw_memory_kind="$IBVERBS_MEMORY_KIND"
-        raw_num_bufs="$IBVERBS_NUM_BUFS"
-        raw_buffer_size=$((payload + 64))
-        (( raw_buffer_size < 256 )) && raw_buffer_size=256
-        raw_source_args=(--eth-src-addr "$ETH_SRC_ADDR")
-      fi
       python3 "$CONFIG_GEN" raw-pair \
-        --tx-address "$DPDK_TX_PCI" --rx-address "$DPDK_RX_PCI" \
-        --master-core "$MASTER_CORE" --engine "$BACKEND" --memory-kind "$raw_memory_kind" \
-        --tx-queue-cores "$DPDK_TX_QUEUE_CORE" --rx-queue-cores "$DPDK_RX_QUEUE_CORE" \
-        --tx-worker-cores "$DPDK_TX_WORKER_CORE" --rx-worker-cores "$DPDK_RX_WORKER_CORE" \
+        --tx-address "$RAW_TX_PCI" --rx-address "$RAW_RX_PCI" \
+        --master-core "$MASTER_CORE" --engine "$BACKEND" --memory-kind "$IBVERBS_MEMORY_KIND" \
+        --tx-queue-cores "$RAW_TX_QUEUE_CORE" --rx-queue-cores "$RAW_RX_QUEUE_CORE" \
+        --tx-worker-cores "$RAW_TX_WORKER_CORE" --rx-worker-cores "$RAW_RX_WORKER_CORE" \
         --payload-size "$payload" --buffer-size "$raw_buffer_size" \
-        --batch-size "$batch" --num-bufs "$raw_num_bufs" \
+        --batch-size "$batch" --num-bufs "$IBVERBS_NUM_BUFS" \
         "${raw_pacing_args[@]}" \
-        "${raw_source_args[@]}" \
+        --eth-src-addr "$ETH_SRC_ADDR" \
         --eth-dst-addr "$ETH_DST_ADDR" \
         --ip-src-addr 1.1.1.1 --ip-dst-addr 2.2.2.2 \
         --output "$out" || return 1
@@ -1138,8 +1100,8 @@ run_cell() {
   udp_before="$(snapshot_udp_nstat "$udp_ns")"
   tcp_before="$(snapshot_tcp_nstat "$tcp_ns")"
   local raw_priority_drop_before=0 raw_priority_drops=0
-  if [[ "$BACKEND" == "dpdk" || "$BACKEND" == "ibverbs" ]]; then
-    raw_priority_drop_before="$(priority_buffer_discards "$DPDK_RX_NETDEV")"
+  if [[ "$BACKEND" == "ibverbs" ]]; then
+    raw_priority_drop_before="$(priority_buffer_discards "$RAW_RX_NETDEV")"
   fi
 
   # Snapshot per-cpu stats just before the bench starts.
@@ -1157,20 +1119,20 @@ run_cell() {
     perf_netdev="$NETNS_SERVER_NETDEV"
     perf_prefix=(ip netns exec "$SERVER_NS")
   else
-    perf_netdev="$DPDK_RX_NETDEV"
+    perf_netdev="$RAW_RX_NETDEV"
   fi
   ( exec "${perf_prefix[@]}" mlnx_perf -i "$perf_netdev" -t 1 \
       > "$cell_dir/mlnx_perf_rx.txt" 2>&1 ) &
   mlnx_perf_pid=$!
 
-  # Run the bench. Stderr captures DAQIRI_LOG_* output (DPDK/RDMA drop sources).
+  # Run the bench. Stderr captures DAQIRI_LOG_* output (ibverbs/RDMA drop sources).
   local stdout="$cell_dir/stdout.txt"
   local stderr="$cell_dir/stderr.txt"
   local bench_rc=0
   local pkts="" bytes="" secs="" rx_pkts="" rx_bytes="" observed_max_rx_burst=0
 
   local bench_extra=()
-  if [[ "$target_gbps" != "0" && "$BACKEND" != "dpdk" && "$BACKEND" != "ibverbs" ]]; then
+  if [[ "$target_gbps" != "0" && "$BACKEND" != "ibverbs" ]]; then
     bench_extra+=(--target-gbps "$target_gbps")
   fi
   # Every backend honours --workload (runs it on real received data); none = skip.
@@ -1313,15 +1275,15 @@ run_cell() {
     # Snapshot the p0/p1 *_phy counters around the run to assert the packets crossed
     # the cable (tx_port -> rx_port over the wire), not the on-chip eswitch short-cut.
     local phy_tx_before phy_rx_before
-    phy_tx_before="$(phy_counter "$DPDK_TX_NETDEV" tx_packets_phy)"
-    phy_rx_before="$(phy_counter "$DPDK_RX_NETDEV" rx_packets_phy)"
+    phy_tx_before="$(phy_counter "$RAW_TX_NETDEV" tx_packets_phy)"
+    phy_rx_before="$(phy_counter "$RAW_RX_NETDEV" rx_packets_phy)"
     "$BENCH_BIN" "$yaml" --seconds "$RUN_SECONDS" "${bench_extra[@]}" \
         > "$stdout" 2> "$stderr" || bench_rc=$?
     local phy_tx_delta phy_rx_delta
-    phy_tx_delta=$(( $(phy_counter "$DPDK_TX_NETDEV" tx_packets_phy) - phy_tx_before ))
-    phy_rx_delta=$(( $(phy_counter "$DPDK_RX_NETDEV" rx_packets_phy) - phy_rx_before ))
+    phy_tx_delta=$(( $(phy_counter "$RAW_TX_NETDEV" tx_packets_phy) - phy_tx_before ))
+    phy_rx_delta=$(( $(phy_counter "$RAW_RX_NETDEV" rx_packets_phy) - phy_rx_before ))
     local raw_priority_drop_after
-    raw_priority_drop_after="$(priority_buffer_discards "$DPDK_RX_NETDEV")"
+    raw_priority_drop_after="$(priority_buffer_discards "$RAW_RX_NETDEV")"
     if (( raw_priority_drop_after >= raw_priority_drop_before )); then
       raw_priority_drops=$((raw_priority_drop_after - raw_priority_drop_before))
     else
@@ -1343,11 +1305,11 @@ run_cell() {
     # the packet count -- a bare ">0" would let a stray background packet false-pass
     # (the same hole the RoCE check had).
     local phy_min=$(( ${pkts:-0} / 2 ))
-    if [[ -z "$DPDK_RX_NETDEV" ]]; then
-      echo "ERROR: $cell could not resolve rx_port netdev ($DPDK_RX_PCI)" >&2
+    if [[ -z "$RAW_RX_NETDEV" ]]; then
+      echo "ERROR: $cell could not resolve rx_port netdev ($RAW_RX_PCI)" >&2
       bench_rc=90
     elif [[ "$phy_rx_delta" -lt "$phy_min" || "$phy_rx_delta" -le 0 ]]; then
-      echo "ERROR: $cell rx_packets_phy advanced only +$phy_rx_delta on $DPDK_RX_NETDEV (expected >= ~$phy_min)" >&2
+      echo "ERROR: $cell rx_packets_phy advanced only +$phy_rx_delta on $RAW_RX_NETDEV (expected >= ~$phy_min)" >&2
       bench_rc=90
     else
       echo "INFO: $cell wire OK -- p0 tx_packets_phy +$phy_tx_delta, p1 rx_packets_phy +$phy_rx_delta (>= $phy_min)" >&2
@@ -1390,10 +1352,6 @@ run_cell() {
   # Drops per backend.
   local drops drops_kind
   case "$BACKEND" in
-    dpdk)
-      drops=$(( $(parse_dpdk_drops "$stderr") + raw_priority_drops ))
-      drops_kind="dpdk-imissed+ierrors+nombuf+priority-buffer"
-      ;;
     ibverbs)
       drops=$(( $(parse_ibverbs_drops "$stderr") + raw_priority_drops ))
       drops_kind="ibverbs-cqe+ring+priority-buffer"
@@ -1488,13 +1446,7 @@ case "$MODE" in
     for p in "${PAYLOADS_SWEEP[@]}"; do
       cell_batches=("${BATCHES_SWEEP[@]}")
       cell_target=0
-      if [[ "$BACKEND" == "dpdk" && -z "${BATCHES_OVERRIDE:-}" ]]; then
-        payload_batch="$(payload_setting "$DPDK_PAYLOAD_BATCHES" "$p" "")"
-        if [[ -n "$payload_batch" ]]; then
-          cell_batches=("$payload_batch")
-        fi
-        cell_target="$(payload_setting "$DPDK_PAYLOAD_PACING_GBPS" "$p" 0)"
-      elif [[ "$BACKEND" == "ibverbs" && -z "${BATCHES_OVERRIDE:-}" ]]; then
+      if [[ "$BACKEND" == "ibverbs" && -z "${BATCHES_OVERRIDE:-}" ]]; then
         cell_batches=("$(payload_setting "$IBVERBS_PAYLOAD_BATCHES" "$p" "$IBVERBS_BATCH_SIZE")")
         cell_target="$(payload_setting "$IBVERBS_PAYLOAD_PACING_GBPS" "$p" 0)"
       fi

@@ -94,8 +94,8 @@ autodetect_ports() {
     resolved="$(python3 "$HARDWARE_RESOLVER" \
       --platform "$PLATFORM" --format shell)" || exit 1
     eval "$resolved"
-    [[ -z "$CLIENT_IF" ]] && CLIENT_IF="$DEFAULT_DPDK_TX_NETDEV"
-    [[ -z "$SERVER_IF" ]] && SERVER_IF="$DEFAULT_DPDK_RX_NETDEV"
+    [[ -z "$CLIENT_IF" ]] && CLIENT_IF="$DEFAULT_RAW_TX_NETDEV"
+    [[ -z "$SERVER_IF" ]] && SERVER_IF="$DEFAULT_RAW_RX_NETDEV"
   fi
   [[ -z "$CLIENT_RDMA" ]] && CLIENT_RDMA="$(rdma_for_netdev "$CLIENT_IF" || true)"
   [[ -z "$SERVER_RDMA" ]] && SERVER_RDMA="$(rdma_for_netdev "$SERVER_IF" || true)"

@@ -76,10 +76,6 @@ else()
         "mlx5 unicast self-loopback flag not found: ibverbs hardware loopback will be unavailable")
 endif()
 
-# The ibverbs engine no longer depends on DPDK: its rings/pools are the
-# libdpdk-free daqiri::Ring / daqiri::ObjectPool, and it drives the NIC through
-# libibverbs/mlx5dv directly.
-
 # verbs/mlx5dv: PUBLIC (daqiri_ibverbs_engine.h includes <infiniband/verbs.h> and <infiniband/mlx5dv.h>)
 target_include_directories(${ENGINE_TARGET} PUBLIC ${IBVERBS_INCLUDE_DIRS} ${MLX5_INCLUDE_DIRS})
 target_link_directories(${ENGINE_TARGET} PUBLIC ${IBVERBS_LIBRARY_DIRS} ${MLX5_LIBRARY_DIRS})

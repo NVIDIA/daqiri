@@ -36,7 +36,7 @@ transport setup and validation checks are described in
 | Network | Direct one- and two-link 100 GbE cross-host tests; MTU 9000 |
 | Host software | Ubuntu 24.04.4 LTS; Linux 6.17.0-1014-nvidia |
 | GPU software | NVIDIA driver 580.142; CUDA Toolkit 13.1.0 in the benchmark container |
-| DAQIRI build | Release; `DAQIRI_ENGINE="dpdk ibverbs"`; `DAQIRI_BUILD_APPLICATIONS=ON` when running the inference pipeline |
+| DAQIRI build | Release; ibverbs and socket support; `DAQIRI_BUILD_APPLICATIONS=ON` when running the inference pipeline |
 | CPU placement | For raw ibverbs, one CPU core polls both RX queues (one per link). Socket worker and I/O-thread placement is stated with each scaling result. |
 
 For raw Ethernet, App counts payload plus the 64 B header; Wire counts what the
@@ -210,7 +210,7 @@ Link checks during the runs showed both interfaces up with carrier at
 The Spark ran Ubuntu 24.04.4 LTS with Linux 6.17.0-1031-nvidia, NIC firmware
 28.51.1002, NVIDIA driver 610.43.02, and CUDA 13.1.80. Both NIC functions
 negotiated PCIe Gen5 x4. The test used jumbo frames and a Release build of
-DAQIRI 2026.11.0 with `DAQIRI_ENGINE="dpdk ibverbs"` at revision
+DAQIRI 2026.11.0 using the raw ibverbs engine at revision
 `130ada2`. Both test functions used 4096 B MRRS. Each measurement ran for
 12 seconds after 2 seconds of warmup.
 
@@ -269,10 +269,6 @@ and [`daqiri_bench_raw_tx_rx.yaml`](https://github.com/NVIDIA/daqiri/blob/main/e
 | 4160 | 101.8 | 100.6 |
 | 1088 | 97.8 | 96.5 |
 
-The 200 GbE raw loopback uses ibverbs through perftest. The
-[previous 100 GbE report](https://github.com/NVIDIA/daqiri/blob/a4bc614f64215adb2647366623067735545cd692/docs/benchmarks/performance-dgx-spark.md#single-host-loopback-benchmarks)
-has the DPDK small-packet throughput and CPU-utilization baselines.
-
 In every raw case, the application receive count plus the separately reported
 drain count matched the submitted frame count. The wire rates use 10 or 11
 samples per case.
@@ -296,7 +292,7 @@ measurements.
 | Network | Single-host wire loopback; MTU 9000 |
 | Host software | Ubuntu 24.04.4 LTS; Linux 6.17.0-1014-nvidia |
 | GPU software | NVIDIA driver 580.142; CUDA Toolkit 13.1.0 in the benchmark container |
-| DAQIRI build | Release; `DAQIRI_ENGINE="dpdk ibverbs"` |
+| DAQIRI build | Release; ibverbs and socket support |
 | CPU placement | Dedicated isolated CPUs for RDMA pollers and workers. Socket worker and I/O-thread placement is stated with each scaling result. |
 | Transport setup | Sockets and RoCE use a network-namespace wire loopback |
 

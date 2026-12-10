@@ -44,20 +44,15 @@ set(DAQIRI_BENCH_CONFIGS
   daqiri_bench_raw_tx_rx_pacing.yaml
   daqiri_bench_raw_tx_rx_hds.yaml
   daqiri_bench_raw_tx_rx_reorder_seq_1024.yaml
-  daqiri_bench_raw_tx_rx_reorder_seq_1024_cpu.yaml
-  daqiri_bench_raw_sw_loopback_reorder_seq_1024.yaml
   daqiri_bench_raw_tx_rx_reorder_quantize_seq_batch.yaml
   daqiri_bench_raw_rx_reorder_seq_ppb.yaml
   daqiri_bench_raw_rx_reorder_seq_batch.yaml
   daqiri_bench_raw_rx_multi_q.yaml
-  daqiri_bench_raw_sw_loopback.yaml
   daqiri_bench_raw_hw_loopback_ibverbs.yaml
   daqiri_bench_raw_latency_ibverbs.yaml
   daqiri_example_named_endpoints_tx_rx.yaml
   daqiri_example_dynamic_rx_flow.yaml
-  daqiri_example_gds_write_sw_loopback.yaml
   daqiri_example_gds_write_tx_rx.yaml
-  daqiri_example_pcap_writer_sw_loopback.yaml
   daqiri_example_pcap_writer_tx_rx.yaml
   daqiri_example_runtime_udp.yaml
   daqiri_bench_rdma_tx_rx.yaml
@@ -74,7 +69,7 @@ function(link_daqiri_bench target)
   target_compile_features(${target} PRIVATE cxx_std_17)
   if(NOT BUILD_SHARED_LIBS AND UNIX AND NOT APPLE)
     set(DAQIRI_EXAMPLE_STATIC_LIBS daqiri::daqiri)
-    foreach(engine IN ITEMS dpdk socket rdma ibverbs pcie)
+    foreach(engine IN ITEMS socket rdma ibverbs pcie)
       if(TARGET daqiri_${engine})
         list(APPEND DAQIRI_EXAMPLE_STATIC_LIBS daqiri_${engine})
       endif()
@@ -163,27 +158,11 @@ if(DAQIRI_ENABLE_PCIE)
   )
 endif()
 
-# Microbenchmark for the daqiri::Ring / daqiri::ObjectPool primitives. Always
-# built (the primitives are header-only); when the dpdk engine is present it also
-# compiles the rte_ring / rte_mempool comparison arm.
 add_executable(daqiri_pool_ring_bench pool_ring_bench.cpp)
 target_compile_features(daqiri_pool_ring_bench PRIVATE cxx_std_17)
 target_include_directories(daqiri_pool_ring_bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/..)
 find_package(Threads REQUIRED)
 target_link_libraries(daqiri_pool_ring_bench PRIVATE Threads::Threads)
-if(TARGET daqiri_dpdk)
-  find_package(PkgConfig)
-  pkg_check_modules(BENCH_DPDK QUIET IMPORTED_TARGET libdpdk)
-  if(NOT BENCH_DPDK_FOUND)
-    list(APPEND CMAKE_PREFIX_PATH "/opt/mellanox/dpdk/lib/${CMAKE_HOST_SYSTEM_PROCESSOR}-linux-gnu/")
-    pkg_check_modules(BENCH_DPDK QUIET IMPORTED_TARGET libdpdk)
-  endif()
-  if(BENCH_DPDK_FOUND)
-    target_compile_definitions(daqiri_pool_ring_bench PRIVATE BENCH_HAVE_DPDK=1)
-    target_link_libraries(daqiri_pool_ring_bench PRIVATE PkgConfig::BENCH_DPDK)
-  endif()
-endif()
-
 foreach(cfg IN LISTS DAQIRI_BENCH_CONFIGS)
   configure_file(${CMAKE_CURRENT_SOURCE_DIR}/${cfg} ${CMAKE_CURRENT_BINARY_DIR}/${cfg} COPYONLY)
 endforeach()

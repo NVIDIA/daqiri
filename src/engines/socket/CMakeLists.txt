@@ -21,9 +21,6 @@ target_include_directories(${ENGINE_TARGET} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 
 target_sources(${ENGINE_TARGET} PRIVATE daqiri_socket_engine.cpp runtime_socket.cpp)
 
-# The socket engine no longer depends on DPDK: engine.h is libdpdk-free and the
-# engine only uses Linux sockets (plus the rdma engine for its RoCE path).
-
 # RoCE-under-socket delegates to the ibverbs/rdma engine when it is built
 # (DAQIRI_ENGINE includes "ibverbs"). Without it, the socket engine still
 # provides UDP/TCP; its RoCE path is compiled out (see DAQIRI_ENGINE_RDMA).

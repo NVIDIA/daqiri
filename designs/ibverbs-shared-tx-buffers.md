@@ -28,9 +28,7 @@ The payload is stored once and read by the NIC for each transmission. This
 saves payload allocation and copying, but each packet still consumes send
 queue capacity and network bandwidth.
 
-This follows the storage ownership principle used by
-[DPDK indirect buffers](https://doc.dpdk.org/guides/prog_guide/mbuf_lib.html#direct-and-indirect-buffers),
-without introducing a DPDK dependency into ibverbs. The release boundary is
+The release boundary is
 local TX completion, which establishes that the NIC no longer needs the
 gathered bytes; it does not acknowledge delivery to the remote application.
 The [rdma-core send contract](https://raw.githubusercontent.com/linux-rdma/rdma-core/master/libibverbs/man/ibv_post_send.3)

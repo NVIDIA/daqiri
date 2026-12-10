@@ -5,7 +5,7 @@ hide:
 
 # Raw Ethernet Benchmarking
 
-DAQIRI provides raw Ethernet benchmark applications that use the DPDK or ibverbs engine to drive an NVIDIA NIC directly. This page walks through `daqiri_bench_raw_gpudirect`, the TX/RX loopback config, and the raw Ethernet checks needed before interpreting throughput results.
+DAQIRI provides raw Ethernet benchmark applications that use the ibverbs engine to drive an NVIDIA NIC directly. This page walks through `daqiri_bench_raw_gpudirect`, the TX/RX loopback config, and the raw Ethernet checks needed before interpreting throughput results.
 
 Make sure to [build the DAQIRI library](../getting-started.md#build-the-daqiri-library) beforehand.
 
@@ -17,7 +17,7 @@ Make sure to [build the DAQIRI library](../getting-started.md#build-the-daqiri-l
 
 ## Configure hugepages first
 
-Size the hugepage pool to your YAML's `memory_regions` plus DPDK overhead before running. DAQIRI's preflight aborts with an actionable error (and the exact `echo N | sudo tee …` to fix it) if the pool is too small, so the simplest workflow is: run once, copy-paste the recommendation. To check current state:
+Reserve enough hugepage capacity on the configured NUMA nodes if your YAML uses `kind: huge`. Check the current pool with:
 
 ```bash
 grep Huge /proc/meminfo
@@ -27,7 +27,7 @@ For a persistent allocation across reboots, use the grub recipe in [Step 4 of Sy
 
 ## Running the DAQIRI container
 
-If you built DAQIRI using the container approach, use the following command to launch the container with Raw Ethernet (DPDK) and GPU support. The host system must be fully configured (see [System Configuration](../tutorials/system_configuration.md)) before the container can access the NIC and GPU hardware.
+If you built DAQIRI using the container approach, use the following command to launch the container with Raw Ethernet and GPU support. The host system must be fully configured (see [System Configuration](../tutorials/system_configuration.md)) before the container can access the NIC and GPU hardware.
 
 ```bash
 docker run --rm -it --privileged \
@@ -41,10 +41,10 @@ docker run --rm -it --privileged \
 
     | Flag | Purpose |
     |------|---------|
-    | `--privileged` | DPDK requires raw access to NIC hardware, PCI devices, and hugepage files. |
+    | `--privileged` | Allows access to NIC and PCI devices. |
     | `--runtime=nvidia` | Makes the host GPU visible inside the container via the NVIDIA Container Toolkit |
-    | `--network=host` | Shares the host network namespace so DPDK can discover the physical NIC interfaces and their PCIe topology |
-    | `-v /dev/hugepages:/dev/hugepages` | Mounts the hugepage filesystem for DPDK memory allocation (`--privileged` alone does not cover mounted filesystems) |
+    | `--network=host` | Shares the host network namespace so DAQIRI can discover the physical NIC interfaces and their PCIe topology |
+    | `-v /dev/hugepages:/dev/hugepages` | Mounts the hugepage filesystem for configs that use hugepage-backed memory (`--privileged` alone does not cover mounted filesystems) |
 
 !!! warning "Hybrid iGPU + dGPU hosts (IGX Thor)"
 
@@ -70,7 +70,7 @@ docker run --rm -it --privileged \
 
     Start with [`daqiri_bench_raw_tx_rx.yaml`](https://github.com/nvidia/daqiri/blob/main/examples/daqiri_bench_raw_tx_rx.yaml) to see how the TX and RX configuration fits together. On a system configured per the [DGX Spark profile](../tutorials/system_configuration.md#dgx-spark-profile), adapt the NIC addresses, use `host_pinned` memory, place the queue and application workers on the high-frequency cores, and set the destination MAC to the receiving port. [Generate a raw-Ethernet pair](../config-generation.md#generate-a-raw-ethernet-pair) can apply those system parameters and produce the concrete loopback. The `rx_port` is `0002:01:00.1` (physical port p1), so read its MAC with `cat /sys/class/net/enP2p1s0f1np1/address`.
 
-    For multiple queues, [`daqiri_bench_raw_tx_rx_4q.yaml`](https://github.com/nvidia/daqiri/blob/main/examples/daqiri_bench_raw_tx_rx_4q.yaml) shows how queues, memory regions, flow steering, and application workers relate. [`run_cabled_loopback_bench.sh`](https://github.com/nvidia/daqiri/blob/main/examples/run_cabled_loopback_bench.sh) generates each single-queue benchmark cell from detected platform defaults, while [`run_spark_mq_bench.sh`](https://github.com/nvidia/daqiri/blob/main/examples/run_spark_mq_bench.sh) generates the Spark-specific `(TX, RX)` multi-queue combinations.
+    For multiple queues, use the [four-queue example](https://github.com/NVIDIA/daqiri/blob/main/examples/daqiri_bench_raw_tx_rx_4q.yaml) or pass lists of queue and worker cores to the [config generator](../config-generation.md#generate-a-raw-ethernet-pair).
 
 #### Cross-host two-DGX-Spark loopback
 
@@ -211,7 +211,7 @@ for lifecycle and ownership details.
 
 ### Hardware tunnel transform examples
 
-Raw DPDK and raw ibverbs builds can program hardware flow actions that push or
+Raw ibverbs builds can program hardware flow actions that push or
 encapsulate on TX and pop or decapsulate on RX. The application packet buffers
 remain pre-encap on TX and post-decap on RX; DAQIRI accounts for outer-header
 overhead when sizing MTU/wire frames.
@@ -303,7 +303,7 @@ interfaces:
 
 To run the benchmarking application to run a loopback on your system, you'll need to modify the `bench_tx` section which configures the application itself, to create the packet headers, pin the application TX worker, and direct the packets to the NIC. Make sure to remove the template brackets `< >`.
 
-- `eth_dst_addr` with the MAC address (and not the PCIe address) of the NIC interface you want to use for Rx. You can get the MAC address of your `if_name` interface with `#!bash cat /sys/class/net/$if_name/address`. Keep this field for DPDK and loopback configurations. A cross-host raw ibverbs configuration may omit it when the TX netdev has a usable IPv4 address and route; the benchmark then resolves `ip_dst_addr` through Linux routing and ARP once before its TX loop:
+- `eth_dst_addr` with the MAC address (and not the PCIe address) of the NIC interface you want to use for Rx. You can get the MAC address of your `if_name` interface with `#!bash cat /sys/class/net/$if_name/address`. Keep this field for loopback configurations. A cross-host raw ibverbs configuration may omit it when the TX netdev has a usable IPv4 address and route; the benchmark then resolves `ip_dst_addr` through Linux routing and ARP once before its TX loop:
 - `cpu_core` with the CPU core for the benchmark application's TX thread. This is separate from the DAQIRI TX queue `cpu_core`; use a different isolated core when you have one, or deliberately share when the machine has a tight core budget.
 
 ```yaml hl_lines="3 5"
@@ -311,7 +311,7 @@ bench_tx:
 - interface_name: "tx_port" # Name of the TX port from the daqiri config
   cpu_core: 10              # Benchmark application TX thread affinity
   ...
-  eth_dst_addr: <00:00:00:00:00:00> # Explicit MAC for DPDK or loopback
+  eth_dst_addr: <00:00:00:00:00:00> # Explicit MAC for loopback
   ...
 ```
 
@@ -322,7 +322,7 @@ bench_tx:
     - interface_name: "tx_port" # Name of the TX port from the daqiri config
       cpu_core: 10              # Benchmark application TX thread affinity
       ...
-      eth_dst_addr: 48:b0:2d:ee:83:ad # Explicit MAC for DPDK or loopback
+      eth_dst_addr: 48:b0:2d:ee:83:ad # Explicit MAC for loopback
       ...
     ```
 
@@ -332,7 +332,7 @@ bench_tx:
     - The benchmark reuses the resolved MAC for the entire run; it does not monitor Linux neighbor changes. Long-running applications should define their own refresh policy and call `resolve_ipv4_mac()` again when a peer, gateway, route, link, or namespace may have changed. See [Destination MAC resolution](../concepts.md#destination-mac-resolution).
     - `cpu_core` - the benchmark application's own TX worker thread affinity. Set the matching `bench_rx.cpu_core` for RX workers too. These app-thread fields are distinct from the DAQIRI queue `cpu_core` values that poll the NIC.
     - We ignore the IP fields (`ip_src_addr`, `ip_dst_addr`) for now, as we are testing on a layer 2 network by just connecting a cable between the two interfaces on our system, therefore having mock values has no impact.
-    - You might have noted the lack of an `eth_src_addr` field in this `bench_tx` section. The DPDK `tx_eth_src` egress flow rewrites the source MAC from the TX interface. For an ibverbs benchmark profile, supply the TX port MAC as `eth_src_addr` because the benchmark copies a complete packet-header template into its buffers.
+    - Supply the TX port MAC as `eth_src_addr` because the benchmark copies a complete packet-header template into its buffers.
 
 ## Run the loopback test
 
@@ -482,7 +482,6 @@ flow programming test.
 
 | Step | Command / action | Expected |
 |------|------------------|----------|
-| Build smoke | `daqiri_bench_raw_sw_loopback.yaml --seconds 5` | Init succeeds, no NIC flows created |
 | Cable-free NIC flow smoke | `daqiri_bench_raw_hw_loopback_ibverbs.yaml --seconds 5` (filled placeholders, NIC still enumerated) | TX and RX complete through one mlx5 port; physical-link counters remain flat |
 | Good NIC config | `daqiri_bench_raw_tx_rx.yaml` (filled placeholders, cabled NIC) | Init succeeds; RX and `tx_eth_src` flows programmed |
 | Dynamic RX flow config | `daqiri_example_dynamic_rx_flow.yaml` with `daqiri_example_dynamic_rx_flow` | Starts with `flow_isolation: true` and no `rx.flows`, drops unmatched traffic, tests scalar queue rules, then varies UDP source ports and verifies one `[0, 1]` RSS rule reaches both queues with the expected flow ID and tolerance |
@@ -497,10 +496,8 @@ flow programming test.
 To meter the transmit side at a fixed rate in hardware, set a per-queue `pacing_mbps` cap
 on the TX queue. [`daqiri_bench_raw_tx_rx_pacing.yaml`](https://github.com/nvidia/daqiri/blob/main/examples/daqiri_bench_raw_tx_rx_pacing.yaml)
 is the loopback config above with `pacing_mbps: 10000` (10 Gbps) on the TX queue. Pacing is
-supported by both raw engines on ConnectX-7 or later. The example uses the default ibverbs
-engine; add `engine: "dpdk"` beside `stream_type: "raw"` to exercise the DPDK path. The NIC
-meters the queue out so its average TX rate stays at or below the configured value. The ibverbs
-path uses the mlx5 packet-pacing rate table rather than per-packet WAIT WQEs; firmware defaults determine
+supported on ConnectX-7 or later. The NIC meters the queue out so its average TX rate stays at or below the configured value. The ibverbs
+path uses the mlx5 packet-pacing rate table. Firmware defaults determine
 the allowed burst size unless configured outside DAQIRI.
 
 ```bash
@@ -511,12 +508,6 @@ Validate the cap from the `RX complete:` line: `Gbps = bytes * 8 / seconds / 1e9
 `pacing_mbps: 10000` the achieved rate should sit at or just below 10 Gbps regardless of
 link speed. Change `pacing_mbps` (or set it to `0` to disable pacing and send at line rate)
 and re-run to see the cap move.
-
-The DPDK path requires ConnectX-7 or later native wait-on-time `SEND_ON_TIMESTAMP` support; if unavailable,
-it logs a warning and runs at line rate. The ibverbs path requires ConnectX-7 or later plus
-packet-pacing support for RAW_PACKET QPs and, when the driver reports a supported range, a rate
-within that range. Older drivers that omit the range defer the check to the provider when applying
-the rate; unsupported requests still fail initialization instead of silently ignoring the cap.
 
 ## Tune RDMA SEND completion signaling
 
@@ -543,7 +534,7 @@ Grafana beside the benchmark process.
 Build the container with metrics enabled:
 
 ```bash
-DAQIRI_ENABLE_OTEL_METRICS=ON DAQIRI_ENGINE="dpdk ibverbs" scripts/build-container.sh
+DAQIRI_ENABLE_OTEL_METRICS=ON DAQIRI_ENGINE="ibverbs" scripts/build-container.sh
 ```
 
 Before starting the stack, fill in the required `<placeholders>` in the benchmark
@@ -561,150 +552,6 @@ Prometheus scrapes `http://localhost:9464/metrics`, and Grafana serves the
 `DAQIRI OpenTelemetry Metrics` dashboard at `http://localhost:3000`. The
 throughput panel reports payload counter rates in `Gb/s` for each active
 interface and queue.
-
-??? abstract "See an example output"
-
-    This is an illustrative excerpt. Source line numbers and pointer values vary by build.
-
-    ```log
-    [INFO] /workspace/daqiri/src/../include/daqiri/common.h:1045: Finished reading DAQIRI configuration
-    [INFO] /workspace/daqiri/src/engines/dpdk/daqiri_dpdk_engine.cpp:1732: Attempting to use 2 ports for high-speed network
-    [INFO] /workspace/daqiri/src/engines/dpdk/daqiri_dpdk_engine.cpp:1741: Setting DPDK log level to: Info
-    [INFO] /workspace/daqiri/src/engines/dpdk/daqiri_dpdk_engine.cpp:1775: DPDK EAL arguments: operator --file-prefix=vwcrlqhfkb -l 3,11,9 --log-level=error --log-level=pmd.net.mlx5:info --iova-mode=va -a 0005:03:00.0,txq_inline_max=0,dv_flow_en=2 -a 0005:03:00.1,txq_inline_max=0,dv_flow_en=2 
-    [INFO] /workspace/daqiri/src/engines/dpdk/daqiri_dpdk_engine.cpp:1799: tx_port (0005:03:00.0): identified as port 0
-    [INFO] /workspace/daqiri/src/engines/dpdk/daqiri_dpdk_engine.cpp:1799: rx_port (0005:03:00.1): identified as port 1
-    [INFO] /workspace/daqiri/src/engines/dpdk/daqiri_dpdk_engine.cpp:1809: Creating dummy RX and TX queues
-    [INFO] /workspace/daqiri/src/engines/dpdk/daqiri_dpdk_engine.cpp:1591: Port 0 has no RX queues. Creating dummy queue.
-    [INFO] /workspace/daqiri/src/engines/dpdk/daqiri_dpdk_engine.cpp:1624: Port 1 has no TX queues. Creating dummy queue.
-    [INFO] /workspace/daqiri/src/engines/dpdk/daqiri_dpdk_engine.cpp:1542: Adjusting buffer size to 9228 for headroom
-    [INFO] /workspace/daqiri/src/engines/dpdk/daqiri_dpdk_engine.cpp:1542: Adjusting buffer size to 9228 for headroom
-    [INFO] /workspace/daqiri/src/engines/dpdk/daqiri_dpdk_engine.cpp:1542: Adjusting buffer size to 8192 for headroom
-    [INFO] /workspace/daqiri/src/engines/dpdk/daqiri_dpdk_engine.cpp:1542: Adjusting buffer size to 8192 for headroom
-    [INFO] /workspace/daqiri/src/engine.cpp:175: Registering memory regions
-    [INFO] /workspace/daqiri/src/engine.cpp:236: Successfully allocated memory region MR_Unused_TX_P1 at 0x16d9bf580 type 2 with 9100 bytes (32768 elements @ 9228 bytes total 302383104)
-    [INFO] /workspace/daqiri/src/engine.cpp:236: Successfully allocated memory region MR_Unused_P0 at 0x15b95f500 type 2 with 9100 bytes (32768 elements @ 9228 bytes total 302383104)
-    [INFO] /workspace/daqiri/src/engine.cpp:236: Successfully allocated memory region Data_RX_GPU at 0xffff34000000 type 3 with 8064 bytes (32768 elements @ 8192 bytes total 268435456)
-    [INFO] /workspace/daqiri/src/engine.cpp:236: Successfully allocated memory region Data_TX_GPU at 0xffff24000000 type 3 with 8064 bytes (32768 elements @ 8192 bytes total 268435456)
-    [INFO] /workspace/daqiri/src/engine.cpp:249: Finished allocating memory regions
-    [INFO] /workspace/daqiri/src/engine.cpp:314: dma-buf supported for device 0
-    [INFO] /workspace/daqiri/src/engine.cpp:324: dma-buf GPU buffer address at 0xffff24000000 aligned at 0xffff24000000 with aligned size 268435456
-    [INFO] /workspace/daqiri/src/engine.cpp:364: Successfully registered external memory for Data_TX_GPU
-    [INFO] /workspace/daqiri/src/engine.cpp:314: dma-buf supported for device 0
-    [INFO] /workspace/daqiri/src/engine.cpp:324: dma-buf GPU buffer address at 0xffff34000000 aligned at 0xffff34000000 with aligned size 268435456
-    [INFO] /workspace/daqiri/src/engine.cpp:364: Successfully registered external memory for Data_RX_GPU
-    [INFO] /workspace/daqiri/src/engine.cpp:277: Mapped external memory descriptor for 0xffff34000000 to device 0
-    [INFO] /workspace/daqiri/src/engine.cpp:277: Mapped external memory descriptor for 0xffff24000000 to device 0
-    [INFO] /workspace/daqiri/src/engine.cpp:277: Mapped external memory descriptor for 0xffff34000000 to device 1
-    [INFO] /workspace/daqiri/src/engine.cpp:277: Mapped external memory descriptor for 0xffff24000000 to device 1
-    [INFO] /workspace/daqiri/src/engines/dpdk/daqiri_dpdk_engine.cpp:1850: DPDK init (0005:03:00.0) -- RX: ENABLED TX: ENABLED
-    [INFO] /workspace/daqiri/src/engines/dpdk/daqiri_dpdk_engine.cpp:1863: Configuring RX queue: UNUSED_P0_Q0 (0) on port 0
-    [INFO] /workspace/daqiri/src/engines/dpdk/daqiri_dpdk_engine.cpp:1896: Created mempool RXP_P0_Q0_MR0 : mbufs=32768 elsize=9228 ptr=0x17fca4380
-    [INFO] /workspace/daqiri/src/engines/dpdk/daqiri_dpdk_engine.cpp:1955: Configuring TX queue: tx_q_0 (0) on port 0
-    [INFO] /workspace/daqiri/src/engines/dpdk/daqiri_dpdk_engine.cpp:1981: Created mempool TXP_P0_Q0_MR0 : mbufs=32768 elsize=8064 ptr=0x148cdc980
-    [INFO] /workspace/daqiri/src/engines/dpdk/daqiri_dpdk_engine.cpp:1995: Max frame needed - RX: 0 TX: 8064
-    [INFO] /workspace/daqiri/src/engines/dpdk/daqiri_dpdk_engine.cpp:2012: Setting port config for port 0 mtu:8046
-    [INFO] /workspace/daqiri/src/engines/dpdk/daqiri_dpdk_engine.cpp:2026: Enabling RX scatter offload for single-segment RX queues (min buffer size: 9100)
-    [INFO] /workspace/daqiri/src/engines/dpdk/daqiri_dpdk_engine.cpp:2062: Initializing port 0 with 1 RX queues and 1 TX queues...
-    [INFO] /workspace/daqiri/src/engines/dpdk/daqiri_dpdk_engine.cpp:2079: Successfully configured ethdev
-    [INFO] /workspace/daqiri/src/engines/dpdk/daqiri_dpdk_engine.cpp:2091: Successfully set descriptors to 8192/8192
-    [INFO] /workspace/daqiri/src/engines/dpdk/daqiri_dpdk_engine.cpp:2106: Port 0 not in isolation mode
-    [INFO] /workspace/daqiri/src/engines/dpdk/daqiri_dpdk_engine.cpp:2115: Setting up port:0, queue:0, Num scatter:1 pool:0x17fca4380
-    [INFO] /workspace/daqiri/src/engines/dpdk/daqiri_dpdk_engine.cpp:2136: Successfully setup RX port 0 queue 0
-    [INFO] /workspace/daqiri/src/engines/dpdk/daqiri_dpdk_engine.cpp:2158: Successfully set up TX queue 0/0
-    [INFO] /workspace/daqiri/src/engines/dpdk/daqiri_dpdk_engine.cpp:2163: Enabling promiscuous mode for port 0
-    [INFO] /workspace/daqiri/src/engines/dpdk/daqiri_dpdk_engine.cpp:2177: Successfully started port 0
-    [INFO] /workspace/daqiri/src/engines/dpdk/daqiri_dpdk_engine.cpp:2180: Port 0, MAC address: 48:B0:2D:F4:04:23
-    [INFO] /workspace/daqiri/src/engines/dpdk/daqiri_dpdk_engine.cpp:2891: Applying tx_eth_src offload for port 0
-    [INFO] /workspace/daqiri/src/engines/dpdk/daqiri_dpdk_engine.cpp:1850: DPDK init (0005:03:00.1) -- RX: ENABLED TX: ENABLED
-    [INFO] /workspace/daqiri/src/engines/dpdk/daqiri_dpdk_engine.cpp:1863: Configuring RX queue: rq_q_0 (0) on port 1
-    [INFO] /workspace/daqiri/src/engines/dpdk/daqiri_dpdk_engine.cpp:1896: Created mempool RXP_P1_Q0_MR0 : mbufs=32768 elsize=8192 ptr=0x147d6a980
-    [INFO] /workspace/daqiri/src/engines/dpdk/daqiri_dpdk_engine.cpp:1908: Max packet size needed for RX: 8064
-    [INFO] /workspace/daqiri/src/engines/dpdk/daqiri_dpdk_engine.cpp:1955: Configuring TX queue: UNUSED_TX_P1_Q0 (0) on port 1
-    [INFO] /workspace/daqiri/src/engines/dpdk/daqiri_dpdk_engine.cpp:1981: Created mempool TXP_P1_Q0_MR0 : mbufs=32768 elsize=9100 ptr=0x1470e9e00
-    [INFO] /workspace/daqiri/src/engines/dpdk/daqiri_dpdk_engine.cpp:1995: Max frame needed - RX: 8064 TX: 0
-    [INFO] /workspace/daqiri/src/engines/dpdk/daqiri_dpdk_engine.cpp:2012: Setting port config for port 1 mtu:8046
-    [INFO] /workspace/daqiri/src/engines/dpdk/daqiri_dpdk_engine.cpp:2026: Enabling RX scatter offload for single-segment RX queues (min buffer size: 8064)
-    [INFO] /workspace/daqiri/src/engines/dpdk/daqiri_dpdk_engine.cpp:2062: Initializing port 1 with 1 RX queues and 1 TX queues...
-    [INFO] /workspace/daqiri/src/engines/dpdk/daqiri_dpdk_engine.cpp:2079: Successfully configured ethdev
-    [INFO] /workspace/daqiri/src/engines/dpdk/daqiri_dpdk_engine.cpp:2091: Successfully set descriptors to 8192/8192
-    [INFO] /workspace/daqiri/src/engines/dpdk/daqiri_dpdk_engine.cpp:2103: Port 1 in isolation mode
-    [INFO] /workspace/daqiri/src/engines/dpdk/daqiri_dpdk_engine.cpp:2115: Setting up port:1, queue:0, Num scatter:1 pool:0x147d6a980
-    [INFO] /workspace/daqiri/src/engines/dpdk/daqiri_dpdk_engine.cpp:2136: Successfully setup RX port 1 queue 0
-    [INFO] /workspace/daqiri/src/engines/dpdk/daqiri_dpdk_engine.cpp:2158: Successfully set up TX queue 1/0
-    [INFO] /workspace/daqiri/src/engines/dpdk/daqiri_dpdk_engine.cpp:2166: Not enabling promiscuous mode on port 1 since flow isolation is enabled
-    [INFO] /workspace/daqiri/src/engines/dpdk/daqiri_dpdk_engine.cpp:2177: Successfully started port 1
-    [INFO] /workspace/daqiri/src/engines/dpdk/daqiri_dpdk_engine.cpp:2180: Port 1, MAC address: 48:B0:2D:F4:04:24
-    [INFO] /workspace/daqiri/src/engines/dpdk/daqiri_dpdk_engine.cpp:2192: Adding RX flow flow_0
-    [INFO] /workspace/daqiri/src/engines/dpdk/daqiri_dpdk_engine.cpp:2670: Adding UDP port match for src 4096
-    [INFO] /workspace/daqiri/src/engines/dpdk/daqiri_dpdk_engine.cpp:2677: Adding UDP port match for dst 4096
-    [INFO] /workspace/daqiri/src/engines/dpdk/daqiri_dpdk_engine.cpp:2246: Setting up RX burst pool with 8191 batches of size 81920
-    [INFO] /workspace/daqiri/src/engines/dpdk/daqiri_dpdk_engine.cpp:2265: Setting up RX burst pool with 8191 batches of size 20480
-    [INFO] /workspace/daqiri/src/engines/dpdk/daqiri_dpdk_engine.cpp:2284: Setting up RX meta pool with 256 buffers
-    [INFO] /workspace/daqiri/src/engines/dpdk/daqiri_dpdk_engine.cpp:2307: Setting up TX ring TX_RING_P0_Q0
-    [INFO] /workspace/daqiri/src/engines/dpdk/daqiri_dpdk_engine.cpp:2333: Setting up TX burst pool TX_BURST_POOL_P0_Q0 with 10240 pointers at 0x14703e380
-    [INFO] /workspace/daqiri/src/engines/dpdk/daqiri_dpdk_engine.cpp:2307: Setting up TX ring TX_RING_P1_Q0
-    [INFO] /workspace/daqiri/src/engines/dpdk/daqiri_dpdk_engine.cpp:2333: Setting up TX burst pool TX_BURST_POOL_P1_Q0 with 10240 pointers at 0x1848bf700
-    [INFO] /workspace/daqiri/src/engines/dpdk/daqiri_dpdk_engine.cpp:2340: Setting up TX meta pool with 256 buffers
-    [INFO] /workspace/daqiri/src/engines/dpdk/daqiri_dpdk_stats.cpp:34: Initializing DPDK stats
-    [INFO] /workspace/daqiri/src/engines/dpdk/daqiri_dpdk_stats.cpp:55: Port 0, Queue 0: Memory regions: MR_Unused_P0
-    [INFO] /workspace/daqiri/src/engines/dpdk/daqiri_dpdk_stats.cpp:55: Port 1, Queue 0: Memory regions: Data_RX_GPU
-    [INFO] /workspace/daqiri/src/engines/dpdk/daqiri_dpdk_stats.cpp:130: Found rx_q0_errors counter at index 10
-    [INFO] /workspace/daqiri/src/engines/dpdk/daqiri_dpdk_stats.cpp:152: Initialized DPDK xstats for port 0, found 70 stats
-    [INFO] /workspace/daqiri/src/engines/dpdk/daqiri_dpdk_stats.cpp:154: Found rx_missed counter at index 4
-    [INFO] /workspace/daqiri/src/engines/dpdk/daqiri_dpdk_stats.cpp:160: Found mbuf allocation counter at index 7
-    [INFO] /workspace/daqiri/src/engines/dpdk/daqiri_dpdk_stats.cpp:130: Found rx_q0_errors counter at index 10
-    [INFO] /workspace/daqiri/src/engines/dpdk/daqiri_dpdk_stats.cpp:152: Initialized DPDK xstats for port 1, found 70 stats
-    [INFO] /workspace/daqiri/src/engines/dpdk/daqiri_dpdk_stats.cpp:154: Found rx_missed counter at index 4
-    [INFO] /workspace/daqiri/src/engines/dpdk/daqiri_dpdk_stats.cpp:160: Found mbuf allocation counter at index 7
-    [INFO] /workspace/daqiri/src/engines/dpdk/daqiri_dpdk_stats.cpp:169: Initialized DPDK stats
-    [INFO] /workspace/daqiri/src/engines/dpdk/daqiri_dpdk_engine.cpp:3169: Config validated successfully
-    [INFO] /workspace/daqiri/src/engines/dpdk/daqiri_dpdk_engine.cpp:3182: Starting DAQIRI workers
-    [INFO] /workspace/daqiri/src/engines/dpdk/daqiri_dpdk_stats.cpp:201: Starting stats thread on core 3
-    [INFO] /workspace/daqiri/src/engines/dpdk/daqiri_dpdk_engine.cpp:3287: Flushing packet on port 1
-    [INFO] /workspace/daqiri/src/engines/dpdk/daqiri_dpdk_engine.cpp:3525: Starting RX Core 9, port 1, queue 0, socket 0
-    [INFO] /workspace/daqiri/src/engines/dpdk/daqiri_dpdk_engine.cpp:3762: Starting TX Core 11, port 0, queue 0 socket 0 using burst pool 0x14703e380 ring 0x1852c8700
-    [INFO] /workspace/daqiri/src/engines/dpdk/daqiri_dpdk_engine.cpp:3277: Done starting workers
-    [INFO] /workspace/daqiri/src/engines/dpdk/daqiri_dpdk_engine.cpp:4239: daqiri DPDK engine stats
-    [INFO] /workspace/daqiri/src/engines/dpdk/daqiri_dpdk_engine.cpp:2913: Port 0:
-    [INFO] /workspace/daqiri/src/engines/dpdk/daqiri_dpdk_engine.cpp:2915:  - Received packets:    0
-    [INFO] /workspace/daqiri/src/engines/dpdk/daqiri_dpdk_engine.cpp:2916:  - Transmit packets:    45722624
-    [INFO] /workspace/daqiri/src/engines/dpdk/daqiri_dpdk_engine.cpp:2917:  - Received bytes:      0
-    [INFO] /workspace/daqiri/src/engines/dpdk/daqiri_dpdk_engine.cpp:2918:  - Transmit bytes:      368707239936
-    [INFO] /workspace/daqiri/src/engines/dpdk/daqiri_dpdk_engine.cpp:2919:  - Missed packets:      0
-    [INFO] /workspace/daqiri/src/engines/dpdk/daqiri_dpdk_engine.cpp:2920:  - Errored packets:     0
-    [INFO] /workspace/daqiri/src/engines/dpdk/daqiri_dpdk_engine.cpp:2921:  - RX out of buffers:   0
-    [INFO] /workspace/daqiri/src/engines/dpdk/daqiri_dpdk_engine.cpp:2923:    ** Extended Stats **
-    [INFO] /workspace/daqiri/src/engines/dpdk/daqiri_dpdk_engine.cpp:2953:       tx_good_packets:		45728768
-    [INFO] /workspace/daqiri/src/engines/dpdk/daqiri_dpdk_engine.cpp:2953:       tx_good_bytes:		368756785152
-    [INFO] /workspace/daqiri/src/engines/dpdk/daqiri_dpdk_engine.cpp:2953:       tx_q0_packets:		45728768
-    [INFO] /workspace/daqiri/src/engines/dpdk/daqiri_dpdk_engine.cpp:2953:       tx_q0_bytes:		368756785152
-    [INFO] /workspace/daqiri/src/engines/dpdk/daqiri_dpdk_engine.cpp:2953:       tx_unicast_bytes:		368681991552
-    [INFO] /workspace/daqiri/src/engines/dpdk/daqiri_dpdk_engine.cpp:2953:       tx_unicast_packets:		45719493
-    [INFO] /workspace/daqiri/src/engines/dpdk/daqiri_dpdk_engine.cpp:2953:       tx_phy_packets:		45719292
-    [INFO] /workspace/daqiri/src/engines/dpdk/daqiri_dpdk_engine.cpp:2953:       tx_phy_bytes:		368863334632
-    [INFO] /workspace/daqiri/src/engines/dpdk/daqiri_dpdk_engine.cpp:2913: Port 1:
-    [INFO] /workspace/daqiri/src/engines/dpdk/daqiri_dpdk_engine.cpp:2915:  - Received packets:    45720948
-    [INFO] /workspace/daqiri/src/engines/dpdk/daqiri_dpdk_engine.cpp:2916:  - Transmit packets:    0
-    [INFO] /workspace/daqiri/src/engines/dpdk/daqiri_dpdk_engine.cpp:2917:  - Received bytes:      368693724672
-    [INFO] /workspace/daqiri/src/engines/dpdk/daqiri_dpdk_engine.cpp:2918:  - Transmit bytes:      0
-    [INFO] /workspace/daqiri/src/engines/dpdk/daqiri_dpdk_engine.cpp:2919:  - Missed packets:      0
-    [INFO] /workspace/daqiri/src/engines/dpdk/daqiri_dpdk_engine.cpp:2920:  - Errored packets:     0
-    [INFO] /workspace/daqiri/src/engines/dpdk/daqiri_dpdk_engine.cpp:2921:  - RX out of buffers:   0
-    [INFO] /workspace/daqiri/src/engines/dpdk/daqiri_dpdk_engine.cpp:2923:    ** Extended Stats **
-    [INFO] /workspace/daqiri/src/engines/dpdk/daqiri_dpdk_engine.cpp:2953:       rx_good_packets:		45726554
-    [INFO] /workspace/daqiri/src/engines/dpdk/daqiri_dpdk_engine.cpp:2953:       rx_good_bytes:		368738931456
-    [INFO] /workspace/daqiri/src/engines/dpdk/daqiri_dpdk_engine.cpp:2953:       rx_q0_packets:		45726554
-    [INFO] /workspace/daqiri/src/engines/dpdk/daqiri_dpdk_engine.cpp:2953:       rx_q0_bytes:		368738931456
-    [INFO] /workspace/daqiri/src/engines/dpdk/daqiri_dpdk_engine.cpp:2953:       rx_unicast_bytes:		368729399808
-    [INFO] /workspace/daqiri/src/engines/dpdk/daqiri_dpdk_engine.cpp:2953:       rx_unicast_packets:		45725372
-    [INFO] /workspace/daqiri/src/engines/dpdk/daqiri_dpdk_engine.cpp:2953:       rx_phy_packets:		45725224
-    [INFO] /workspace/daqiri/src/engines/dpdk/daqiri_dpdk_engine.cpp:2953:       rx_phy_bytes:		368911131436
-    [INFO] /workspace/daqiri/src/engines/dpdk/daqiri_dpdk_engine.cpp:4226: daqiri DPDK engine shutdown called 1
-    [INFO] /workspace/daqiri/src/engines/dpdk/daqiri_dpdk_engine.cpp:4229: daqiri DPDK engine shutting down
-    [INFO] /workspace/daqiri/src/engines/dpdk/daqiri_dpdk_engine.cpp:3676: Total packets received by application (port/queue 1/0): 45726776
-    [INFO] /workspace/daqiri/src/engines/dpdk/daqiri_dpdk_engine.cpp:3814: Total packets transmitted by application (port/queue 0/0): 45731840
-    RX complete: packets=45711360 bytes=368616407040 bursts=4464
-    ```
 
 To inspect the speed the data is moving through the NIC, run `mlnx_perf` on one of the interfaces in a separate terminal, concurrently with the application running:
 
@@ -731,7 +578,7 @@ The `*_packets_phy` and `*_bytes_phy` counters measure traffic that crosses a ph
 
     If the measured rate plateaus well below line rate with **zero** drops, suspect 802.3x pause before you suspect the transmitter. A paused link idles instead of dropping, so nothing in the counter set above distinguishes it from a sender that cannot go faster.
 
-    DAQIRI reports this itself. Pause is not exposed through DPDK's xstats, so the raw engines read it from the kernel netdev: a warning at init when pause is enabled on a port, and the `rx_pause_ctrl_phy` / `tx_pause_ctrl_phy` frames exchanged **during that run** alongside the shutdown stats dump.
+    DAQIRI reads pause counters from the kernel netdev: a warning at init when pause is enabled on a port, and the `rx_pause_ctrl_phy` / `tx_pause_ctrl_phy` frames exchanged **during that run** alongside the shutdown stats dump.
 
     ```log
     [WARN] Flow control: port 0 (ens15f0np0) has 802.3x pause enabled (rx on, tx on). A paused
@@ -749,86 +596,9 @@ The `*_packets_phy` and `*_bytes_phy` counters measure traffic that crosses a ph
 
 ??? tip "Troubleshooting"
 
-    ??? failure "Cannot create HWS action since HWS is not supported"
-
-        Example error:
-
-        ```log
-        mlx5_net: [mlx5dr_action_create_generic_bulk]: Cannot create HWS action since HWS is not supported
-        mlx5_net: Failed to start port 0 0005:03:00.0: fail to configure port
-        [CRITICAL] Cannot start device err=-95, port=0
-        ```
-
-        Raw Ethernet (DPDK-backed) uses Hardware Steering (HWS) via the `dv_flow_en=2` mlx5 device argument. HWS requires compatible versions of both the NIC firmware and the host's MLNX_OFED kernel modules. Per the [DPDK mlx5 documentation](https://doc.dpdk.org/guides/nics/mlx5.html), the minimum requirements are ConnectX-6 Dx or later with firmware `xx.35.1012`+, but the host's OFED/kernel driver must also support the HWS features expected by the DPDK version in use.
-
-        Check your OFED and firmware versions:
-
-        ```bash
-        cat /sys/module/mlx5_core/version   # Host OFED kernel module version
-        ethtool -i <interface_name> | grep firmware  # NIC firmware version
-        ```
-
-        To resolve, update your NIC firmware and OFED drivers, or contact the DAQIRI team for guidance on compatible version combinations.
-
-    ??? failure "EAL: failed to parse device"
-
-        Make sure to set valid PCIe addresses in the `address` fields in `interfaces`, per [instructions above](#configure-the-nic-for-tx-and-rx).
-
     ??? failure "Invalid MAC address format"
 
         Make sure to set a valid MAC address in the `eth_dst_addr` field in `bench_tx`, per [instructions above](#configure-the-application).
-
-    ??? failure "mlx5_common: Fail to create MR for address [...] Could not DMA map EXT memory"
-
-        Example error:
-
-        ```log
-        mlx5_common: Fail to create MR for address (0xffff2fc00000)
-        mlx5_common: Device 0005:03:00.0 unable to DMA map
-        [critical] [adv_network_dpdk_mgr.cpp:188] Could not DMA map EXT memory: -1 err=Invalid argument
-        [critical] [adv_network_dpdk_mgr.cpp:430] Failed to map MRs
-        ```
-
-        Check the [GPUDirect setup](../tutorials/system_configuration.md#enable-gpudirect) for your
-        deployment. Some host builds use `nvidia-peermem`; the container path uses
-        dma-buf support from the patched DPDK build.
-
-    ??? failure "EAL: Couldn't get fd on hugepage file [..] error allocating rte services array"
-
-        Example error:
-
-        ```log
-        EAL: get_seg_fd(): open '/mnt/huge/nwlrbbmqbhmap_0' failed: Permission denied
-        EAL: Couldn't get fd on hugepage file
-        EAL: error allocating rte services array
-        EAL: FATAL: rte_service_init() failed
-        EAL: rte_service_init() failed
-        ```
-
-        Ensure you run as root, using `sudo`.
-
-    ??? failure "EAL: Cannot get hugepage information."
-
-        ```log
-        EAL: x hugepages of size x reserved, no mounted hugetlbfs found for that size
-        ```
-
-        Ensure your [hugepages are mounted](../tutorials/system_configuration.md#step-4-enable-huge-pages).
-
-        ```log
-        EAL: No free x kB hugepages reported on node 0
-        ```
-
-        Reachable only when the in-process preflight is bypassed (e.g. running an older binary against a host with hugepages reserved but not mounted). Mount per [System Configuration: Step 4](../tutorials/system_configuration.md#step-4-enable-huge-pages) and re-run.
-
-    ??? failure "Stale `<file-prefix>map_*` files in /dev/hugepages after a SIGKILL"
-
-        Init- and shutdown-path cleanup is automatic. Files only leak if the process is `SIGKILL`ed (OOM, container hard-stop). Symptom: `HugePages_Free: 0` with no bench running.
-
-        ```bash
-        pgrep -af daqiri_bench   # confirm nothing is running
-        sudo rm -f /dev/hugepages/*map_* /mnt/huge/*map_*
-        ```
 
     ??? failure "Could not allocate x MB of GPU memory [...] Failed to allocate GPU memory"
 

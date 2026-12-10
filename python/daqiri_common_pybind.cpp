@@ -524,7 +524,6 @@ void bind_enums(py::module_ &m) {
   py::enum_<EngineType>(m, "EngineType")
       .value("UNKNOWN", EngineType::UNKNOWN)
       .value("DEFAULT", EngineType::DEFAULT)
-      .value("DPDK", EngineType::DPDK)
       .value("SOCKET", EngineType::SOCKET)
       .value("RDMA", EngineType::RDMA)
       .value("IBVERBS", EngineType::IBVERBS);
@@ -997,8 +996,6 @@ void bind_config_types(py::module_ &m) {
       .def(py::init<>())
       .def_readwrite("flow_isolation", &RxConfig::flow_isolation_)
       .def_readwrite("hardware_timestamps", &RxConfig::hardware_timestamps_)
-      .def_readwrite("dynamic_flow_capacity",
-                     &RxConfig::dynamic_flow_capacity_)
       .def_readwrite("queues", &RxConfig::queues_)
       .def_readwrite("flows", &RxConfig::flows_)
       .def_readwrite("flex_items", &RxConfig::flex_items_)

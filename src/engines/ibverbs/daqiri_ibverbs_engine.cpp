@@ -66,9 +66,7 @@ static constexpr uint8_t tx_completion_mode(bool signaled) {
 }
 
 namespace {
-// Monotonic nanosecond clock used for the TX flush timeouts. Replaces DPDK's
-// rte_get_timer_cycles()/rte_get_timer_hz() so the ibverbs engine needs no
-// libdpdk: "cycles" are nanoseconds, so the timer frequency is 1e9.
+// TX flush timing uses a monotonic clock in nanoseconds.
 constexpr uint64_t ibv_timer_hz = 1'000'000'000ULL;
 // Bumped at engine shutdown to invalidate the per-thread ts_to_ns caches.
 std::atomic<uint64_t> g_clock_cache_epoch{1};
@@ -533,7 +531,7 @@ static inline uint32_t log2_floor(uint32_t v) {
   return r;
 }
 
-// ---- reorder bit helpers (mirror the DPDK reorder path) ----
+// ---- reorder bit helpers ----
 static inline uint16_t rdr_seq_off(const ReorderConfig& c) {
   return c.method_ == ReorderMethod::SEQ_BATCH_NUMBER
              ? c.seq_batch_number_.sequence_number_.bit_offset_
@@ -735,7 +733,7 @@ static inline uint32_t rdr_output_payload_len(const ReorderConfig& c, uint32_t i
 }
 
 // ---------------------------------------------------------------------------
-// Burst metadata block layout. One rte_mempool element holds a BurstParams
+// Burst metadata block layout. Each element holds a BurstParams
 // followed by inline arrays sized to the largest configured batch. The free
 // paths recover the arrays from a BurstParams* via the fixed offsets below.
 // ---------------------------------------------------------------------------
@@ -1334,8 +1332,7 @@ Status IbverbsEngine::create_striding_rq(IbvRxQueue& q) {
   q.strides_per_wqe = q.striding ? (1u << strides_log) : 1u;
   q.region_size = q.stride_size * q.strides_per_wqe;
 
-  // The strided buffer must be aligned for the device's MPRQ DMA. rte_malloc
-  // hands back only cache-aligned pointers, so align the region base up to the
+  // Align the strided buffer for the device's MPRQ DMA. Round the base up to the
   // page size (>= stride) and shrink the usable span accordingly. The MR is
   // still registered over the full allocation, so the aligned sub-range is
   // covered by the same lkey.
@@ -1572,7 +1569,7 @@ Status IbverbsEngine::devx_create_rq(IbvRxQueue& q, uint32_t stride_log, uint32_
   // UAR was allocated by create_striding_rq_devx (shared with the CQ).
   const size_t page = sysconf(_SC_PAGESIZE);
   // Single umem holding the RQ WQE ring (one 32-byte mlx5_wqe_mprq per WQE)
-  // followed by the doorbell record, matching DPDK's mlx5_common_devx layout.
+  // followed by the doorbell record.
   constexpr size_t DBR_SIZE = 64;
   const size_t wq_bytes = static_cast<size_t>(q.num_wqe) * q.wqe_stride;
   const size_t dbr_off = (wq_bytes + DBR_SIZE - 1) & ~(DBR_SIZE - 1);
@@ -1584,8 +1581,7 @@ Status IbverbsEngine::devx_create_rq(IbvRxQueue& q, uint32_t stride_log, uint32_
   memset(q.wq_buf, 0, umem_bytes);
   q.rq_dbr = reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(q.wq_buf) + dbr_off);
   // Receive WQ memory is consumed by the HCA and does not require remote
-  // access permissions. Match the mlx5/DPDK DevX RQ resource path, which
-  // registers this UMEM with no access flags.
+  // access permissions.
   q.wq_umem = verbs_->dv_devx_umem_reg(q.ctx, q.wq_buf, umem_bytes, 0);
   if (q.wq_umem == nullptr) {
     DAQIRI_LOG_CRITICAL("mlx5dv_devx_umem_reg failed: {}", strerror(errno));
@@ -4421,15 +4417,13 @@ void IbverbsEngine::initialize() {
   DAQIRI_LOG_INFO("ibverbs backend initialized with {} RX queue(s), {} TX queue(s)",
                   rx_queues_.size(), tx_queues_.size());
 
-  // Engines self-start their workers at the end of initialize() (mirrors
-  // DpdkEngine); daqiri_init does not call run() explicitly.
   run();
 }
 
 void IbverbsEngine::run() {
   // Group queues by cpu_core: queues that share an explicit core (>= 0) are
   // serviced by ONE round-robin poller thread, so a single CPU can drive
-  // multiple queues (matching the DPDK multi-queue poller). Each unpinned queue
+  // multiple queues. Each unpinned queue
   // (cpu_core < 0) keeps its own thread. The group's first ("leader") queue owns
   // the thread handle; shutdown joins it and the rest ride along.
   std::map<int, std::vector<IbvRxQueue*>> rx_groups;
@@ -5248,8 +5242,7 @@ IbvRxQueue* IbverbsEngine::acquire_rx_queue(int port, int q, bool allow_draining
 }
 
 // ---------------------------------------------------------------------------
-// GPU packet reordering (reuses the src/kernels.cu C ABI). Mirrors the DPDK
-// reorder path but feeds it from the MPRQ RX bursts. Single plan per queue.
+// GPU packet reordering for MPRQ RX bursts. Single plan per queue.
 // ---------------------------------------------------------------------------
 Status IbverbsEngine::init_reorder(IbvRxQueue& q, const InterfaceConfig& intf,
                                    const RxQueueConfig& qcfg) {
@@ -5490,7 +5483,7 @@ Status IbverbsEngine::reorder_flush_batch(IbvRxQueue& q, IbvReorderPlan& plan, b
   plan.acc_ptrs.clear();
   plan.first_packet_ns = 0;
 
-  // Build the reordered output burst (a heap BurstParams, like the DPDK path).
+  // Build the reordered output burst.
   auto* burst = new BurstParams{};
   burst->hdr.hdr.port_id = plan.port_id;
   burst->hdr.hdr.q_id = plan.queue_id;
@@ -5928,8 +5921,7 @@ void IbverbsEngine::direct_release_output(BurstParams* burst) {
 
 // Releasing packet data (free_*_packets) reclaims strides and reposts WQEs;
 // returning the burst (free_rx_burst / free_rx_metadata) hands the metadata
-// block back to the pool. These are distinct resources, mirroring the DPDK
-// manager -- the standard RX free path (free_all_packets_and_burst_rx) calls
+// block back to the pool. The standard RX free path (free_all_packets_and_burst_rx) calls
 // free_all_packets then free_rx_burst, so strides are released exactly once
 // and the block returned exactly once.
 void IbverbsEngine::free_packet(BurstParams* burst, int pkt) {
@@ -6366,8 +6358,7 @@ void IbverbsEngine::ensure_port_mtus() {
         static_cast<unsigned>(required_frame > kEthHdr ? required_frame - kEthHdr : 0);
     // Computed-target log: unconditional w.r.t. the current netdev MTU, so the
     // target is observable even when cur >= need and the raise is skipped
-    // (parity with DPDK's always-on MTU log). Placed after the standard-MTU
-    // skip so no-op ports don't log a 0 target.
+    // for jumbo-frame configurations.
     DAQIRI_LOG_INFO("MTU: port {} requires frame {} B (target netdev MTU {})", intf.port_id_,
                     required_frame, need);
     const std::string netdev = port_netdev(intf.port_id_);
@@ -7142,7 +7133,6 @@ Status IbverbsEngine::free_runtime_mr(const std::string& name) {
           return Status::GENERIC_FAILURE;
         }
         break;
-      case AllocRegion::Deallocator::EAL:
       case AllocRegion::Deallocator::NONE:
         break;
     }
@@ -7638,10 +7628,8 @@ bool IbverbsEngine::validate_config() const {
 
       if (reorder.reorder_engine_ == "sw") {
         if (reorder.reorder_type_ != "gpu") {
-          DAQIRI_LOG_ERROR(
-              "ibverbs software reorder '{}' supports reorder_type: gpu; use DPDK for CPU "
-              "software reorder",
-              reorder.name_);
+          DAQIRI_LOG_ERROR("ibverbs software reorder '{}' requires reorder_type: gpu",
+                           reorder.name_);
           return false;
         }
         if (source->second.kind_ != MemoryKind::DEVICE &&
@@ -7705,7 +7693,7 @@ bool IbverbsEngine::validate_config() const {
         DAQIRI_LOG_ERROR("Hardware reorder '{}' requires rx.flow_isolation: true", reorder.name_);
         return false;
       }
-      if (intf.rx_.dynamic_flow_capacity_ != 0 || !intf.rx_.flex_items_.empty()) {
+      if (!intf.rx_.flex_items_.empty()) {
         DAQIRI_LOG_ERROR(
             "Hardware reorder '{}' does not support dynamic RX flows or user flex_items on the "
             "same interface",
@@ -8127,7 +8115,6 @@ void IbverbsEngine::shutdown() {
         tx_queues_.clear();
         ar_.clear();
         hugepage_arenas_.clear();
-        ext_dmabuf_fds_.clear();
         registered_mrs_.clear();
         registered_mrs_by_name_.clear();
         pd_map_.clear();

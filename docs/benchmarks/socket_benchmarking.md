@@ -32,7 +32,7 @@ docker run --rm --privileged --network=host --gpus all --ipc=host \
   bash -lc 'cmake -S . -B build-socket-rdma \
     -DBUILD_SHARED_LIBS=ON \
     -DDAQIRI_BUILD_PYTHON=OFF \
-    -DDAQIRI_ENGINE="dpdk ibverbs" &&
+    -DDAQIRI_ENGINE="ibverbs" &&
     cmake --build build-socket-rdma \
       --target daqiri_bench_socket daqiri_bench_rdma -j"$(nproc)"'
 ```

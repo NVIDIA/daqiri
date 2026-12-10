@@ -101,8 +101,6 @@ void run() {
   config.ifs_[0].tx_.queues_ = {tx};
   require(!validate_network_config(config), "null TX accepted");
   config.ifs_[0].tx_.queues_.clear();
-  config.common_.engine_type = EngineType::DPDK;
-  require(!validate_network_config(config), "null DPDK accepted");
   config.common_.engine_type = EngineType::SOCKET;
   config.common_.stream_type = StreamType::SOCKET;
   require(!validate_network_config(config), "null socket accepted");

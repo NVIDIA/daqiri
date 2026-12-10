@@ -48,8 +48,8 @@ connection setup — is dispatched through that vtable.
 
 Reject PRs that:
 
-- Branch on engine type in common code (`if (engine == "dpdk") …`).
-- Reach into an engine-specific struct (`DpdkEngine*`, `RdmaEngine*`,
+- Branch on engine type in common code (`if (engine == "ibverbs") …`).
+- Reach into an engine-specific struct (`RdmaEngine*`,
   `SocketEngine*`) from `src/common*` or from application code.
 - Add a new engine by extending `src/common.cpp` instead of adding a
   `src/engines/<name>/` directory and a new `Engine` subclass.
@@ -61,7 +61,7 @@ preserve that.
 
 ### 3. `DAQIRI_ENGINE` values and the socket / ibverbs rule
 
-`DAQIRI_ENGINE` selects optional engines; valid values are `dpdk` and `ibverbs`
+`DAQIRI_ENGINE` selects optional engines; the optional value is `ibverbs`
 only. Linux UDP/TCP sockets are always built, so `socket` is not a value, and
 the internal name `rdma` is not user-facing either.
 
@@ -74,10 +74,9 @@ engine conditionally. Thus `roce://` is available only when `ibverbs` was
 selected, while plain UDP/TCP works in every build.
 
 If a PR changes engine-list handling, verify the user-facing values remain
-`{dpdk, ibverbs}`, both ibverbs-backed internal engines are included, socket is
+`ibverbs`, both ibverbs-backed internal engines are included, socket is
 always built, the socket-to-rdma link stays conditional, and compile definitions
-are emitted for every built engine. DPDK must remain optional: ibverbs-only and
-socket-only configurations must not link `librte_*`.
+are emitted for every built engine.
 
 ### 4. Doc-sync on code changes
 
@@ -173,7 +172,7 @@ step as a release regression.
   separate rule for callouts when a PR actually requires bumping it.
 - `#if DAQIRI_ENGINE_<NAME>` guards in engine-specific files. They're how
   per-engine code is selected at compile time.
-- DPDK-style header-fill APIs (`set_udp_header`, etc.) only supporting UDP.
+- Header-fill APIs (`set_udp_header`, etc.) only supporting UDP.
   Documented limitation; flag only if a PR claims to fix it but forgets to
   update `AGENTS.md` / `README.md`.
 - `<angle-bracket>` placeholders in `examples/*.yaml`. They're meant to be

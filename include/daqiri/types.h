@@ -49,7 +49,6 @@ static inline constexpr uint32_t DAQIRI_BURST_FLAG_NULL_SEGMENT_SHIFT = 16;
 static inline constexpr uint32_t DAQIRI_BURST_FLAG_REORDERED = (1U << 28);
 static inline constexpr uint32_t DAQIRI_BURST_FLAG_REORDER_TIMEOUT = (1U << 29);
 static inline constexpr uint32_t DAQIRI_BURST_FLAG_DIRECT_PLACED = (1U << 30);
-static inline constexpr uint32_t DEFAULT_DYNAMIC_FLOW_CAPACITY = 0;
 
 using FlowId = uint32_t;
 using FlowOpId = uint64_t;
@@ -371,13 +370,12 @@ enum class LoopbackType : uint8_t {
 enum class EngineType {
   UNKNOWN = -1,
   DEFAULT,
-  DPDK,
-  SOCKET,
-  RDMA,
-  IBVERBS,  // pure-DevX MPRQ raw-Ethernet engine (stream_type: raw, engine: ibverbs)
+  // Preserve the numeric values used by existing applications.
+  SOCKET = 2,
+  RDMA = 3,
+  IBVERBS = 4,  // pure-DevX MPRQ raw-Ethernet engine (stream_type: raw, engine: ibverbs)
 };
 
-static constexpr const char* DAQIRI_ENGINE_STR__DPDK = "dpdk";
 static constexpr const char* DAQIRI_ENGINE_STR__SOCKET = "socket";
 static constexpr const char* DAQIRI_ENGINE_STR__RDMA = "rdma";
 static constexpr const char* DAQIRI_ENGINE_STR__IBVERBS = "ibverbs";
@@ -394,12 +392,6 @@ inline EngineType engine_type_from_string(const std::string& str) {
   std::string available_engines;
   bool is_known_but_unavailable = false;
 
-#if DAQIRI_ENGINE_DPDK
-  if (str == DAQIRI_ENGINE_STR__DPDK) return EngineType::DPDK;
-  available_engines += std::string(DAQIRI_ENGINE_STR__DPDK) + " ";
-#else
-  if (str == DAQIRI_ENGINE_STR__DPDK) is_known_but_unavailable = true;
-#endif
 
 #if DAQIRI_ENGINE_SOCKET
   if (str == DAQIRI_ENGINE_STR__SOCKET) return EngineType::SOCKET;
@@ -487,8 +479,6 @@ struct RDMAConfig {
  */
 inline std::string engine_type_to_string(EngineType type) {
   switch (type) {
-    case EngineType::DPDK:
-      return DAQIRI_ENGINE_STR__DPDK;
     case EngineType::SOCKET:
       return DAQIRI_ENGINE_STR__SOCKET;
     case EngineType::RDMA:
@@ -509,11 +499,6 @@ inline EngineType config_engine_from_string(const std::string& str) {
 
   bool is_known_but_unavailable = false;
 
-#if DAQIRI_ENGINE_DPDK
-  if (str == DAQIRI_ENGINE_STR__DPDK) return EngineType::DPDK;
-#else
-  if (str == DAQIRI_ENGINE_STR__DPDK) is_known_but_unavailable = true;
-#endif
 
 #if DAQIRI_ENGINE_SOCKET
   if (str == DAQIRI_ENGINE_STR__SOCKET) return EngineType::SOCKET;
@@ -531,14 +516,14 @@ inline EngineType config_engine_from_string(const std::string& str) {
   }
 
   if (is_known_but_unavailable) {
-    throw std::invalid_argument(
-        "Engine '" + str + "' is not available in this build. Rebuild with "
-        "-DDAQIRI_ENGINE including '" + str + "' (valid values: dpdk, ibverbs).");
+    throw std::invalid_argument("Engine '" + str +
+                                "' is not available in this build. Rebuild with "
+                                "-DDAQIRI_ENGINE including '" +
+                                str + "' (valid values: ibverbs).");
   }
 
-  throw std::invalid_argument(
-      "Unknown engine '" + str + "'. Valid options: dpdk, socket, ibverbs, " +
-      DAQIRI_ENGINE_STR__DEFAULT);
+  throw std::invalid_argument("Unknown engine '" + str + "'. Valid options: socket, ibverbs, " +
+                              DAQIRI_ENGINE_STR__DEFAULT);
 }
 
 // Stream-aware engine resolution. The user-facing name "ibverbs" maps to two
@@ -566,8 +551,6 @@ inline EngineType engine_type_from_stream_type(StreamType stream_type,
     case StreamType::RAW:
 #if DAQIRI_ENGINE_IBVERBS
       return EngineType::IBVERBS;
-#elif DAQIRI_ENGINE_DPDK
-      return EngineType::DPDK;
 #else
       return EngineType::UNKNOWN;
 #endif
@@ -590,7 +573,7 @@ inline bool is_explicit_engine_type(EngineType type) {
 inline bool engine_type_supports_stream_type(EngineType type, StreamType stream_type) {
   switch (stream_type) {
     case StreamType::RAW:
-      return type == EngineType::DPDK || type == EngineType::IBVERBS;
+      return type == EngineType::IBVERBS;
     case StreamType::SOCKET:
       return type == EngineType::SOCKET || type == EngineType::RDMA;
     case StreamType::PCIE:
@@ -873,7 +856,7 @@ struct FlexItemMatch {
 // match_id_ implies match_msg_type_.
 struct EcpriMatch {
   bool match_msg_type_ = false;
-  uint8_t msg_type_ = 0;  // eCPRI common-header message type (RTE_ECPRI_MSG_TYPE_*)
+  uint8_t msg_type_ = 0;  // eCPRI common-header message type
   bool match_id_ = false;
   uint16_t id_ = 0;  // pc_id (msg type 0/1) or rtc_id (msg type 2), at eCPRI offset 4
 };
@@ -1306,7 +1289,6 @@ struct ReorderConfig {
 struct RxConfig {
   bool flow_isolation_ = false;
   bool hardware_timestamps_ = false;
-  uint32_t dynamic_flow_capacity_ = DEFAULT_DYNAMIC_FLOW_CAPACITY;
   std::vector<RxQueueConfig> queues_;
   std::vector<FlowConfig> flows_;
   std::vector<FlexItemConfig> flex_items_;
