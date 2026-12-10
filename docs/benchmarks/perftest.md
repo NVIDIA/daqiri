@@ -19,8 +19,11 @@ the perftest command. Add `--bidirectional` to transmit and receive on both
 ports simultaneously. For each traffic direction, check the transmitting
 port's TX PHY counters against the receiving port's RX PHY counters. The
 [DGX Spark report](performance-dgx-spark.md#single-host-loopback-benchmarks)
-shows a measured setup. For the application code and its TX/RX configuration,
-see the [raw GPUDirect example source](https://github.com/NVIDIA/daqiri/blob/main/examples/raw_gpudirect_bench.cpp)
+shows a measured setup. Append `--dry-run` to print and validate the generated
+YAML without sending traffic. The
+[perftest worker](https://github.com/NVIDIA/daqiri/blob/main/examples/perftest/worker.cpp)
+runs that configuration. For example application code and YAML, see the
+[raw GPUDirect example source](https://github.com/NVIDIA/daqiri/blob/main/examples/raw_gpudirect_bench.cpp)
 and [`daqiri_bench_raw_tx_rx.yaml`](https://github.com/NVIDIA/daqiri/blob/main/examples/daqiri_bench_raw_tx_rx.yaml).
 
 This command measures application latency over local TCP for two queue pairs and two message sizes. Append `--dry-run` to print the resolved YAML and validate it without traffic.

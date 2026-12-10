@@ -171,6 +171,33 @@ offered rate for that model.
 
 ### 200 GbE cabled loopback
 
+#### Bidirectional throughput
+
+| Queue pairs per port | Frame (B) | Combined wire (Gbps) | Combined app (Gbps) |
+| -------------------: | --------: | -------------------: | ------------------: |
+| 1 | 4160 | 167.1 | 165.3 |
+| 1 | 8064 | 198.5 | 196.1 |
+| 2 | 4096 | 205.4 | 202.6 |
+| 2 | 8192 | **205.8** | **203.1** |
+
+Both ports transmitted and received simultaneously using raw ibverbs.
+Matching TX and peer RX PHY packet counts verified that traffic crossed
+the cable in both directions. Application receive counts, including drain,
+matched submissions.
+
+Combined wire throughput sums the median `rx_bytes_phy` rates on the two
+ports, counting each direction's traffic once. Combined application throughput
+sums the application receive rates across both ports.
+
+Both two-queue cases cleared the target in two independent runs. Every
+retained one-second sample on all four counters exceeded 100 Gbps in those
+cases. The table shows the first run, which retained 11 samples per counter
+for 4096 B frames and 10 per counter for 8192 B frames. The repeat with
+8192 B frames measured 205.7 Gbps combined on the wire and 203.1 Gbps
+combined at the application.
+
+#### Raw loopback setup
+
 The benchmark used one DGX Spark and a cable between two ConnectX-7 ports.
 Link checks during the runs showed both interfaces up with carrier at
 200 Gbps, full duplex.
@@ -202,39 +229,24 @@ reports the transmitting and receiving ports' PHY counters for each traffic
 direction. App rates cover the application receive window. Raw frame sizes
 and app rates include the Ethernet header and exclude FCS.
 
-#### Bidirectional throughput
+The bidirectional and unidirectional runs both used the kernel CPU
+isolation mask `18-19`. The benchmark threads were pinned outside that
+mask. Both ports had Ethernet pause enabled in both directions
+(`RX: on`, `TX: on`) for both run types.
 
-Raw ibverbs sustained **205.8 Gbps combined wire throughput** and delivered
-**203.1 Gbps combined to the application** with 8192 B frames and two TX queues
-and two RX queues per port. Both ports transmitted and received simultaneously.
-Matching TX and peer RX PHY packet counts verified that traffic crossed the
-cable in both directions. Application receive counts, including drain, matched
-submissions.
+| Run | Application CPUs | RX poller CPUs | TX poller CPUs |
+| --- | ---------------- | -------------- | -------------- |
+| Bidirectional, one queue pair per port | 5, 6 | 7, 8 | 9, 15 |
+| Bidirectional, two queue pairs per port | 5, 16, 6, 17 | 7, 8 | 9, 15 |
+| Unidirectional | 5, 6 | 7 | 8 |
 
-Combined wire throughput sums the median `rx_bytes_phy` rates on the two
-ports, counting each direction's traffic once. Combined application throughput
-sums the application receive rates across both ports.
+All runs used GPU-accessible `host_pinned` buffers, indirect polling, and
+a batch size of 256. The two-queue runs used one TX poller and one RX
+poller per port.
 
-The runs used host-pinned buffers, a batch of 256, one TX poller and one
-RX poller per port, and separate application cores per queue pair.
-
-| Queue pairs per port | Frame (B) | Combined wire (Gbps) | Combined app (Gbps) |
-| -------------------: | --------: | -------------------: | ------------------: |
-| 1 | 4160 | 167.1 | 165.3 |
-| 1 | 8064 | 198.5 | 196.1 |
-| 2 | 4096 | 205.4 | 202.6 |
-| 2 | 8192 | **205.8** | **203.1** |
-
-Both two-queue cases cleared the target in two independent runs. Every
-retained one-second sample on all four counters exceeded 100 Gbps in those
-cases. The table shows the first run, which retained 11 samples per counter
-for 4096 B frames and 10 per counter for 8192 B frames. The repeat with
-8192 B frames measured 205.7 Gbps combined on the wire and 203.1 Gbps
-combined at the application.
-
-To reproduce the two-queue run, set MTU 9000 and MRRS 4096 B on the two
-test ports. Add `--dry-run` first to validate the generated configuration
-and CPU assignments.
+To reproduce the two-queue run, set MTU 9000 and MRRS 4096 B on both
+test ports. Append `--dry-run` to print the generated YAML and validate
+the queue, CPU, and memory assignments without sending traffic.
 
 ```bash
 sudo daqiri_perftest bw --transport raw --engine ibverbs --topology same-host \
@@ -244,16 +256,12 @@ sudo daqiri_perftest bw --transport raw --engine ibverbs --topology same-host \
   --seconds 12 --json spark-200g-bidirectional.json
 ```
 
-For the application code and configuration, see the
-[raw TX/RX example source](https://github.com/NVIDIA/daqiri/blob/main/examples/raw_gpudirect_bench.cpp)
+The [perftest worker](https://github.com/NVIDIA/daqiri/blob/130ada24ba6f8dcf2dba3c88f712a314c73d8a67/examples/perftest/worker.cpp)
+runs the generated configuration. For example application code and YAML,
+see the [raw TX/RX example source](https://github.com/NVIDIA/daqiri/blob/main/examples/raw_gpudirect_bench.cpp)
 and [`daqiri_bench_raw_tx_rx.yaml`](https://github.com/NVIDIA/daqiri/blob/main/examples/daqiri_bench_raw_tx_rx.yaml).
 
 #### Unidirectional raw Ethernet throughput
-
-Raw ibverbs used one queue per direction, indirect polling, and GPU-accessible
-`host_pinned` buffers. The TX and RX pollers and application threads ran on
-separate CPU cores. Perftest warned that these cores were outside the kernel
-isolation mask. Both test ports had Ethernet pause enabled.
 
 | Frame (B) | Wire (Gbps) | App (Gbps) |
 | --------: | ----------: | ---------: |
@@ -261,38 +269,13 @@ isolation mask. Both test ports had Ethernet pause enabled.
 | 4160 | 101.8 | 100.6 |
 | 1088 | 97.8 | 96.5 |
 
+The 200 GbE raw loopback uses ibverbs through perftest. The
+[previous 100 GbE report](https://github.com/NVIDIA/daqiri/blob/a4bc614f64215adb2647366623067735545cd692/docs/benchmarks/performance-dgx-spark.md#single-host-loopback-benchmarks)
+has the DPDK small-packet throughput and CPU-utilization baselines.
+
 In every raw case, the application receive count plus the separately reported
 drain count matched the submitted frame count. The wire rates use 10 or 11
 samples per case.
-
-#### Unidirectional socket and RoCE throughput
-
-The two interfaces ran in separate network namespaces with MTU 9000. The
-client used `10.250.0.1` on `enp1s0f0np0` and the server used `10.250.0.2`
-on `enP2p1s0f1np1`. Run perftest with `--topology same-host`, the two addresses,
-and each role's `--interface` in its own namespace. Start the server first.
-Application rates count message payload bytes, summed across receive queues.
-
-| Transport | Message | Queue pairs | Wire (Gbps) | App (Gbps) |
-| --------- | ------: | ----------: | ----------: | ---------: |
-| RoCE RC SEND | 8 KiB | 1 | 83.3 | 80.7 |
-| RoCE RC SEND | 64 KiB | 1 | 101.2 | 98.0 |
-| RoCE RC SEND | 1 MiB | 1 | 103.2 | 100.3 |
-| RoCE RC SEND | 8 MiB | 1 | 103.5 | 100.2 |
-| TCP | 1 MiB | 4 | 37.7 | 37.0 |
-| UDP | 8 KiB | 4 | 97.5 | 36.7 |
-
-RoCE used TX depth 128 and RX depth 32, with a direct server on CPU 6
-and an indirect client with batch 32, app CPU 5, and TX poller CPU 19.
-For 64 KiB messages, the receiver accounted for 2,243,757 of 2,243,776
-submissions including drain. Receive and drain counts matched submissions
-for the other three sizes.
-
-TCP and UDP used a batch of 32 with server app cores 6, 8, 15, and 17
-and client app cores 5, 7, 9, and 16. TCP used 64 buffers per memory region.
-The TCP application received 52,927 of 52,928 submitted messages including
-drain. The unpaced UDP application received 6,720,843 of 17,521,504 submitted
-datagrams including drain, a deficit of about 62%.
 
 ### Historical 100 GbE cabled loopback
 
