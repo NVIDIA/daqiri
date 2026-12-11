@@ -1517,6 +1517,36 @@ first so the bound socket learns where to reply. The example then closes the
 bound socket, binds the same port with a new handle, and receives another
 datagram from the same connected peer.
 
+#### Sensor control example
+
+The sensor control example runs a closed loop between a simulated sensor and a
+CUDA kernel on Linux loopback UDP.
+
+```bash
+cmake --build build --target daqiri_example_sensor_control
+./build/examples/daqiri_example_sensor_control ./examples/daqiri_example_sensor_control.yaml
+```
+
+Each sensor packet carries a 16-byte header (magic, type, reserved, sequence
+number, gain) in host byte order and 256 float samples. Socket payloads land in
+host memory, so the application copies each packet to the GPU, where the kernel
+measures the peak and, when it leaves the target band, writes a control packet
+with a new gain. The application sends that packet back with `send_tx_burst()`,
+and the sensor applies the gain to the samples it sends next. The source gets
+louder halfway through, so the example expects two corrections and exits
+non-zero otherwise. It needs a CUDA GPU but no NIC;
+`tests/platform/test_sensor_control_example.py` runs it.
+
+With a ConnectX or BlueField NIC, `stream_type: raw` with a device memory region
+(see `daqiri_bench_raw_tx_rx.yaml`) receives packets directly into GPU memory
+and removes the copy. Raw mode has no bind or connect step and keeps the 42-byte
+Ethernet/IPv4/UDP headers in the buffer, so the socket transport block and the
+staging copy change, and the kernel gets a pointer past the headers. That
+pointer must be 4-byte aligned for the samples: the raw benchmarks pad the
+headers to 64 bytes (`header_size: 64`), and header-data split
+(`daqiri_bench_raw_tx_rx_hds.yaml`) puts the data at the start of its own GPU
+buffer.
+
 ### Ports, Traffic, Socket, and RDMA
 
 Raw userspace TX must supply a destination MAC because transmitting a completed

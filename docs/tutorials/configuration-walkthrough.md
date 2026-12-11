@@ -79,6 +79,12 @@ those variants the primary teaching examples.
     runs on `daqiri_example_runtime_udp` to exchange datagrams on Linux loopback and reuse a released port.
     See [the runtime UDP example commands](../api-reference/cpp.md#runtime-tcp-and-udp-sockets).
 
+??? question "I want a GPU kernel to build control packets for a sensor"
+    [`daqiri_example_sensor_control.yaml`](https://github.com/nvidia/daqiri/blob/main/examples/daqiri_example_sensor_control.yaml)
+    runs on `daqiri_example_sensor_control`. A simulated sensor streams samples over Linux loopback UDP,
+    and a CUDA kernel builds the control packet that changes the sensor gain.
+    See [the sensor control example](../api-reference/cpp.md#sensor-control-example).
+
 ??? question "I need RDMA READ/WRITE with peer notification"
     - **RDMA READ/WRITE with peer notification**: [`daqiri_example_rdma_read_write.yaml`](https://github.com/nvidia/daqiri/blob/main/examples/daqiri_example_rdma_read_write.yaml) (runs on `daqiri_example_rdma_read_write`). Exchanges descriptors, verifies WRITE with READ, and uses WRITE_IMM to identify the updated slot. See the [run instructions](../benchmarks/socket_benchmarking.md#rdma-readwrite-example).
 

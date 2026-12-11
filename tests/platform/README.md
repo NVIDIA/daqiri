@@ -310,3 +310,14 @@ exchange, WRITE followed by READ, WRITE_IMM offset and byte count, untouched rec
 credit storage, and acknowledgment before releasing the remote target. Set
 `DAQIRI_RDMA_READ_WRITE_EXAMPLE` to override the executable path. Run with
 `python3 -m pytest tests/platform/test_rdma_read_write_example.py -m platform`.
+
+## Sensor control example
+
+`test_sensor_control_example.py` runs `daqiri_example_sensor_control` with
+`examples/daqiri_example_sensor_control.yaml`. It needs a CUDA GPU but no NIC: the
+simulated sensor and the application exchange packets over Linux loopback UDP. It
+checks that the example sends two control packets and prints `PASS`. Set
+`DAQIRI_SENSOR_CONTROL_EXAMPLE` to override the executable path, and
+`DAQIRI_PLATFORM_REQUIRE_SENSOR_CONTROL=1` in qualification jobs so a missing
+binary fails instead of skipping. Run with
+`python3 -m pytest tests/platform/test_sensor_control_example.py -m platform`.
