@@ -17,26 +17,92 @@ cases:
       packet_size: [8064, 4160, 1088, 320, 128, 106]
       adaptive_no_drop: true
       queues: 1
+      batch_size: 256
+      seconds: 12
+      warmup_seconds: 2
 
-  - id: raw-dpdk-bandwidth
-    title: Unpaced raw DPDK bandwidth
-    options:
-      engine: dpdk
-      packet_size: [8064, 4160, 1088, 320, 128, 106]
-      queues: 1
-
-  - id: roce-bandwidth
-    title: RoCE bandwidth with one connection
+  # The legacy runner caps each RoCE receive region at 1 GiB. Test both its
+  # 8,000,000-byte setting and the report's literal 8 MiB size.
+  - id: roce-bandwidth-8mb
+    title: RoCE bandwidth at 8,000,000 bytes
     options:
       transport: roce
-      message_size: [8000000, 1048576, 65536, 8192, 4096]
+      message_size: [8000000]
       queues: 1
+      batch_size: 1
+      tx_depth: 128
+      rx_depth: 134
+      tx_mr: ["host_pinned:8000000:128"]
+      rx_mr: ["host_pinned:8000000:134"]
+
+  - id: roce-bandwidth-8mib
+    title: RoCE bandwidth at 8 MiB
+    options:
+      transport: roce
+      message_size: [8388608]
+      queues: 1
+      batch_size: 1
+      tx_depth: 128
+      rx_depth: 128
+      tx_mr: ["host_pinned:8388608:128"]
+      rx_mr: ["host_pinned:8388608:128"]
+
+  - id: roce-bandwidth
+    title: RoCE bandwidth at 1 MiB
+    options:
+      transport: roce
+      message_size: [1048576]
+      queues: 1
+      batch_size: 1
+      tx_depth: 128
+      rx_depth: 512
+      tx_mr: ["host_pinned:1048576:128"]
+      rx_mr: ["host_pinned:1048576:512"]
+
+  - id: roce-bandwidth-64kib
+    title: RoCE bandwidth at 64 KiB
+    options:
+      transport: roce
+      message_size: [65536]
+      queues: 1
+      batch_size: 1
+      tx_depth: 128
+      rx_depth: 512
+      tx_mr: ["host_pinned:65536:128"]
+      rx_mr: ["host_pinned:65536:512"]
+
+  - id: roce-bandwidth-small-messages
+    title: RoCE bandwidth at 8 KiB
+    options:
+      transport: roce
+      message_size: [8192]
+      queues: 1
+      batch_size: 1
+      tx_depth: 512
+      rx_depth: 512
+      tx_mr: ["host_pinned:8192:512"]
+      rx_mr: ["host_pinned:8192:512"]
+
+  - id: roce-bandwidth-4kib
+    title: RoCE bandwidth at 4 KiB
+    options:
+      transport: roce
+      message_size: [4096]
+      queues: 1
+      batch_size: 1
+      tx_depth: 512
+      rx_depth: 512
+      tx_mr: ["host_pinned:4096:512"]
+      rx_mr: ["host_pinned:4096:512"]
 
   - id: tcp-1-pair
     title: TCP bandwidth with one pair
     options:
       transport: tcp
       message_size: [1048576, 8000, 1000]
+      batch_size: 1
+      tx_mr: ["host:1048576:64"]
+      rx_mr: ["host:1048576:64"]
       queues: 1
 
   - id: tcp-2-pairs
@@ -44,6 +110,9 @@ cases:
     options:
       transport: tcp
       message_size: [1048576, 8000, 1000]
+      batch_size: 1
+      tx_mr: ["host:1048576:64"]
+      rx_mr: ["host:1048576:64"]
       queues: 2
 
   - id: tcp-4-pairs
@@ -51,6 +120,9 @@ cases:
     options:
       transport: tcp
       message_size: [1048576, 8000, 1000]
+      batch_size: 1
+      tx_mr: ["host:1048576:64"]
+      rx_mr: ["host:1048576:64"]
       queues: 4
 
   - id: udp-1-pair

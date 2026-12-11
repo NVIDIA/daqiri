@@ -15,8 +15,9 @@ This report covers DAQIRI receive performance in two configurations.
 [I/O with GPU workloads](#two-link-receive-throughput-with-gpu-workloads), and
 [I/O with ResNet inference](#end-to-end-resnet-inference-throughput).
 [Single-host wire-loopback diagnostics](#single-host-loopback-benchmarks) cover I/O only.
-The 200 GbE loopback measurements use [DAQIRI perftest](perftest.md). The
-transport setup and validation checks are described in
+The 200 GbE loopback measurements use [DAQIRI perftest](perftest.md).
+The [100 GbE recipe results](#100-gbe-cabled-bandwidth-recipe) use the
+cabled benchmark harness. The transport setup and validation checks are described in
 [Raw Ethernet Benchmarking](raw_benchmarking.md) and
 [Socket and RDMA Benchmarking](socket_benchmarking.md).
 
@@ -276,6 +277,82 @@ has the DPDK small-packet throughput and CPU-utilization baselines.
 In every raw case, the application receive count plus the separately reported
 drain count matched the submitted frame count. The wire rates use 10 or 11
 samples per case.
+
+### 100 GbE cabled bandwidth recipe
+
+The [DGX Spark cabled recipe](perftest.md#run-the-dgx-spark-cabled-bandwidth-recipe)
+measures one direction over a cable between two ports on one DGX Spark.
+Both ports negotiated 100 GbE and used an MTU of 9,000 bytes.
+Directional PHY counters verified the cabled path in each attempt.
+
+Rates are medians of three measurements. Raw ibverbs measured for 12 seconds
+and the IP transports measured for 30 seconds, each after 2 seconds of warmup.
+Raw ibverbs and RoCE used `host_pinned` buffers. TCP and UDP used host memory.
+The raw run used Ethernet pause and a 4,096-byte PCIe maximum read request size
+(MRRS). The IP runs used pause disabled. The UDP results are from an earlier
+run of the same UDP recipe cases.
+
+#### Raw ibverbs bandwidth by frame size
+
+The raw sweep used one queue pair and a batch size of 256. All three unpaced
+repeats were loss-free at every size. Application rates count L2 frame bytes
+excluding FCS. Wire rates use the receiver's PHY byte counters.
+
+| L2 frame (bytes) | App RX (Gb/s) | Wire RX (Gb/s) |
+| ---------------: | ------------: | -------------: |
+| 106 | 27.91 | 29.37 |
+| 128 | 33.48 | 35.00 |
+| 320 | 73.29 | 75.25 |
+| 1,088 | 96.00 | 97.81 |
+| 4,160 | 99.24 | 100.76 |
+| 8,064 | 98.89 | 100.37 |
+
+The 106-byte frame carries a 64-byte UDP payload. In a follow-up control with
+batch size, CPU placement, and pause held fixed, raising MRRS from 512 to
+4,096 bytes increased median wire RX from 98.37 to 100.37 Gb/s at 8,064 bytes
+and from 98.63 to 100.76 Gb/s at 4,160 bytes.
+
+#### RoCE bandwidth with one connection
+
+RoCE used indirect polling and a batch size of one. The recipe matches each
+direction's buffer count to its work-request depth. It includes both the
+legacy runner's 8,000,000-byte message and the historical report's 8 MiB case.
+
+| Message size | TX depth | RX depth | App RX (Gb/s) | Wire RX (Gb/s) |
+| -----------: | -------: | -------: | ------------: | -------------: |
+| 4 KiB | 512 | 512 | 76.28 | 78.58 |
+| 8 KiB | 512 | 512 | 96.22 | 98.90 |
+| 64 KiB | 128 | 512 | 96.36 | 99.08 |
+| 1 MiB | 128 | 512 | 95.61 | 98.12 |
+| 8,000,000 bytes | 128 | 134 | 96.50 | 99.00 |
+| 8 MiB | 128 | 128 | 95.22 | 97.74 |
+
+#### TCP bandwidth by pair count
+
+TCP used a batch size of one and 64 buffers of 1 MiB per queue in each
+direction. The table gives aggregate application RX in Gb/s.
+
+| Message size | 1 pair | 2 pairs | 4 pairs |
+| -----------: | -----: | ------: | ------: |
+| 1,000 bytes | 13.36 | 22.28 | 27.38 |
+| 8,000 bytes | 44.15 | 80.09 | 96.50 |
+| 1 MiB | 52.86 | 92.83 | 97.49 |
+
+#### UDP bandwidth and verified no-drop rates
+
+The unpaced column gives aggregate application RX. The loss-free column
+gives the unpaced median when all repeats were loss-free, or the median at
+the highest pacing target that passed three repeats without loss and met the
+requested rate within the harness tolerance.
+
+| Message (bytes) | Pairs | Unpaced app RX (Gb/s) | Pacing target per pair (Gb/s) | Loss-free app RX (Gb/s) |
+| --------------: | ----: | --------------------: | ---------------------------: | ----------------------: |
+| 1,000 | 1 | 8.09 | Unpaced | 8.09 |
+| 1,000 | 2 | 14.92 | Unpaced | 14.92 |
+| 1,000 | 4 | 24.26 | 4 | 16.00 |
+| 8,000 | 1 | 20.65 | 23 | 23.00 |
+| 8,000 | 2 | 35.30 | 22 | 44.00 |
+| 8,000 | 4 | 57.83 | 17 | 68.00 |
 
 ### Historical 100 GbE cabled loopback
 

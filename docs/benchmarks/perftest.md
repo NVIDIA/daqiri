@@ -362,12 +362,15 @@ settings, pacing controls, and RoCE/TCP/UDP and raw GPU workloads.
 ## Run the DGX Spark cabled bandwidth recipe
 
 `benchmarks/recipes/dgx-spark-cabled.yaml` runs unpaced bandwidth for raw
-ibverbs, raw DPDK, RoCE, TCP, and UDP. Each baseline uses three 30-second
-measurements per matrix point. The raw ibverbs and UDP cases search for paced
-rates when the unpaced baseline shows packet loss. Raw Ethernet and RoCE use
-one queue pair. TCP and UDP each use one, two, and four pairs. Raw sizes are
-L2 frame bytes excluding FCS, including the 106-byte frame that carries a
-64-byte UDP payload. IP sizes are application message bytes.
+ibverbs, RoCE, TCP, and UDP. Each baseline uses three measurements per
+matrix point. Raw ibverbs measures for 12 seconds after a 2-second warmup,
+as in the [published unidirectional run](performance-dgx-spark.md#unidirectional-raw-ethernet-throughput).
+RoCE, TCP, and UDP measure for 30 seconds. The raw ibverbs and UDP cases
+search for paced rates when the unpaced baseline shows packet loss. Raw
+Ethernet and RoCE use one queue pair. TCP and UDP each use one, two, and
+four pairs. Raw sizes are L2 frame bytes excluding FCS, including the
+106-byte frame that carries a 64-byte UDP payload. IP sizes are application
+message bytes.
 
 Supply the local ports and namespace bindings in a separate YAML file passed
 to `--setup`. Keep the raw interfaces in the calling network namespace and
@@ -412,13 +415,26 @@ namespace. The cabled recipe uses the explicit ports, namespaces, and
 addresses supplied to the harness. Use the setup file to pin threads when
 the automatic CPU assignments for the two IP workers overlap.
 
-The recipe uses the harness and perftest defaults for warmup, batches,
-memory-region capacities, and queue depths. The harness selects `host_pinned`
-payload memory for raw Ethernet and RoCE on DGX Spark. TCP and UDP use host
-memory. RoCE uses indirect TX and direct RX.
+The harness selects `host_pinned` payload memory for raw Ethernet and RoCE
+on DGX Spark. Raw ibverbs uses indirect polling and a batch size of 256.
+The published raw run used a 200 GbE link, Ethernet pause in both
+directions, and a PCIe maximum read request size of 4096 bytes. Those
+link and PCIe settings are configured on the host.
+RoCE uses a batch size of one and the TX depths from the
+[historical 100 GbE report](performance-dgx-spark.md#roce-rc-send-throughput-by-message-size_1).
+It tests both the legacy runner's 8,000,000-byte message and the report's
+8 MiB message. The legacy runner's 1 GiB receive-region cap gives RX depths
+of 134 and 128 for those sizes. The smaller messages use RX depth 512.
+Each RoCE buffer holds one message, and the buffer count in each direction
+matches that direction's work-request depth.
+RoCE defaults to indirect TX and direct RX. To match the historical indirect
+polling on both sides, bind the pollers with `tx_cores` and `rx_cores` in each
+RoCE case's setup. TCP uses a batch size of one and
+64 host buffers of 1 MiB per queue in each direction. UDP uses the harness
+and perftest defaults for batching and host memory capacity.
 
-From the repository root, use a perftest build with both `ibverbs` and `dpdk`
-engines. Run with `--dry-run` to validate the generated configurations without
+From the repository root, use a perftest build with the `ibverbs` engine.
+Run with `--dry-run` to validate the generated configurations without
 sending traffic or creating the results directory.
 
 ```bash
