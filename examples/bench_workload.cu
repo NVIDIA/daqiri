@@ -411,9 +411,16 @@ void GpuWorkload::maybe_sync() {
 }
 
 void GpuWorkload::sync() {
-  if (stream_ != nullptr) {
-    cudaStreamSynchronize(as_stream(stream_));
-  }
+  sync_checked();
+}
+
+bool GpuWorkload::run_synchronized(const void* input) {
+  const bool issued = enabled() && input != nullptr && issue_op(input);
+  return sync_checked() && issued;
+}
+
+bool GpuWorkload::sync_checked() {
+  return stream_ != nullptr && cudaStreamSynchronize(as_stream(stream_)) == cudaSuccess;
 }
 
 }  // namespace daqiri::bench
