@@ -1,0 +1,290 @@
+/* News & Publications page (docs/news.md, rendered by javascripts/news.js).
+   Colors come from the --nv-* variables in extra.css so the page follows the
+   dark/light toggle. Everything is scoped under .news-page. */
+
+.md-typeset .news-page {
+  margin-top: 1.6rem;
+}
+
+.md-typeset .news-page [hidden] {
+  display: none !important;
+}
+
+.md-typeset .news-page h2,
+.md-typeset .news-page h3 {
+  margin: 0;
+  letter-spacing: -0.02em;
+}
+
+.md-typeset .news-page p {
+  margin: 0;
+}
+
+.news-page .news-eyebrow {
+  font-size: 0.62rem;
+  font-weight: 800;
+  letter-spacing: 0.16em;
+  text-transform: uppercase;
+  color: var(--nv-link);
+  margin: 0 0 0.35rem;
+}
+
+/* Filters */
+.news-page .news-filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  margin: 0 0 0.4rem;
+}
+
+.news-page .news-filter {
+  font: inherit;
+  font-size: 0.68rem;
+  font-weight: 700;
+  padding: 0.5rem 0.9rem;
+  border-radius: 999px;
+  border: 1px solid var(--nv-border);
+  background: var(--nv-bg-card);
+  color: var(--nv-text-mut);
+  cursor: pointer;
+}
+
+.news-page .news-filter:hover {
+  border-color: var(--nv-green);
+  color: var(--nv-text-pri);
+}
+
+.news-page .news-filter.is-active {
+  background: var(--nv-green);
+  border-color: var(--nv-green);
+  color: #000;
+}
+
+.news-page .news-filter:focus-visible,
+.news-page .news-archive-link:focus-visible,
+.news-page a:focus-visible {
+  outline: 2px solid var(--nv-green);
+  outline-offset: 3px;
+}
+
+.md-typeset .news-page .news-status {
+  min-height: 1.2rem;
+  font-size: 0.62rem;
+  color: var(--nv-text-mut);
+}
+
+/* Sections */
+.news-page .news-section {
+  margin-top: 2.6rem;
+}
+
+.news-page .news-section-head {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 1rem;
+  padding-bottom: 0.9rem;
+  margin-bottom: 1.1rem;
+  border-bottom: 1px solid var(--nv-border);
+}
+
+.md-typeset .news-page .news-section-head p:not(.news-eyebrow) {
+  color: var(--nv-text-mut);
+  margin-top: 0.3rem;
+}
+
+.news-page .news-section-desc {
+  font-size: 0.62rem;
+  font-weight: 700;
+  color: var(--nv-text-dim);
+}
+
+.news-page .news-archive-link {
+  font: inherit;
+  font-size: 0.68rem;
+  font-weight: 800;
+  padding: 0.3rem 0;
+  border: 0;
+  background: transparent;
+  color: var(--nv-link);
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.news-page .news-archive-link:hover {
+  text-decoration: underline;
+}
+
+/* Cards */
+.news-page .news-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.4rem;
+  font-size: 0.56rem;
+  font-weight: 700;
+  letter-spacing: 0.09em;
+  text-transform: uppercase;
+  color: var(--nv-link);
+}
+
+.news-page .news-date {
+  font-weight: 400;
+  letter-spacing: 0;
+  text-transform: none;
+  color: var(--nv-text-mut);
+  font-size: 0.62rem;
+}
+
+.news-page .news-link {
+  margin-top: auto;
+  font-size: 0.68rem;
+  font-weight: 800;
+  color: var(--nv-link);
+  text-decoration: none;
+}
+
+.news-page .news-link:hover {
+  text-decoration: underline;
+}
+
+.news-page .news-latest-grid {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 0.8rem;
+}
+
+.news-page .news-latest-card {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  min-height: 8rem;
+  padding: 1.1rem;
+  background: var(--nv-bg-card);
+  border: 1px solid var(--nv-border);
+  border-radius: var(--nv-radius);
+  text-decoration: none;
+  color: var(--nv-text-pri);
+}
+
+.news-page .news-latest-card:hover {
+  border-color: var(--nv-green);
+}
+
+.md-typeset .news-page .news-latest-card h3 {
+  font-size: 0.8rem;
+  line-height: 1.35;
+  margin: 0.8rem 0 0.5rem;
+  color: var(--nv-text-pri);
+}
+
+.news-page .news-story-grid {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 1.1rem;
+}
+
+.news-page .news-story-card {
+  display: flex;
+  flex-direction: column;
+  background: var(--nv-bg-card);
+  border: 1px solid var(--nv-border);
+  border-radius: var(--nv-radius);
+  overflow: hidden;
+}
+
+.news-page .news-story-visual {
+  height: 7rem;
+  overflow: hidden;
+  background: var(--nv-code-bg);
+}
+
+.news-page .news-story-visual img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.news-page .news-story-body {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  align-items: flex-start;
+  padding: 1.1rem 1.2rem 1.2rem;
+}
+
+.md-typeset .news-page .news-story-body h3 {
+  font-size: 0.95rem;
+  line-height: 1.25;
+  margin: 0.7rem 0;
+  color: var(--nv-text-pri);
+}
+
+.md-typeset .news-page .news-story-body p {
+  color: var(--nv-text-mut);
+  margin: 0 0 1rem;
+}
+
+/* Research / resources list */
+.news-page .news-research-item {
+  display: grid;
+  grid-template-columns: 9rem 1fr auto;
+  gap: 1.2rem;
+  align-items: start;
+  padding: 1.1rem 0.4rem;
+  border-bottom: 1px solid var(--nv-border);
+}
+
+.news-page .news-research-item:first-child {
+  border-top: 1px solid var(--nv-border);
+}
+
+.md-typeset .news-page .news-research-item h3 {
+  font-size: 0.9rem;
+  line-height: 1.3;
+  margin: 0 0 0.35rem;
+  color: var(--nv-text-pri);
+}
+
+.md-typeset .news-page .news-research-item p {
+  font-size: 0.7rem;
+  color: var(--nv-text-mut);
+}
+
+.news-page .news-research-links {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 0.8rem;
+  font-size: 0.64rem;
+  font-weight: 700;
+}
+
+.news-page .news-empty {
+  font-size: 0.7rem;
+  font-style: italic;
+  color: var(--nv-text-dim);
+  padding: 0.8rem 0;
+}
+
+@media (max-width: 760px) {
+  .news-page .news-latest-grid,
+  .news-page .news-story-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .news-page .news-research-item {
+    grid-template-columns: 1fr;
+    gap: 0.5rem;
+  }
+
+  .news-page .news-research-links {
+    justify-content: flex-start;
+  }
+
+  .news-page .news-section-head {
+    flex-direction: column;
+    align-items: flex-start;
+  }
+}
