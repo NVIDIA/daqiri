@@ -14,9 +14,6 @@ feature extraction.
 **One cable** p0↔p0 (a second cable is not used). Net prep:
 `scripts/setup_spark_xhost_net.sh` on both hosts.
 
-New here? Run [software loopback smoke](#software-loopback-smoke-no-nic) first
-(no NIC required), then come back to xhost for reported numbers.
-
 ## Pipeline
 
 ```

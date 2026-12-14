@@ -64,7 +64,7 @@ python3 scripts/gen_daqiri_config.py raw-pair \
   --master-core 8 --engine ibverbs --memory-kind host_pinned \
   --tx-queue-cores 17 --rx-queue-cores 18 \
   --tx-worker-cores 16 --rx-worker-cores 19 \
-  --eth-dst-addr "$RX_MAC" \
+  --eth-src-addr "$TX_MAC" --eth-dst-addr "$RX_MAC" \
   --role both --output-dir generated/raw-xhost
 ```
 

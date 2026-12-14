@@ -541,4 +541,4 @@ When the wire format and compute format differ, the quantize variant adds an in-
 ![GPU reorder and convert](../images/packet_diagrams/reorder_quantize/packet-reorder-quantize.webp)
 </div>
 
-Other reorder variants are listed under [question 2 of the decision tree above](#choosing-an-example-config): the CPU-kernel variant, the RX-only variants, and the `seq_batch_number` algorithm with in-kernel int4 → fp32 type conversion (runs on `daqiri_bench_raw_reorder_quantize`).
+Other reorder variants are listed under [question 2 of the decision tree above](#choosing-an-example-config): the RX-only variants and the `seq_batch_number` algorithm with in-kernel int4 → fp32 type conversion (runs on `daqiri_bench_raw_reorder_quantize`).
