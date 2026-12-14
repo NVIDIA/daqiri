@@ -40,11 +40,14 @@ theme:
 
 extra_css:
   - stylesheets/extra.css
+  - stylesheets/news.css
 
 extra_javascript:
   - javascripts/platform-tab-toc.js
   - javascripts/tab-dropdowns.js
   - javascripts/image-overlay.js
+  - javascripts/news-data.js
+  - javascripts/news.js
 
 site_dir: site
 exclude_docs: |
@@ -77,6 +80,7 @@ nav:
     - Capture and Replay UDP Traffic: tutorials/pcap-replay.md
     - DAQIRI + Holoscan SDK (HSDK) Integration: tutorials/daqiri-holoscan-integration.md
     - DAQIRI + TensorRT Inference: tutorials/daqiri-resnet-inference.md
+  - News: news.md
 
 markdown_extensions:
   - admonition
