@@ -459,7 +459,7 @@ in the test container.
 - **`name`**: Flow name.
   - type: `string`
 - **`id`**: Static RX flow ID, retrievable at runtime via `get_packet_flow_id()`.
-  Raw ibverbs requires a nonzero ID. DPDK allows one zero ID per interface.
+  Raw ibverbs requires a nonzero ID.
   Nonzero IDs must be unique across the configuration. Queue IDs can still be zero.
   - type: `integer`
 - **`action`**: Legacy single action map. Existing configs may keep using

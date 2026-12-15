@@ -182,7 +182,7 @@ those variants the primary teaching examples.
     *Requires ConnectX-7 or later and the engine's pacing capability: DPDK uses native wait-on-time `SEND_ON_TIMESTAMP` and warns/runs at line rate when that offload is unavailable; ibverbs fails initialization unless the device advertises RAW_PACKET packet pacing and accepts the requested rate. If an older driver omits its supported range, the provider validates the rate when it is applied.*
 
 ??? question "7. I want packet ingest into a TensorRT inference pipeline"
-    - **No physical NIC available (start here)**: [`resnet50_sw_loopback.yaml`](https://github.com/nvidia/daqiri/blob/main/applications/resnet50_inference/configs/resnet50_sw_loopback.yaml). `loopback: "sw"`, no NIC required. First-time build + TensorRT smoke.
+    - **One mlx5 NIC port**: [`resnet50_hw_loopback.yaml`](https://github.com/nvidia/daqiri/blob/main/applications/resnet50_inference/configs/resnet50_hw_loopback.yaml). Raw ibverbs hardware loopback runs the TensorRT smoke on one host without an external cable.
     - **DGX Spark cross-host (reported numbers)**: [`resnet50_tx_spark_xhost.yaml`](https://github.com/nvidia/daqiri/blob/main/applications/resnet50_inference/configs/resnet50_tx_spark_xhost.yaml) on the TX host and [`resnet50_rx_spark_xhost.yaml`](https://github.com/nvidia/daqiri/blob/main/applications/resnet50_inference/configs/resnet50_rx_spark_xhost.yaml) on the RX host — **one cable** p0↔p0 (runs on `daqiri_resnet50_inference`).
 
     Config-based GPU reorder (int8→fp16) reassembles packets into an NCHW batch, an SPSC ring decouples RX from TensorRT, and FeatureSink prints headless PC1/PC2 plus per-class mean-feature stats. Build with `-DDAQIRI_BUILD_APPLICATIONS=ON` inside the `BASE_IMAGE=torch` container.

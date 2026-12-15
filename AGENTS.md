@@ -130,7 +130,7 @@ Beyond the benchmarks, end-to-end **example applications** live under `applicati
 
 | Executable | Source | Typical config |
 |---|---|---|
-| `daqiri_resnet50_inference` | `applications/resnet50_inference/` | `configs/resnet50_{tx,rx}_spark_xhost.yaml` (Spark-to-Spark: TX on stacked-01, RX+inference on stacked-02). Config-based GPU reorder + int8→fp16 quantize → TensorRT FP16 tensor-core inference, RX/inference decoupled via SPSC ring. Also `resnet50_sw_loopback.yaml` (no NIC), `resnet50_wire_loopback.yaml` / `resnet50_bench_spark.yaml` for optional single-host smoke. Requires TensorRT (`BASE_IMAGE=torch`). See `docs/tutorials/daqiri-resnet-inference.md`. |
+| `daqiri_resnet50_inference` | `applications/resnet50_inference/` | `configs/resnet50_{tx,rx}_spark_xhost.yaml` (Spark-to-Spark: TX on stacked-01, RX+inference on stacked-02). Config-based GPU reorder + int8→fp16 quantize → TensorRT FP16 tensor-core inference, RX/inference decoupled via SPSC ring. Also `resnet50_hw_loopback.yaml` (one mlx5 port), `resnet50_wire_loopback.yaml` / `resnet50_bench_spark.yaml` for optional single-host smoke. Requires TensorRT (`BASE_IMAGE=torch`). See `docs/tutorials/daqiri-resnet-inference.md`. |
 
 ## Formatting
 
