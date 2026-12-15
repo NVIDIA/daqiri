@@ -266,6 +266,13 @@ def resolve(
             " ".join(str(item) for item in value) if isinstance(value, list) else value
         )
     if not skip_nic:
+        for direction in ("TX", "RX"):
+            legacy_var = f"DPDK_{direction}_PCI"
+            if legacy_var in os.environ:
+                raise ResolveError(
+                    f"{legacy_var} is no longer supported. "
+                    f"Unset it and use RAW_{direction}_PCI to select the port."
+                )
         tx_port = select_port(
             ports,
             str(values["tx_phys_port"]),

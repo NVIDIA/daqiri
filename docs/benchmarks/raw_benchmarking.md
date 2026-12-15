@@ -476,9 +476,8 @@ the goal is physical port speed or end-to-end network performance.
 
 ## Flow programming smoke test
 
-Raw Ethernet flow rules are programmed into the NIC during `daqiri_init()`. Software loopback
-(`loopback: "sw"`) skips NIC init entirely, so it is a build/runtime smoke test only, not a
-flow programming test.
+Raw Ethernet flow rules are programmed into the NIC during `daqiri_init()`. For a cable-free
+flow programming test, use the single-port hardware loopback configuration below.
 
 | Step | Command / action | Expected |
 |------|------------------|----------|
@@ -488,7 +487,6 @@ flow programming test.
 | Dynamic resource lifecycle | Any ibverbs config with an RX queue and a single-region TX queue plus `daqiri_example_dynamic_resource` | Initializes without RX queues, creates the first RX queue, repeatedly adds and removes its steering flow, adds a TX queue, then drains and removes the queues and owned regions |
 | Bad queue target | Copy `daqiri_bench_raw_tx_rx.yaml`; try `flows[0].action.id: 99`, `ids: []`, duplicate/unknown IDs, or both `id` and `ids` | Fails validation before NIC initialization |
 | Static RSS flow | Change a standard IPv4/UDP flow action to `{type: queue, ids: [0, 1]}` and generate many distinct five tuples | Both queues receive packets; an unchanged tuple remains on one queue. Validate per-queue rates with `mlnx_perf` |
-| Mixed flows (optional) | On one interface, add two of the three flow classes (standard UDP/IP, flex-item (see `rx.flex_items`), or eCPRI (`match.ecpri`)) in the [configuration reference](../api-reference/configuration.md) | Fails in `validate_config()` with `mixes standard (UDP/IP), flex-item and/or eCPRI` |
 | eCPRI flow (optional) | On a cabled NIC, add a flow with `match: { ecpri: { msg_type: 0, pc_id: 1 } }` (see the [configuration reference](../api-reference/configuration.md)) | Init succeeds. eCPRI-over-Ethernet (EtherType 0xAEFE) frames matching the message type and pc_id steer to the flow's queue |
 
 ## Cap the transmit rate with packet pacing

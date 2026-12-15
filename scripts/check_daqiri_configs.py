@@ -79,14 +79,16 @@ def semantic_invalid_cases() -> dict[str, str]:
     source = materialize_integer_placeholders(
         (REPOSITORY_ROOT / SEMANTIC_FIXTURE).read_text(encoding="utf-8")
     )
-    if source.count(FLOW_ID_DEFINITION) != 1 or source.count(REORDER_SECTION) != 1:
+    engine = '    engine: "ibverbs"\n'
+    loopback = '    loopback: ""\n'
+    if any(source.count(marker) != 1 for marker in (
+        engine, loopback, FLOW_ID_DEFINITION, REORDER_SECTION
+    )):
         raise ValueError(f"{SEMANTIC_FIXTURE}: semantic fixture markers changed")
     return {
-        "removed-raw-engine.yaml": source.replace(
-            '    stream_type: "raw"\n', '    stream_type: "raw"\n    engine: "dpdk"\n', 1
-        ),
+        "removed-raw-engine.yaml": source.replace(engine, '    engine: "dpdk"\n', 1),
         "removed-raw-software-loopback.yaml": source.replace(
-            '    stream_type: "raw"\n', '    stream_type: "raw"\n    loopback: "sw"\n', 1
+            loopback, '    loopback: "sw"\n', 1
         ),
         "removed-software-cpu-reorder.yaml": source.replace(
             'reorder_engine: "hw"', 'reorder_engine: "sw"', 1

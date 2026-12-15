@@ -76,6 +76,31 @@ def test_port_selection_falls_back_deterministically_and_requires_carrier() -> N
         select_port(ports, "p0", "0000:01:00.0", "0009:09:00.0")
 
 
+@pytest.mark.parametrize(
+    ("direction", "bdf"), (("TX", "0002:01:00.0"), ("RX", "0000:01:00.1"))
+)
+def test_resolver_rejects_legacy_pci_overrides(monkeypatch, direction, bdf):
+    legacy_var = f"DPDK_{direction}_PCI"
+    replacement = f"RAW_{direction}_PCI"
+    for name in ("DAQIRI_GPU_UUID", "DPDK_TX_PCI", "DPDK_RX_PCI", "RAW_TX_PCI", "RAW_RX_PCI"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv(legacy_var, bdf)
+    ports = [
+        port("p0-low", "0000:01:00.0", "p0"),
+        port("p0-high", "0002:01:00.0", "p0"),
+        port("p1-low", "0000:01:00.1", "p1"),
+        port("p1-high", "0002:01:00.1", "p1"),
+    ]
+    gpus = [Gpu("NVIDIA GB10", "GPU-TEST")]
+    with pytest.raises(ResolveError, match=rf"{legacy_var}.*{replacement}"):
+        resolve(PLATFORM_DEFAULTS, "dgx-spark", gpus, ports, skip_nic=False)
+
+    monkeypatch.delenv(legacy_var)
+    monkeypatch.setenv(replacement, bdf)
+    result = resolve(PLATFORM_DEFAULTS, "dgx-spark", gpus, ports, skip_nic=False)
+    assert result[f"DEFAULT_{replacement}"] == bdf
+
+
 def test_thor_resolution_selects_discrete_gpu_and_device_memory(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

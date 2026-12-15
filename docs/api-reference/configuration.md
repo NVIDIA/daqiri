@@ -522,10 +522,6 @@ created when `flow_isolation: true`, initialization fails with a critical log an
 `daqiri_init()` returns an error status. The ibverbs engine matches eCPRI using an mlx5 flex-parser node anchored on the
 eCPRI EtherType.
 
-A single RX interface must use exactly one protocol flow class: standard UDP/IP (including
-Ethernet-only rules), flex-item, or eCPRI. Ethernet address criteria may qualify a rule in
-any of these classes and do not select a separate class when protocol criteria are present.
-`daqiri_init()` rejects configurations that mix flow classes on one interface.
 Flex-item flows cannot be combined with VLAN/tunnel transform actions in v1.
 
 Multi-queue RSS is supported for standard IPv4/UDP and flex-item flows. A flex
@@ -553,9 +549,7 @@ kernel. Queues-only configs can set `flow_isolation: true` and then install dyna
 after `daqiri_init()`; the first dynamic RX flow installs the send-to-kernel fallback for that
 flow class (so unmatched control traffic such as ARP keeps reaching the kernel), and until a
 dynamic rule is added, application traffic is not delivered to DAQIRI RX queues. When `false`,
-unmatched packets go to a default queue. Mixing standard, flex-item, and eCPRI flow classes on
-one interface is not supported, including across dynamic flow additions or within one dynamic
-batch.
+unmatched packets go to a default queue.
 
 - type: `boolean`
 - default: `false`
