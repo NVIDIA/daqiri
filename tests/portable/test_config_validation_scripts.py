@@ -52,7 +52,15 @@ return_code = 0
 for argument in sys.argv[1:]:
     path = Path(argument)
     text = path.read_text(encoding="utf-8")
-    kind = "invalid" if any(marker in text for marker in invalid_markers) else "valid"
+    zero_id_ibverbs = (
+        'stream_type: "raw"' in text
+        and '- name: "flow_0"\\n          id: 0' in text
+        and (
+            'engine: "ibverbs"' in text
+            or ('    engine:' not in text and "ibverbs" in os.environ["FAKE_VALIDATOR_ENGINES"])
+        )
+    )
+    kind = "invalid" if zero_id_ibverbs or any(marker in text for marker in invalid_markers) else "valid"
     with log.open("a", encoding="utf-8") as stream:
         stream.write(f"VALIDATE\\t{path.name}\\t{kind}\\n")
     if kind == "invalid":
@@ -202,7 +210,9 @@ def test_checked_in_default_selects_supported_cases(tmp_path: Path, engines: str
     assert any(
         name.endswith("daqiri_bench_raw_tx_rx.yaml") for name in names
     ) == ("dpdk" in engines or "ibverbs" in engines)
-    assert ("zero-flow-id-per-interface.yaml" in names) == ("dpdk" in engines)
+    assert any(name.endswith("resnet50_hw_loopback.yaml") for name in names) == ("ibverbs" in engines)
+    assert ("zero-flow-id-inferred-ibverbs.yaml" in names) == ("ibverbs" in engines)
+    assert ("zero-flow-id-explicit-ibverbs.yaml" in names) == ("ibverbs" in engines)
     assert "unknown-queue-key.yaml" in names
     assert "malformed-tx-flows.yaml" in names
     assert ("unknown-reorder-flow.yaml" in names) == ("ibverbs" in engines)

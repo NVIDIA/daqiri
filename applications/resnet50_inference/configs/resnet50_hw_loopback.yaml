@@ -1,23 +1,23 @@
 %YAML 1.2
 ---
-# Software loopback smoke (no physical NIC). Same ResNet geometry as
-# resnet50_wire_loopback.yaml with loopback: "sw" and address: "loopback".
-# SW loopback does not populate per-packet flow metadata — use flow id 0.
+# Single-port mlx5 hardware loopback smoke. Set the interface address and
+# its own destination MAC before running. No external cable is required.
 daqiri:
   cfg:
     version: 1
     stream_type: "raw"
+    engine: "ibverbs"
     master_core: 3
     debug: false
     log_level: "info"
-    loopback: "sw"
+    loopback: "hw"
 
     memory_regions:
     - name: "Data_TX_GPU"
       kind: "host_pinned"
       affinity: 0
       num_bufs: 51200
-      buf_size: 2048
+      buf_size: 1240
     # buf_size MUST be payload_byte_offset + out_payload_len (64 + 1176): the
     # reorder slot stride is (source buf_size - payload_byte_offset).
     - name: "Data_RX_GPU"
@@ -33,7 +33,7 @@ daqiri:
 
     interfaces:
     - name: "loopback_ports"
-      address: "loopback"
+      address: <loopback-netdev>
       tx:
         queues:
         - name: "tx_q_0"
@@ -64,8 +64,7 @@ daqiri:
             - "Data_RX_GPU"
         flows:
         - name: "flow_resnet"
-          # SW loopback currently does not populate per-packet flow metadata, so use flow id 0.
-          id: 0
+          id: 201
           action:
             type: queue
             id: 0
@@ -83,7 +82,7 @@ bench_tx:
   batch_size: 4096
   payload_size: 1176
   header_size: 64
-  eth_dst_addr: 00:00:00:00:00:00
+  eth_dst_addr: <loopback-port-mac>
   ip_src_addr: 1.1.1.1
   ip_dst_addr: 2.2.2.2
   udp_src_port: 4096
