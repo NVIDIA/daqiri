@@ -15,6 +15,7 @@ import ipaddress
 import json
 import math
 import os
+import re
 import shutil
 import signal
 import statistics
@@ -203,7 +204,7 @@ def point_parser(prog: str | None = None) -> argparse.ArgumentParser:
     pacing.add_argument("--adaptive-no-drop", action="store_true",
                         help="raw ibverbs or UDP bandwidth: start unpaced and search for a verified loss-free rate")
     parser.add_argument("--bidirectional", action="store_true",
-                        help="unpaced raw ibverbs bandwidth in both directions")
+                        help="raw ibverbs bandwidth in both directions")
     perftest.add_workload_arguments(parser)
     latency = parser.add_argument_group("Latency settings (--test lat)")
     latency.add_argument("--hardware-rtt", action="store_true",
@@ -245,9 +246,8 @@ def parse_args(argv: list[str] | None, *, parser: argparse.ArgumentParser | None
         for direction in ("tx", "rx")
     ):
         parser.error("--hardware-rtt requires direct TX and RX polling; use per-role application cores")
-    if args.bidirectional and (not raw_ibverbs_bandwidth or args.adaptive_no_drop
-                              or args.pacing_gbps is not None or args.workload != "none"):
-        parser.error("--bidirectional requires unpaced raw ibverbs bandwidth without a GPU workload")
+    if args.bidirectional and (not raw_ibverbs_bandwidth or args.workload != "none"):
+        parser.error("--bidirectional requires raw ibverbs bandwidth without a GPU workload")
     if args.adaptive_no_drop and not (raw_ibverbs_bandwidth or udp_bandwidth):
         parser.error("--adaptive-no-drop requires raw ibverbs bandwidth or UDP bandwidth exclusively")
     if args.pacing_gbps is not None:
@@ -704,7 +704,7 @@ def paced_attempt(base: dict, rate: int, repeat: int, output: Path) -> dict:
     directory = output / name
     attempt = base | {
         "attempt": name, "repetition": repeat, "requested_pacing_gbps": rate,
-        "requested_aggregate_pacing_gbps": rate * base["queues"],
+        "requested_aggregate_pacing_gbps": rate * benchmark_recipe.active_tx_queues(base),
     }
     if "roles" in base:
         return attempt | {"roles": {role: commands(source, directory / role)
@@ -810,8 +810,11 @@ def build_plan(args, launcher: list[str], output: Path, memory: MemoryChoice) ->
         if args.adaptive_no_drop:
             attempt.update(requested_measurement_seconds=args.seconds, requested_warmup_seconds=args.warmup_seconds)
         attempts.append(paced_attempt(attempt, rate, repeat, output) if rate is not None else attempt)
-    adaptive = {"repeats": args.repeats, "tx_link_speed_mbps": link_speed_mbps(ports["tx"].get("netdev"))
-                } if args.adaptive_no_drop else None
+    adaptive = None
+    if args.adaptive_no_drop:
+        adaptive = {"repeats": args.repeats, "tx_link_speed_mbps": link_speed_mbps(ports["tx"].get("netdev"))}
+        if args.bidirectional:
+            adaptive["rx_link_speed_mbps"] = link_speed_mbps(ports["rx"].get("netdev"))
     return {
         "schema": 1, "test": "latency" if latency else "bandwidth", "transport": "raw", "topology": "same-host",
         "offered_load": "adaptive_no_drop" if adaptive else "pacing_sweep" if args.pacing_gbps else "unpaced",
@@ -931,11 +934,16 @@ def summarize_raw_report(report: dict, attempt: dict, *, succeeded: bool = True)
     if attempt.get("bidirectional"):
         queues = settings.get("queues")
         rate = settings.get("requested_pacing_gbps", 0)
+        paced = "requested_pacing_gbps" in attempt
+        if paced:
+            require_requested_pacing(settings.get("requested_pacing_gbps"), attempt)
         if ((settings.get("test"), settings.get("transport"), settings.get("topology")) != ("bw", "raw", "same-host")
-                or settings.get("bidirectional") is not True or type(rate) is not int or rate != 0
+                or settings.get("bidirectional") is not True or (not paced and (type(rate) is not int or rate != 0))
                 or type(queues) is not int or queues != attempt["queues"]):
             raise ValueError("perftest JSON does not match this attempt's bidirectional bandwidth settings")
-        return summarize_bidirectional(case, attempt)
+        if "requested_measurement_seconds" in attempt:
+            require_adaptive_duration(settings, case["measurements"], attempt)
+        return summarize_bidirectional(case, attempt, assess_pacing=paced and succeeded)
     if settings.get("bidirectional", False) is not False:
         raise ValueError("perftest JSON does not match this attempt's unidirectional bandwidth settings")
     if "requested_pacing_gbps" not in attempt:
@@ -1085,7 +1093,7 @@ def summarize_measurements(case: dict, attempt: dict, *, assess_pacing: bool = F
     intervals = {}
     lanes_by_direction = {}
     udp_pacing = assess_pacing and attempt.get("transport") == "udp"
-    if assess_pacing and len(case["measurements"]) != 2 * attempt["queues"]:
+    if assess_pacing and len(case["measurements"]) != 2 * benchmark_recipe.active_tx_queues(attempt):
         raise ValueError("perftest JSON has an unexpected number of bandwidth measurements")
     for direction, role, kind in zip(("tx", "rx"), flow.split("->"), ("submitted", "received"), strict=True):
         lanes = [lane for lane in case["measurements"] if lane["kind"] == kind
@@ -1142,7 +1150,7 @@ def summarize_measurements(case: dict, attempt: dict, *, assess_pacing: bool = F
     return row
 
 
-def summarize_bidirectional(case: dict, attempt: dict) -> dict:
+def summarize_bidirectional(case: dict, attempt: dict, *, assess_pacing: bool = False) -> dict:
     measurements = case["measurements"]
     if (len(measurements) != 4 * attempt["queues"]
             or any(type(lane["queue"]) is not int for lane in measurements)):
@@ -1160,7 +1168,10 @@ def summarize_bidirectional(case: dict, attempt: dict) -> dict:
         roles.add(role)
         interfaces.add(interface)
 
-    flows = {flow: summarize_measurements(case, attempt, flow=flow)
+    per_port = attempt
+    if assess_pacing:
+        per_port = attempt | {"requested_aggregate_pacing_gbps": attempt["requested_pacing_gbps"] * attempt["queues"]}
+    flows = {flow: summarize_measurements(case, per_port, flow=flow, assess_pacing=assess_pacing)
              for flow in benchmark_recipe.BIDIRECTIONAL_FLOWS}
     elapsed, = {row["measurement_seconds"] for row in flows.values()}
     verified_path = "physical path verified by directional PHY counters"
@@ -1185,6 +1196,15 @@ def summarize_bidirectional(case: dict, attempt: dict) -> dict:
             values = [side.get(key) for side in flows.values()]
             if all(value is not None for value in values):
                 row[key] = min(values) if metric == "phy_samples" else sum(values)
+    if assess_pacing:
+        reasons = {reason for side in flows.values() for reason in side["loss_reasons"].split("|") if reason}
+        rate_statuses = {side["rate_status"] for side in flows.values()}
+        row.update(
+            loss_status="not_loss_free" if reasons else "loss_free",
+            loss_reasons="|".join(sorted(reasons)),
+            rate_status=("missing_tx_phy_rate" if "missing_tx_phy_rate" in rate_statuses
+                         else "under_target" if "under_target" in rate_statuses else rate_statuses.pop()),
+        )
     return row
 
 
@@ -1256,8 +1276,24 @@ def summarize_paired_reports(directory: Path, attempt: dict, ports: dict, *, suc
     return row
 
 
+def zero_rx_diagnostic(directory: Path, queues: int) -> str | None:
+    stderr = benchmark_recipe.bundle_path(directory.resolve(), "stderr.log")
+    lines = stderr.read_text(encoding="utf-8", errors="replace").strip().splitlines()
+    if lines:
+        match = re.fullmatch(r"daqiri_perftest: zero received traffic in (client->server|server->client) queue (\d+)",
+                             lines[-1])
+        if match and int(match[2]) < queues:
+            return f"{match[1]} queue {match[2]}"
+    return None
+
+
 def verify_adaptive_attempt(directory: Path, attempt: dict, ports: dict, row: dict) -> str | None:
     try:
+        if row.get("zero_rx_queue"):
+            if (benchmark_recipe.zero_rx_failure(row) and not os.path.lexists(directory / "perftest.json")
+                    and zero_rx_diagnostic(directory, attempt["queues"]) == row["zero_rx_queue"]):
+                return None
+            return "evidence mismatch"
         if attempt["transport"] == "raw":
             report = benchmark_recipe.read_bundle_json(directory.resolve(), "perftest.json")
             metrics = summarize_raw_report(report, attempt)
@@ -1464,6 +1500,16 @@ def run_attempt(attempt: dict, directory: Path, tx_port: str, rx_port: str) -> d
         if row["perftest_exit_code"]:
             row["error"] = "perftest failed; see stderr.log"
         report = directory / "perftest.json"
+        if (row["perftest_exit_code"] == 1 and attempt.get("bidirectional")
+                and "requested_measurement_seconds" in attempt and not os.path.lexists(report)
+                and (blocked := zero_rx_diagnostic(directory, attempt["queues"]))):
+            try:
+                ports = [perftest.resolve_interface(port, sysfs=SYSFS, raw=True).name for port in (tx_port, rx_port)]
+                if all(link_speed_mbps(port) and (SYSFS / "class/net" / port / "carrier").read_text().strip() == "1"
+                       for port in ports):
+                    row["zero_rx_queue"] = blocked
+            except (OSError, ValueError):
+                pass
         if not row["perftest_exit_code"] or report.exists():
             try:
                 report_data = json.loads(report.read_text(encoding="utf-8"))
@@ -1574,7 +1620,8 @@ def summarize_pacing_sweep(plan: dict, qualified_attempts: set[str], *, interrup
         sizes.append({
             "packet_size": size,
             "highest_no_drop_pacing_gbps": best,
-            "highest_no_drop_aggregate_pacing_gbps": best * plan["queues"] if best is not None else None,
+            "highest_no_drop_aggregate_pacing_gbps": (best * benchmark_recipe.active_tx_queues(plan)
+                                                     if best is not None else None),
         })
     return {"schema": 1, "queues": plan["queues"], "pacing_target_fraction": plan["pacing_target_fraction"],
             "interrupted": interrupted, "frame_sizes": sizes}
@@ -1591,9 +1638,17 @@ def search_no_drop(plan: dict, baseline: list[dict], run_probe) -> None:
     observed = benchmark_recipe.measurement_median(
         usable, "tx_gbps" if plan["transport"] == "ip" else "tx_phy_median_gbps")
     speed = settings["tx_link_speed_mbps"]
+    if plan.get("bidirectional"):
+        speeds = [value for value in (speed, settings["rx_link_speed_mbps"]) if value is not None]
+        speed = min(speeds) if speeds else None
+        observed = min((benchmark_recipe.measurement_median(
+            [row["directions"][flow] for row in usable], "tx_phy_median_gbps")
+                        for flow in benchmark_recipe.BIDIRECTIONAL_FLOWS), default=None) if usable else None
+    if speed is None and observed is None:
+        return
     link_limit = speed // (1000 * queues) if speed is not None else math.floor(observed / queues)
     low, high = 1, min(perftest.MAX_PACING_GBPS, link_limit)
-    rate = min(high, max(low, math.floor(observed / queues)))
+    rate = min(high, max(low, math.floor(observed / queues) if observed is not None else low))
     probed = {}
     candidates = set()
     while low <= high or candidates:
@@ -1608,6 +1663,8 @@ def search_no_drop(plan: dict, baseline: list[dict], run_probe) -> None:
                 high = rate - 1
             else:
                 # There is no bound to infer from an inconclusive measurement or execution failure.
+                if plan.get("bidirectional"):
+                    return
                 break
             rate = (low + high) // 2
         if not candidates:
@@ -1616,6 +1673,8 @@ def search_no_drop(plan: dict, baseline: list[dict], run_probe) -> None:
         for repeat in range(2, repeats + 1):
             outcome = benchmark_recipe.adaptive_outcome(run_probe(candidate, repeat), target_fraction)
             if outcome != "loss_free":
+                if plan.get("bidirectional") and outcome not in ("packet_loss", "under_target"):
+                    return
                 break
         else:
             return
@@ -1646,6 +1705,8 @@ def run_plan(plan: dict, output: Path, *, prepared: bool = False) -> int:
         columns = SUMMARY_COLUMNS + (WORKLOAD_SUMMARY_COLUMNS if plan.get("workload") else ())
         if plan.get("bidirectional"):
             columns += ("directions",)
+            if adaptive:
+                columns += ("zero_rx_queue",)
         if pacing_sweep or adaptive:
             columns += PACING_SUMMARY_COLUMNS
         if adaptive and plan["transport"] == "ip":
@@ -1673,12 +1734,12 @@ def run_plan(plan: dict, output: Path, *, prepared: bool = False) -> int:
             writer.writerow(row | {"directions": json.dumps(directions)} if directions else row)
             csv_out.flush()
             if row["status"] != "completed":
-                failed = True
+                if not benchmark_recipe.zero_rx_failure(attempt | row):
+                    failed = True
                 print(f"{attempt['attempt']}: {row['error']} ({directory})", file=sys.stderr)
             if row["status"] == "interrupted":
                 raise KeyboardInterrupt
-            if (pacing_sweep and row["status"] == "completed" and row["loss_status"] == "loss_free"
-                    and row["wire_evidence"] == "directional_phy_samples" and row["rate_status"] == "reached"):
+            if pacing_sweep and benchmark_recipe.pacing_qualified(attempt | row, plan["pacing_target_fraction"]):
                 qualified_attempts.add(attempt["attempt"])
             return attempt | row if adaptive else row
 
@@ -1709,6 +1770,9 @@ def run_plan(plan: dict, output: Path, *, prepared: bool = False) -> int:
                                                   verify_adaptive=verify_adaptive_attempt)
         summary = benchmark_recipe.summarize_adaptive_no_drop(saved_plan, groups, interrupted=interrupted)
         benchmark_recipe.write_bundle_json(output / "no-drop-summary.json", json_text(summary))
+        if plan.get("bidirectional"):
+            failed |= any(result["unpaced_outcome"] != "loss_free"
+                          and result["highest_verified_pacing_gbps"] is None for result in summary["frame_sizes"])
     if interrupted:
         return 130
     print(f"Results written to {output}", file=sys.stderr)

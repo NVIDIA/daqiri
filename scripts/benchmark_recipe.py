@@ -292,10 +292,15 @@ def write_bundle_json(path: Path, content: str) -> None:
     temporary.replace(path)
 
 
-def read_bundle_json(root: Path, *parts: str, optional: bool = False) -> dict:
+def bundle_path(root: Path, *parts: str) -> Path:
     path = root.joinpath(*parts).resolve()
     if not path.is_relative_to(root):
         raise ValueError(f"saved benchmark path leaves the results directory: {'/'.join(parts)}")
+    return path
+
+
+def read_bundle_json(root: Path, *parts: str, optional: bool = False) -> dict:
+    path = bundle_path(root, *parts)
     try:
         value = json.loads(path.read_text(encoding="utf-8"))
         if isinstance(value, dict):
@@ -351,7 +356,7 @@ def attempt_groups(root: Path, case_id: str, plan: dict, *, verify_adaptive=None
         size = attempt.get("packet_size", attempt.get("message_size"))
         key = test, size, attempt.get("requested_pacing_gbps"), attempt.get("requested_aggregate_pacing_gbps")
         row = read_attempt(root, case_id, attempt)
-        if plan.get("adaptive_no_drop") and row["status"] == "completed":
+        if plan.get("adaptive_no_drop") and (row["status"] == "completed" or row.get("zero_rx_queue")):
             problem = (verify_adaptive(root / case_id / attempt["attempt"], attempt, plan["ports"], row)
                        if verify_adaptive else "evidence unavailable")
             if problem:
@@ -405,9 +410,13 @@ def execution_code_keys(row: dict) -> tuple[str, ...]:
 
 
 def wire_delivery_qualified(row: dict) -> bool:
-    if (row["status"] != "completed" or row.get("loss_status") != "loss_free"
-            or not wire_verified(row)
-            or any(row.get(key) != 0 for key in execution_code_keys(row))):
+    return (row["status"] == "completed"
+            and all(row.get(key) == 0 for key in execution_code_keys(row))
+            and wire_measurement_qualified(row))
+
+
+def wire_measurement_qualified(row: dict) -> bool:
+    if row.get("loss_status") != "loss_free" or not wire_verified(row):
         return False
     counts = ("tx_packets", "rx_packets", "rx_drain_packets", "tx_errors", "rx_errors",
               "tx_phy_packets_delta", "rx_phy_packets_delta")
@@ -421,9 +430,24 @@ def wire_delivery_qualified(row: dict) -> bool:
             and row["rx_phy_packets_delta"] >= row["rx_packets"] + row["rx_drain_packets"])
 
 
+def active_tx_queues(configuration: dict) -> int:
+    return configuration["queues"] * (2 if configuration.get("bidirectional") else 1)
+
+
 def pacing_qualified(row: dict, target_fraction: float) -> bool:
-    return (row.get("rate_status") == "reached" and wire_delivery_qualified(row)
-            and row["tx_phy_median_gbps"] >= row["requested_aggregate_pacing_gbps"] * target_fraction)
+    if row.get("rate_status") != "reached" or not wire_delivery_qualified(row):
+        return False
+    target = row["requested_aggregate_pacing_gbps"] * target_fraction
+    if row["tx_phy_median_gbps"] < target:
+        return False
+    if not row.get("bidirectional"):
+        return True
+    for flow in BIDIRECTIONAL_FLOWS:
+        side = row.get("directions", {}).get(flow, {})
+        if (not wire_measurement_qualified(side) or side["tx_phy_median_gbps"] < target / 2
+                or side["tx_phy_packets_delta"] != side["rx_phy_packets_delta"]):
+            return False
+    return True
 
 
 def pacing_rate_basis(row: dict) -> tuple[str, str]:
@@ -472,12 +496,44 @@ def adaptive_evidence_problem(row: dict) -> str | None:
     return None
 
 
+def zero_rx_failure(row: dict) -> bool:
+    return (row.get("bidirectional") is True and "requested_measurement_seconds" in row
+            and row.get("status") == "run_failed" and type(row.get("validation_exit_code")) is int
+            and row["validation_exit_code"] == 0 and type(row.get("perftest_exit_code")) is int
+            and row["perftest_exit_code"] == 1 and bool(row.get("zero_rx_queue")))
+
+
+def bidirectional_wire_observed(row: dict) -> bool:
+    # Congestion can discard TX before the wire. Paired PHY deltas still identify
+    # this as a rejected rate, but can never qualify it as loss-free.
+    for flow in BIDIRECTIONAL_FLOWS:
+        side = row.get("directions", {}).get(flow, {})
+        tx, rx = (side.get(f"{direction}_phy_packets_delta") for direction in ("tx", "rx"))
+        if (type(tx) is not int or type(rx) is not int or tx != rx or not rx
+                or rx < side.get("rx_packets", 0) + side.get("rx_drain_packets", 0)):
+            return False
+        if any(not (type(side.get(key)) in (int, float) and 0 < side[key] <= sys.float_info.max)
+               for key in ("tx_phy_median_gbps", "rx_phy_median_gbps")):
+            return False
+    return True
+
+
 def adaptive_outcome(row: dict, target_fraction: float) -> str:
+    if zero_rx_failure(row):
+        return "packet_loss"
     if problem := adaptive_evidence_problem(row):
+        if (problem == "missing_wire_evidence" and row.get("bidirectional")
+                and "packet_loss" in row["loss_reasons"].split("|") and bidirectional_wire_observed(row)):
+            return "packet_loss"
         return problem
     if row["requested_pacing_gbps"]:
         measured, requested = pacing_rate_basis(row)
-        reached = row[measured] >= row[requested] * target_fraction
+        target = row[requested] * target_fraction
+        if row.get("bidirectional"):
+            reached = all(row.get("directions", {}).get(flow, {}).get(measured, 0) >= target / 2
+                          for flow in BIDIRECTIONAL_FLOWS)
+        else:
+            reached = row[measured] >= target
         expected = "reached" if reached else "under_target"
         if row.get("rate_status") != expected:
             return "delivery_inconclusive"
@@ -485,7 +541,8 @@ def adaptive_outcome(row: dict, target_fraction: float) -> str:
             return "under_target"
     elif row.get("rate_status") != "unpaced":
         return "delivery_inconclusive"
-    if wire_delivery_qualified(row):
+    if wire_delivery_qualified(row) and (not row.get("bidirectional") or not row["requested_pacing_gbps"]
+                                         or pacing_qualified(row, target_fraction)):
         return "loss_free"
     if "packet_loss" in row["loss_reasons"].split("|"):
         return "packet_loss"
@@ -505,6 +562,8 @@ def adaptive_baseline(rows: list[dict], repeats: int, target_fraction: float) ->
     usable = [row for row in rows if adaptive_evidence_problem(row) is None]
     if all(outcome == "loss_free" for outcome in outcomes):
         return "loss_free", usable
+    if any(row.get("bidirectional") for row in rows) and set(outcomes) - {"loss_free", "packet_loss"}:
+        return "inconclusive", usable
     return ("packet_loss" if "packet_loss" in outcomes else "inconclusive"), usable
 
 
@@ -532,7 +591,7 @@ def summarize_adaptive_no_drop(plan: dict, groups: dict, *, interrupted: bool) -
             "unpaced_tx_phy_median_gbps": measurement_median(usable, "tx_phy_median_gbps"),
             "unpaced_rx_phy_median_gbps": measurement_median(usable, "rx_phy_median_gbps"),
             "highest_verified_pacing_gbps": best,
-            "highest_verified_aggregate_pacing_gbps": best * queues if best is not None else None,
+            "highest_verified_aggregate_pacing_gbps": best * active_tx_queues(plan) if best is not None else None,
             "highest_verified_rx_phy_median_gbps": measurement_median(confirmed, "rx_phy_median_gbps"),
             **({"unpaced_tx_payload_median_gbps": measurement_median(usable, "tx_gbps"),
                 "unpaced_rx_payload_median_gbps": measurement_median(usable, "rx_gbps"),
@@ -609,7 +668,8 @@ def render_bandwidth(groups: dict, *, raw: bool, target_fraction: float | None,
                   "application packet counts require evidence in both directions.", ""]
     if paced:
         threshold = (f"reaches {target_fraction:.0%} of the requested payload rate on every TX queue"
-                     if udp_adaptive else "reaches the native pacing threshold")
+                     if udp_adaptive else f"reaches {target_fraction:.0%} of the requested rate in both directions"
+                     if bidirectional else "reaches the native pacing threshold")
         lines += [f"A qualified repeat is loss-free, has directional PHY evidence, and {threshold}. "
                   "The unpaced control is reported independently of qualification.", ""]
         if adaptive_repeats:
@@ -653,6 +713,7 @@ def render_no_drop(root: Path, case_id: str, plan: dict, groups: dict) -> list[s
         return ["The native no-drop verdict is unavailable.", ""]
     target_fraction = plan["pacing_target_fraction"]
     queues = plan["queues"]
+    tx_queues = active_tx_queues(plan)
     supported = dict.fromkeys(size for _, size, _, _ in groups)
     for (_, size, rate, _), attempts in groups.items():
         if rate and all(pacing_qualified(row, target_fraction) for row in attempts):
@@ -673,7 +734,7 @@ def render_no_drop(root: Path, case_id: str, plan: dict, groups: dict) -> list[s
     for size, rate in supported.items():
         native = native_by_size[size]
         payload = payload_bytes(size, raw=True)
-        aggregate = rate * queues if rate is not None else None
+        aggregate = rate * tx_queues if rate is not None else None
         if any(key not in native or type(native[key]) is not type(expected) or native[key] != expected
                for key, expected in zip(rate_fields, (rate, aggregate))):
             rows.append((payload, "Evidence mismatch", "—"))

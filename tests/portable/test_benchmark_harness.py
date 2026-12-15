@@ -94,6 +94,12 @@ def launcher(tmp_path, monkeypatch):
 
         print("worker stdout")
         print("worker stderr", file=sys.stderr)
+        adaptive_bidirectional = "--bidirectional" in args and os.environ.get("HARNESS_BIDI_ADAPTIVE")
+        if adaptive_bidirectional and size == 106 and value("--pacing-gbps") == "0":
+            diagnostic = os.environ.get("HARNESS_BIDI_UNPACED_FAILURE",
+                                        "daqiri_perftest: zero received traffic in server->client queue 0")
+            print(diagnostic, file=sys.stderr)
+            sys.exit(1)
         if size == 67:
             sys.exit(0)
         path = Path(value("--json"))
@@ -171,9 +177,10 @@ def launcher(tmp_path, monkeypatch):
                                        "payload_bytes": windows * payload,
                                        "input_bytes": windows * (payload // (length * 8)) * length * 8}
         if "--bidirectional" in args:
+            rate = int(value("--pacing-gbps")) if "--pacing-gbps" in args else 0
             result["settings"] = {"test": "bw", "topology": "same-host", "transport": "raw",
                                   "bidirectional": True, "queues": int(value("--queues")),
-                                  "requested_pacing_gbps": 0}
+                                  "requested_pacing_gbps": rate}
             rows += [dict(row, direction="server->client") for row in rows]
             case["path"] = "physical path verified by directional PHY counters"
             for counter, tx, rx in zip(counters, (201, 200), (200, 201)):
@@ -184,6 +191,27 @@ def launcher(tmp_path, monkeypatch):
                 if row["kind"] == "received":
                     row["drain_packets"] = 15
                     row["drain_bytes"] = 15 * size
+            if rate:
+                server_tx = client_tx = rate * int(value("--queues"))
+                if rate == 7:
+                    server_tx -= 3
+                    client_tx += 3
+                for counter, tx_rate, rx_rate in zip(counters, (server_tx, client_tx), (client_tx, server_tx)):
+                    counter["stable_gbps_samples"] = {"tx_bytes_phy": [tx_rate], "rx_bytes_phy": [rx_rate]}
+                if rate == 8:
+                    next(row for row in rows if row["kind"] == "received"
+                         and row["direction"] == "server->client")["drain_packets"] -= 1
+            if adaptive_bidirectional:
+                result["settings"].update(seconds=elapsed, warmup_seconds=int(value("--warmup-seconds")))
+                if rate >= 9:
+                    next(row for row in rows if row["kind"] == "received"
+                         and row["direction"] == "server->client")["drain_packets"] -= 1
+                if not rate and size == 298:
+                    # Both PHY ends agree, but one application TX packet never made it onto the wire.
+                    counters[0]["phy_packet_delta"]["tx_packets_phy"] = 199
+                    counters[1]["phy_packet_delta"]["rx_packets_phy"] = 199
+                    next(row for row in rows if row["kind"] == "received"
+                         and row["direction"] == "server->client")["drain_packets"] -= 1
         report = json.dumps(result)
         path.write_text(report.replace('"1e309"', '1e309'))
         sys.exit(6 if size == 66 else 0)
@@ -305,8 +333,8 @@ def test_bidirectional_recipe_sums_directions_and_checks_evidence(launcher, tmp_
 
 @pytest.mark.parametrize("mode", [
     ["--engine", "dpdk"], ["--engine", "ibverbs", "--test", "lat"],
-    ["--transport", "udp"], ["--engine", "ibverbs", "--adaptive-no-drop"],
-    ["--engine", "ibverbs", "--pacing-gbps", "10"], ["--engine", "ibverbs", "--workload", "fft"],
+    ["--transport", "udp"],
+    ["--engine", "ibverbs", "--workload", "fft"],
 ])
 def test_bidirectional_rejects_unsupported_modes(tmp_path, capsys, mode):
     args = ["--bidirectional", "--tx-port", "first", "--rx-port", "second",
@@ -314,7 +342,140 @@ def test_bidirectional_rejects_unsupported_modes(tmp_path, capsys, mode):
     with pytest.raises(SystemExit) as exc:
         harness.parse_args(args)
     assert exc.value.code == 2
-    assert "--bidirectional requires unpaced raw ibverbs bandwidth" in capsys.readouterr().err
+    assert "--bidirectional requires raw ibverbs bandwidth" in capsys.readouterr().err
+
+
+def test_bidirectional_pacing_requires_rate_and_delivery_in_each_direction(launcher, tmp_path, capsys):
+    fake, trace = launcher
+    _, output, args = recipe_args(tmp_path, fake, """
+        - id: both-ways
+          title: Bidirectional pacing
+          options:
+            engine: ibverbs
+            bidirectional: true
+            packet_size: 1024
+            queues: 2
+            pacing_gbps: [0, 5, 7, 8]
+        """)
+    assert harness.main(args) == 0
+    calls = [json.loads(line) for line in trace.read_text().splitlines()]
+    assert all("--bidirectional" in call and "--pacing-gbps" in call for call in calls)
+    case = output / "both-ways"
+    plan = json.loads((case / "plan.json").read_text())
+    assert [attempt["requested_aggregate_pacing_gbps"] for attempt in plan["attempts"]] == [0, 20, 28, 32]
+
+    def metadata(attempt):
+        path = case / attempt["attempt"] / "attempt.json"
+        return json.loads(path.read_text()), path
+
+    rows, paths = zip(*(metadata(attempt) for attempt in plan["attempts"]), strict=True)
+    unpaced, good, uneven, lossy = rows
+    assert unpaced["rate_status"] == "unpaced"
+    assert good["loss_status"] == "loss_free" and good["rate_status"] == "reached"
+    assert uneven["tx_phy_median_gbps"] == 28 and uneven["rate_status"] == "under_target"
+    assert uneven["directions"]["client->server"]["rate_status"] == "reached"
+    assert uneven["directions"]["server->client"]["rate_status"] == "under_target"
+    assert lossy["rate_status"] == "reached" and lossy["loss_reasons"] == "packet_loss"
+    assert lossy["directions"]["client->server"]["loss_status"] == "loss_free"
+    assert lossy["directions"]["server->client"]["loss_status"] == "not_loss_free"
+
+    summary = json.loads((case / "no-drop-summary.json").read_text())
+    assert summary["frame_sizes"] == [
+        {"packet_size": 1024, "highest_no_drop_pacing_gbps": 5, "highest_no_drop_aggregate_pacing_gbps": 20}
+    ]
+    report = (output / "report.md").read_text(encoding="utf-8")
+    assert "| 982 | 5 | 20 |" in report
+    assert "requested rate in both directions" in report
+    capsys.readouterr()
+    assert harness.main(["--render-report", str(output)]) == 0
+    assert capsys.readouterr().out == report
+
+    # The offline verdict must also decline the rate when the combined record
+    # looks qualified but one direction is below the rate threshold.
+    good["directions"]["server->client"]["tx_phy_median_gbps"] = 8
+    paths[1].write_text(json.dumps(good), encoding="utf-8")
+    assert harness.main(["--render-report", str(output)]) == 0
+    assert "| 982 | Evidence mismatch |" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("failure", [None, "unrelated_diagnostic", "no_carrier"])
+def test_bidirectional_adaptive_no_drop(launcher, tmp_path, monkeypatch, capsys, failure):
+    fake, _ = launcher
+    monkeypatch.setenv("HARNESS_BIDI_ADAPTIVE", "1")
+    if failure == "unrelated_diagnostic":
+        monkeypatch.setenv("HARNESS_BIDI_UNPACED_FAILURE", "daqiri_perftest: failed to open interface")
+    for port, speed in (("enp1s0f0", 50_000), ("enp1s0f1", 30_000)):
+        link = harness.SYSFS / "class/net" / port
+        (link / "speed").write_text(str(speed))
+        (link / "carrier").write_text("0" if failure == "no_carrier" and port == "enp1s0f1" else "1")
+    _, output, args = recipe_args(tmp_path, fake, """
+        - id: both-ways
+          title: Adaptive bidirectional pacing
+          options:
+            engine: ibverbs
+            bidirectional: true
+            adaptive_no_drop: true
+            packet_size: [106, 298]
+            queues: 2
+            repeats: 3
+        """)
+    assert harness.main(args) == int(failure is not None)
+    case = output / "both-ways"
+    plan = json.loads((case / "plan.json").read_text())
+    assert plan["adaptive_no_drop"] == {"repeats": 3, "tx_link_speed_mbps": 50_000, "rx_link_speed_mbps": 30_000}
+    attempts = plan["attempts"]
+    assert all(attempt["requested_aggregate_pacing_gbps"] == 4 * attempt["requested_pacing_gbps"] for attempt in attempts)
+    failed = case / attempts[0]["attempt"]
+    metadata = failed / "attempt.json"
+    failed_row = json.loads(metadata.read_text())
+    assert failed_row["status"] == "run_failed"
+    verdict = json.loads((case / "no-drop-summary.json").read_text())
+    small, medium = verdict["frame_sizes"]
+    if failure:
+        assert "zero_rx_queue" not in failed_row
+        assert small["unpaced_outcome"] == "inconclusive"
+        assert small["highest_verified_pacing_gbps"] is None
+        assert not any(a["requested_pacing_gbps"] for a in attempts if a["packet_size"] == 106)
+        return
+
+    assert failed_row["zero_rx_queue"] == "server->client queue 0"
+    for result in (small, medium):
+        assert result["unpaced_outcome"] == "packet_loss"
+        assert result["highest_verified_pacing_gbps"] == 6
+        assert result["highest_verified_aggregate_pacing_gbps"] == 24
+        assert result["highest_verified_rx_phy_median_gbps"] == 24.0
+        confirmed = [a["repetition"] for a in attempts
+                     if a["packet_size"] == result["packet_size"] and a["requested_pacing_gbps"] == 6]
+        assert confirmed == [1, 2, 3]
+    assert [a["requested_pacing_gbps"] for a in attempts if a["packet_size"] == 106][:4] == [0, 0, 0, 1]
+    unequal = next(a for a in attempts if a["packet_size"] == 106 and a["requested_pacing_gbps"] == 7)
+    unequal_row = json.loads((case / unequal["attempt"] / "attempt.json").read_text())
+    assert unequal_row["tx_phy_median_gbps"] == 28
+    assert harness.benchmark_recipe.adaptive_outcome(unequal_row, plan["pacing_target_fraction"]) == "under_target"
+    report = (output / "report.md").read_text(encoding="utf-8")
+    assert "| 64 | packet loss | " in report
+    assert "requested rate in both directions" in report
+    capsys.readouterr()
+    assert harness.main(["--render-report", str(output)]) == 0
+    assert capsys.readouterr().out == report
+    def check_mismatch():
+        assert harness.main(["--render-report", str(output)]) == 0
+        rendered = capsys.readouterr().out
+        assert "1 evidence mismatch" in rendered
+        assert "summary does not match the saved attempt evidence" in rendered
+
+    native = failed / "perftest.json"
+    native.write_text("{}", encoding="utf-8")
+    check_mismatch()
+    native.unlink()
+
+    for key, value in (("validation_exit_code", False), ("perftest_exit_code", True)):
+        metadata.write_text(json.dumps(failed_row | {key: value}), encoding="utf-8")
+        check_mismatch()
+    metadata.write_text(json.dumps(failed_row), encoding="utf-8")
+
+    (failed / "stderr.log").write_text("different error", encoding="utf-8")
+    check_mismatch()
 
 
 def test_bidirectional_preflight_validates_reverse_queue_mtu(launcher, tmp_path):

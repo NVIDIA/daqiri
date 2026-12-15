@@ -171,17 +171,17 @@ offered rate for that model.
 | --------- | ------ |
 | Platform | NVIDIA DGX Spark with GB10 Arm CPU and GPU, 120 GiB unified memory |
 | NIC | NVIDIA ConnectX-7, with two physical ports connected by one cable |
-| Link and MTU | 100 GbE for recipe one-way bandwidth and GPU workloads. 200 GbE for raw bidirectional bandwidth and direct echo latency. MTU 9000 for both. |
+| Link and MTU | MTU 9000 for both link speeds. RoCE, TCP, and UDP used 100 GbE. Raw GPU workloads and direct echo latency used 200 GbE. |
 | Host and build | Ubuntu 24.04.4 LTS, Linux 6.17 NVIDIA kernels, Release build with ibverbs enabled |
 | Memory | CUDA-accessible host-pinned buffers for raw ibverbs and RoCE. Host memory for TCP and UDP. |
 | Placement | Dedicated application CPUs and, for indirect polling, dedicated poller CPUs. Direct echo pinned the initiator and responder to distinct isolated CPUs and used functions on the same PCIe root. |
 | Transport setup | Raw interfaces stayed in the calling namespace. RoCE, TCP, and UDP used separate namespaces to force traffic over the cable. |
-| Raw bandwidth | Ethernet pause enabled in both directions for raw bandwidth and disabled for IP bandwidth. Raw bandwidth used a 4,096-byte PCIe MRRS. One queue pair for one-way traffic and two queue pairs per port for bidirectional traffic. Each direction is counted once in the bidirectional totals. |
+| Raw bandwidth | Ethernet pause enabled in both directions for raw bandwidth and disabled for IP bandwidth. Raw bandwidth used a 4,096-byte PCIe MRRS. One-way raw bandwidth uses one queue pair. Bidirectional tests use one or two queue pairs per port and sum both traffic directions. |
 
 Throughput is the median of three repeats. App rates count L2 frame bytes for
 raw ibverbs and payload bytes for the other transports. Raw wire rates use the
-receiver's physical byte counters. Raw sizes in the tables exclude the Ethernet,
-IPv4, and UDP headers.
+receiver's physical byte counters. The bidirectional table uses L2 frame sizes
+excluding FCS. The other raw tables use UDP payload sizes.
 
 ### Reproduce the loopback tests
 
@@ -203,28 +203,41 @@ contains the historical results and setup.
 
 ### Raw ibverbs throughput
 
-| UDP payload (B) | 100 GbE one-way app / wire (Gb/s) | 200 GbE bidirectional app / wire (Gb/s) |
-| -----------: | -----------------------: | --------------------------------------: |
-| 64 | 27.91 / 29.37 | — |
-| 86 | 33.48 / 35.00 | — |
-| 278 | 73.29 / 75.25 | — |
-| 1,046 | 96.00 / 97.81 | — |
-| 4,054 | — | 203.28 / 206.43 |
-| 4,118 | 99.24 / 100.76 | — |
-| 8,022 | 98.89 / 100.37 | — |
+#### One-way throughput
 
-The recipe measured bidirectional throughput only at a 4,054-byte UDP payload.
-A dash marks a link speed and direction without a measurement at that size.
+| UDP payload (B) | App RX (Gb/s) | Wire RX (Gb/s) |
+| --------------: | ------------: | -------------: |
+| 64 | 27.91 | 29.37 |
+| 256 | 91.38 | 93.99 |
+| 1,024 | 94.57 | 96.39 |
+| 4,096 | 100.42 | 102.18 |
+| 8,192 | 100.71 | 102.54 |
+
+The 64 B result used 100 GbE. The other one-way results used 200 GbE.
+
+#### Bidirectional throughput
+
+| Queue pairs per port | L2 frame (B) | Combined wire (Gb/s) | Combined app (Gb/s) |
+| -------------------: | -----------: | -------------------: | ------------------: |
+| 1 | 4,160 | 165.29 | 162.42 |
+| 1 | 8,064 | 197.65 | 194.30 |
+| 2 | 4,096 | 206.61 | 203.42 |
+| 2 | 8,192 | 206.97 | 203.76 |
+
+All four cases used a 200 GbE link and ran unpaced. Each result is the
+median of three loss-free repeats.
 
 #### Raw ibverbs with GPU workloads
 
-| Workload on 8,022-byte UDP payloads | App RX (Gb/s) | Wire RX (Gb/s) |
-| ----------------------------- | ------------: | -------------: |
-| No workload (baseline) | 98.35 | 99.77 |
-| FP32 FFT, length 1,024 | 97.09 | 98.51 |
-| FP32 GEMM, 1,024 × 1,024 | 97.71 | 99.21 |
+| Workload on 8,192-byte UDP payloads | App RX (Gb/s) | Wire RX (Gb/s) |
+| ---------------------------------- | ------------: | -------------: |
+| No workload (baseline) | 100.74 | 102.60 |
+| FP32 FFT, length 1,024 | 99.36 | 101.24 |
+| FP32 GEMM, 1,024 × 1,024 | 100.06 | 101.90 |
 
-Each workload processed 1,024 received packets per input window.
+Each case used three unpaced repeats, with a 2-second warmup and a 30-second
+measurement window. FFT and GEMM processed 1,024 packets per input window.
+All nine repeats delivered every packet after RX drain.
 
 #### Raw ibverbs direct polling latency
 

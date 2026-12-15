@@ -12,11 +12,25 @@ cases:
     title: Raw ibverbs bandwidth and adaptive no-drop sweep
     options:
       engine: ibverbs
-      # L2 frame sizes exclude the FCS. The 106-byte frame carries a 64-byte UDP payload.
-      packet_size: [8064, 4160, 1088, 320, 128, 106]
+      # UDP payloads 64, 256, 1024, 4096, and 8192 bytes. Add 42 bytes for L2.
+      packet_size: [106, 298, 1066, 4138, 8234]
       adaptive_no_drop: true
       queues: 1
       batch_size: 256
+      seconds: 12
+      warmup_seconds: 2
+
+  - id: raw-ibverbs-bidirectional
+    title: Bidirectional raw ibverbs bandwidth with one queue pair per port
+    options:
+      engine: ibverbs
+      bidirectional: true
+      packet_size: [4160, 8064]
+      queues: 1
+      batch_size: 256
+      # Match the largest-frame buffer capacity of a perftest multi-size sweep.
+      tx_mr: ["host_pinned:8064:4096:0"]
+      rx_mr: ["host_pinned:8064:4096:0"]
       seconds: 12
       warmup_seconds: 2
 
@@ -25,9 +39,11 @@ cases:
     options:
       engine: ibverbs
       bidirectional: true
-      packet_size: [4096]
+      packet_size: [4096, 8192]
       queues: 2
       batch_size: 256
+      tx_mr: ["host_pinned:8192:4096:0"]
+      rx_mr: ["host_pinned:8192:4096:0"]
       seconds: 12
       warmup_seconds: 2
 
@@ -46,14 +62,25 @@ cases:
       warmup_samples: 1000
       realtime_priority: 80
 
+  - id: raw-ibverbs-gpu-baseline
+    title: Raw ibverbs baseline for the GPU workloads
+    options:
+      engine: ibverbs
+      # L2 frame size for an 8,192-byte UDP payload.
+      packet_size: [8234]
+      queues: 1
+      batch_size: 256
+      seconds: 30
+      warmup_seconds: 2
+
   - id: raw-ibverbs-fft
     title: Raw ibverbs bandwidth with FP32 FFT
     options:
       engine: ibverbs
-      packet_size: [8064]
+      packet_size: [8234]
       queues: 1
       batch_size: 256
-      seconds: 12
+      seconds: 30
       warmup_seconds: 2
       workload: fft
       workload_window_packets: 1024
@@ -63,10 +90,10 @@ cases:
     title: Raw ibverbs bandwidth with FP32 GEMM
     options:
       engine: ibverbs
-      packet_size: [8064]
+      packet_size: [8234]
       queues: 1
       batch_size: 256
-      seconds: 12
+      seconds: 30
       warmup_seconds: 2
       workload: gemm
       workload_window_packets: 1024

@@ -173,9 +173,13 @@ harness flags. In recipes, raw packet sizes are L2 frame bytes excluding FCS.
 The generated Markdown tables show UDP payload bytes for raw cases and
 application payload bytes for IP cases. Raw app rates still count L2 frame
 bytes. The latency tables show hardware echo and available one-way measurements.
-Raw ibverbs and UDP bandwidth cases can set
-`adaptive_no_drop: true` to try an unpaced baseline and search for a
-loss-free pacing rate when needed.
+Raw ibverbs bandwidth and one-way UDP bandwidth cases can set
+`adaptive_no_drop: true`. The harness measures an unpaced baseline, then
+searches for a loss-free pacing rate when needed. In bidirectional raw ibverbs,
+every TX queue on either port gets the same cap. Each direction must reach at
+least 98% of its requested rate, account for every packet, and have matching
+physical-port counters in every confirmation repeat. Use `pacing_gbps` for
+fixed-rate trials.
 
 
 ## Control the workload
