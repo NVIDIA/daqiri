@@ -77,8 +77,7 @@ the deterministic generator.
 Comma-separated core lists create multi-queue matrices. For example,
 `--tx-queue-cores 16,19 --tx-worker-cores 15,6` creates two TX queues. The
 generator derives memory regions, flow-to-queue routing, and benchmark entries
-from the queue counts. `examples/run_spark_mq_bench.sh` uses this interface for
-all four 1×1, 1×2, 2×1, and 2×2 cells.
+from the queue counts.
 
 Raw memory-region `buf_size` defaults to `header_size + payload_size`. Set
 `--buffer-size` (also accepted as `--buf-size`) to keep packet-buffer capacity
@@ -334,13 +333,6 @@ scripts/check_pr.sh
 Check carrier, MTU, and namespace routes before a cabled test.
 See the [cabled benchmark harness](benchmarks/perftest.md#run-a-cabled-benchmark-recipe) for the setup file,
 recipe command, and dry-run validation.
-
-Finally, exercise every raw multi-queue topology at one payload:
-
-```bash
-ETH_DST_ADDR="$(cat /sys/class/net/enP2p1s0f1np1/address)" \
-  PAYLOADS=8000 RUN_SECONDS=10 examples/run_spark_mq_bench.sh
-```
 
 For each hardware run, retain both application completion output and physical
 NIC counter deltas. Non-zero application counts without matching physical

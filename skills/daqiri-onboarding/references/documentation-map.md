@@ -39,6 +39,5 @@ Inspect the selected script before execution; some setup helpers mutate network 
 | Spark RDMA setup | `scripts/setup_spark_rdma_loopback.sh` | Read requirements and namespace behavior first |
 | Spark cross-host networking | `scripts/setup_spark_xhost_net.sh` | Confirm role, peer and interface selection |
 | Cabled benchmark recipes | `scripts/run_benchmark_harness.py --recipe ...` | Use a checked-in recipe and a local setup file. |
-| DGX Spark DPDK queue scaling | `examples/run_spark_mq_bench.sh` | Compare one or two TX and RX polling cores on DGX Spark. |
 
 Use current benchmark executables and shipped example configs described by the selected guide. Avoid adding skill-private clones of configuration, validation or setup scripts. If a checkout lacks a mapped tool, inspect that version's documented alternative or report the prerequisite; do not silently pull another release's script into it.
