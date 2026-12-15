@@ -458,7 +458,9 @@ in the test container.
 
 - **`name`**: Flow name.
   - type: `string`
-- **`id`**: Flow ID. Retrievable at runtime via `get_packet_flow_id()`.
+- **`id`**: Static RX flow ID, retrievable at runtime via `get_packet_flow_id()`.
+  Raw ibverbs requires a nonzero ID. DPDK allows one zero ID per interface.
+  Nonzero IDs must be unique across the configuration. Queue IDs can still be zero.
   - type: `integer`
 - **`action`**: Legacy single action map. Existing configs may keep using
   `action: {type: queue, id: ...}`. A multi-queue destination uses
@@ -936,7 +938,7 @@ daqiri:
             - "Data_RX_GPU"
         flows:
         - name: "flow_0"
-          id: 0
+          id: 1
           action:
             type: queue
             id: 0

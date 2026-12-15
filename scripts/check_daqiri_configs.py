@@ -34,6 +34,7 @@ STRING_PLACEHOLDERS = {
 }
 SEMANTIC_FIXTURE = "examples/daqiri_bench_raw_rx_reorder_seq_batch.yaml"
 ZERO_ID_FIXTURE = "examples/daqiri_bench_raw_tx_rx.yaml"
+RAW_STREAM_TYPE = '    stream_type: "raw"\n'
 PARSER_FIXTURE = "examples/daqiri_bench_socket_udp_tx_rx.yaml"
 FLOW_ID_DEFINITION = "          id: 100\n"
 REORDER_SECTION = "        reorder_configs:\n"
@@ -76,14 +77,21 @@ def checked_in_paths() -> list[Path]:
     return paths
 
 
-def zero_id_multi_interface_case() -> str:
+def zero_id_case() -> str:
     source = materialize_integer_placeholders(
         (REPOSITORY_ROOT / ZERO_ID_FIXTURE).read_text(encoding="utf-8")
     )
-    stream_type = '    stream_type: "raw"\n'
+    flow = '        - name: "flow_0"\n          id: 1\n'
+    if source.count(RAW_STREAM_TYPE) != 1 or source.count(flow) != 1:
+        raise ValueError(f"{ZERO_ID_FIXTURE}: zero ID fixture markers changed")
+    return source.replace(flow, flow.replace("id: 1", "id: 0"), 1)
+
+
+def zero_id_multi_interface_case() -> str:
+    source = zero_id_case()
     rx_interface = '    - name: "rx_port"\n'
     bench_rx = "\nbench_rx:"
-    if source.count(stream_type) != 1 or source.count(rx_interface) != 1:
+    if source.count(rx_interface) != 1:
         raise ValueError(f"{ZERO_ID_FIXTURE}: compatibility fixture markers changed")
     start = source.index(rx_interface)
     end = source.index(bench_rx)
@@ -95,7 +103,7 @@ def zero_id_multi_interface_case() -> str:
         .replace("<0000:00:00.0>", "<0000:00:00.1>")
     )
     source = source[:start] + first + second + source[end:]
-    return source.replace(stream_type, stream_type + '    engine: "dpdk"\n', 1)
+    return source.replace(RAW_STREAM_TYPE, RAW_STREAM_TYPE + '    engine: "dpdk"\n', 1)
 
 
 def semantic_invalid_cases() -> dict[str, str]:
@@ -263,12 +271,20 @@ def main(argv: list[str] | None = None) -> int:
 
         if not args.paths:
             try:
-                compatibility_case = zero_id_multi_interface_case()
+                compatibility_case = (
+                    zero_id_multi_interface_case() if "dpdk" in available_engines else None
+                )
                 invalid_cases = {**semantic_invalid_cases(), **parser_invalid_cases()}
+                if "ibverbs" in available_engines:
+                    zero_id_source = zero_id_case()
+                    invalid_cases["zero-flow-id-inferred-ibverbs.yaml"] = zero_id_source
+                    invalid_cases["zero-flow-id-explicit-ibverbs.yaml"] = zero_id_source.replace(
+                        RAW_STREAM_TYPE, RAW_STREAM_TYPE + '    engine: "ibverbs"\n', 1
+                    )
             except (OSError, ValueError) as error:
                 print(error, file=sys.stderr)
                 return 1
-            if "dpdk" in available_engines:
+            if compatibility_case is not None:
                 compatibility_path = Path(temp_dir) / "zero-flow-id-per-interface.yaml"
                 compatibility_path.write_text(compatibility_case, encoding="utf-8")
                 result = subprocess.run(
