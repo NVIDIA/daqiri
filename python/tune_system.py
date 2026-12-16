@@ -53,6 +53,10 @@ PCIE_DEVICE_CONTROL_REGISTER = "CAP_EXP+8.w"
 PCIE_MRRS_MASK = 0x7000
 PCIE_MRRS_4096 = 0x5000
 CPU_SYSFS = Path("/sys/devices/system/cpu")
+KERNEL_CMDLINE = Path("/proc/cmdline")
+GRUB_DEFAULTS = Path("/etc/default/grub")
+KERNEL_INSTALL_CMDLINE = Path("/etc/kernel/cmdline")
+IRQ_PROCFS = Path("/proc/irq")
 HUGEPAGE_SYSFS = Path("/sys/kernel/mm/hugepages")
 MEMINFO = Path("/proc/meminfo")
 MIN_HUGEPAGE_KIB = 500 * 1024
@@ -154,6 +158,7 @@ def parse_args():
             "topo",
             "schematic",
             "cmdline",
+            "irq-affinity",
             "mtu",
             "pause",
         ],
@@ -173,6 +178,7 @@ def parse_args():
             "  topo       - Check the GPU and NIC topology\n"
             "  schematic  - Write a PCIe topology image with link speed labels\n"
             "  cmdline    - Check the kernel boot parameters\n"
+            "  irq-affinity - Check which CPUs handle NVIDIA NIC interrupts\n"
             "  mtu        - Check MTU of each NVIDIA interface\n"
             "  pause      - Check 802.3x pause (flow control), which silently caps line rate.\n"
         ),
@@ -180,7 +186,8 @@ def parse_args():
 
     group.add_argument(
         "--set",
-        choices=["all", "cpu-freq", "mrrs", "hugepages", "gpu-clocks", "mtu", "pause", "mlxconfig"],
+        choices=["all", "cpu-freq", "mrrs", "hugepages", "gpu-clocks", "mtu", "pause", "mlxconfig",
+                 "irq-affinity"],
         help=(
             "Apply fixes as root in an interactive terminal. Each change requires approval.\n"
             "  all        - Review runtime fixes\n"
@@ -190,12 +197,24 @@ def parse_args():
             "  gpu-clocks - Lock supported NVIDIA GPU clocks to their reported maxima\n"
             "  mtu        - Increase MTU for NVIDIA interfaces with standard-sized frames\n"
             "  pause      - Disable 802.3x pause on selected lossy raw-Ethernet links\n"
-            "  mlxconfig  - Review firmware changes for all detected NVIDIA NICs or selected BDFs"
+            "  mlxconfig  - Review firmware changes for all detected NVIDIA NICs or selected BDFs\n"
+            "  irq-affinity - Move writable NVIDIA NIC interrupts off polling CPUs"
         ),
+    )
+    group.add_argument(
+        "--plan", choices=["cpu-isolation"], help="Print kernel boot arguments for the selected polling CPUs.",
+    )
+    parser.add_argument(
+        "--cpus", metavar="LIST",
+        help="Polling CPU list (e.g. 8-11,16) for --plan cpu-isolation or IRQ affinity operations.",
+    )
+    parser.add_argument(
+        "--boot-config", type=Path, metavar="PATH",
+        help="Select a saved kernel command-line source for --check cmdline or --plan cpu-isolation.",
     )
     parser.add_argument(
         "--pci", action="append", default=[], metavar="BDF",
-        help="Limit --check mlxconfig or --set mlxconfig to a NIC physical function (repeatable).",
+        help="Limit mlxconfig or IRQ affinity operations to a NIC physical function (repeatable).",
     )
     parser.add_argument(
         "--schematic-output",
@@ -213,10 +232,14 @@ def parse_args():
 
     args = parser.parse_args()
     if args.pci:
-        if args.check != "mlxconfig" and args.set != "mlxconfig":
-            parser.error("--pci requires --check mlxconfig or --set mlxconfig")
+        if not {"mlxconfig", "irq-affinity"}.intersection((args.check, args.set)):
+            parser.error("--pci requires an mlxconfig or IRQ affinity operation")
         if any(not PCI_BDF_RE.fullmatch(address) for address in args.pci):
             parser.error("--pci requires a full PCI address such as 0000:01:00.0")
+    if args.cpus is not None and not (args.plan or "irq-affinity" in (args.check, args.set)):
+        parser.error("--cpus requires --plan cpu-isolation or an IRQ affinity operation")
+    if args.boot_config is not None and not (args.plan or args.check in ("cmdline", "all")):
+        parser.error("--boot-config requires --check cmdline, --check all, or --plan cpu-isolation")
     return args
 
 
@@ -379,19 +402,39 @@ def get_nic_info():
         return []
 
 
-def get_online_cpus():
-    """
-    Returns a list of online CPUs by reading /sys/devices/system/cpu/online.
-    """
-    online_cpus = (CPU_SYSFS / "online").read_text().strip()
-    cpu_list = []
-    for part in online_cpus.split(","):
-        if "-" in part:
-            start, end = map(int, part.split("-"))
-            cpu_list.extend(range(start, end + 1))
+def parse_cpu_list(value, maximum=None):
+    """Parse Linux CPU lists, including boot-time grouped ranges and N/all."""
+    cpus = set()
+    if not value:
+        return cpus
+    if maximum is not None:
+        value = value.lower().replace("all", f"0-{maximum}").replace("n", str(maximum))
+    for part in value.split(","):
+        match = re.fullmatch(r"([0-9]+)(?:-([0-9]+)(?::([0-9]+)/([0-9]+))?)?", part)
+        if not match:
+            raise ValueError(f"Invalid CPU list {value!r}.")
+        first, last, used, step = match.groups()
+        start, end = int(first), int(last or first)
+        count, stride = int(used or "1"), int(step or "1")
+        if end < start or (maximum is not None and end > maximum) or not 0 < count <= stride:
+            raise ValueError(f"Invalid CPU range {part!r}.")
+        for group in range(start, end + 1, stride):
+            cpus.update(range(group, min(end + 1, group + count)))
+    return cpus
+
+
+def format_cpu_list(cpus):
+    ranges = []
+    for cpu in sorted(cpus):
+        if ranges and cpu == ranges[-1][1] + 1:
+            ranges[-1][1] = cpu
         else:
-            cpu_list.append(int(part))
-    return cpu_list
+            ranges.append([cpu, cpu])
+    return ",".join(str(first) if first == last else f"{first}-{last}" for first, last in ranges)
+
+
+def get_online_cpus():
+    return sorted(parse_cpu_list((CPU_SYSFS / "online").read_text().strip()))
 
 
 def cpu_governor_path(cpu):
@@ -2046,30 +2089,259 @@ def check_topology_connections():
         logging.error(f"An unexpected error occurred: {e}")
 
 
-def check_kernel_cmdline():
-    """
-    Checks if the words "isolcpus", "rcu_nocbs", and "irqaffinity" appear in /proc/cmdline.
-    Logs a separate warning for each word that is missing.
-    """
+def parse_boot_options(command_line):
+    options = defaultdict(list)
+    for argument in shlex.split(command_line):
+        if argument == "--":
+            break
+        name, _, value = argument.partition("=")
+        options[name].append(value)
+    return options
+
+
+def read_cpu_boot_options():
+    return parse_boot_options(KERNEL_CMDLINE.read_text())
+
+
+def read_grub_boot_options(paths):
+    """Read literal GRUB arguments and the usual variable-appending drop-ins."""
+    values = {"GRUB_CMDLINE_LINUX": "", "GRUB_CMDLINE_LINUX_DEFAULT": ""}
+    assignment = r"^\s*(?:export\s+)?(GRUB_CMDLINE_LINUX(?:_DEFAULT)?)(\+?=)(.*)$"
+    variable = r"\$\{(GRUB_CMDLINE_LINUX(?:_DEFAULT)?)\}|\$(GRUB_CMDLINE_LINUX(?:_DEFAULT)?)(?!\w)"
+    for path in paths:
+        source = path.read_text().replace("\\\n", "")
+        matches = list(re.finditer(assignment, source, re.MULTILINE))
+        if matches and re.search(r"^\s*(?:if|for|while|until|case|function)\b|^\s*\w+\s*\(\)", source, re.MULTILINE):
+            raise ValueError(f"{path} uses shell control flow. Select a resolved boot entry with --boot-config.")
+        for match in matches:
+            name, operator, raw = match.groups()
+            lexer = shlex.shlex(raw.strip(), posix=True, punctuation_chars=True)
+            lexer.whitespace_split = True
+            words = list(lexer)
+            if len(words) > 1 or (words and words[0] in (";", "&", "|", "<", ">")):
+                raise ValueError(f"{path} has a nonliteral {name} assignment.")
+            value = words[0] if words else ""
+            if not raw.strip().startswith("'"):
+                value = re.sub(variable, lambda ref: values[ref.group(1) or ref.group(2)], value)
+            if "$" in value or "`" in value:
+                raise ValueError(f"{path} has an unresolved {name} value. Use --boot-config with a resolved entry.")
+            values[name] = values[name] + value if operator == "+=" else value
+    return parse_boot_options(" ".join(values.values()))
+
+
+def read_boot_config(path):
+    if path == GRUB_DEFAULTS:
+        dropins = sorted(path.with_suffix(".d").glob("*.cfg"))
+        label = f"{path} and {len(dropins)} GRUB drop-ins" if dropins else str(path)
+        return label, read_grub_boot_options([path, *dropins])
+    content = path.read_text()
+    if re.search(r"^\s*(?:export\s+)?GRUB_CMDLINE_LINUX(?:_DEFAULT)?\+?=", content, re.MULTILINE):
+        return str(path), read_grub_boot_options([path])
+    entries = re.findall(r"^\s*(?:options|append)\s+([^\n]+)", content, re.IGNORECASE | re.MULTILINE)
+    lines = [line.strip() for line in content.splitlines() if line.strip() and not line.lstrip().startswith("#")]
+    if len(entries) > 1 or (not entries and len(lines) > 1):
+        raise ValueError(f"{path} has multiple lines. Select one boot entry or a resolved command-line file.")
+    options = entries[0] if entries else " ".join(lines)
+    if re.search(r"\$(?:\{|[A-Za-z_])", options):
+        raise ValueError(f"{path} contains unresolved boot variables. Select a resolved command-line file.")
+    return str(path), parse_boot_options(options)
+
+
+def saved_boot_options(path):
+    if path is not None:
+        label, options = read_boot_config(path)
+        return {label: options}
+    sources = {}
+    for candidate in (GRUB_DEFAULTS, KERNEL_INSTALL_CMDLINE):
+        try:
+            label, options = read_boot_config(candidate)
+        except FileNotFoundError as e:
+            if e.filename == os.fspath(candidate):
+                continue
+            logging.warning(f"Could not read saved boot settings: {e}")
+        except (OSError, ValueError) as e:
+            logging.warning(f"Could not read saved boot settings: {e}")
+        else:
+            sources[label] = options
+    if not sources:
+        logging.info("No saved boot source verified. Select a persistent boot configuration with --boot-config.")
+    elif len(sources) > 1:
+        logging.info("Multiple saved boot sources found. Select the one used by your bootloader with --boot-config.")
+    return sources
+
+
+def cpu_boot_list(options, name, maximum, flag=None):
+    cpus = set()
+    values = options.get(name, [])
+    if name == "irqaffinity":
+        values = values[-1:]
+    for value in values:
+        if name == "isolcpus":
+            flags = []
+            while re.match(r"^(domain|nohz|managed_irq),", value):
+                option, _, value = value.partition(",")
+                flags.append(option)
+            if flag is not None and flag not in (flags or ["domain"]):
+                continue
+        cpus.update(parse_cpu_list(value, maximum))
+    return cpus
+
+
+def cpu_limits():
+    online = set(get_online_cpus())
+    possible = parse_cpu_list((CPU_SYSFS / "possible").read_text().strip())
+    return online, max(possible or online)
+
+
+def reserved_cpus(options, maximum):
+    cpus = cpu_boot_list(options, "isolcpus", maximum) | cpu_boot_list(options, "nohz_full", maximum)
+    for name in ("isolated", "nohz_full"):
+        value = read_text_file(CPU_SYSFS / name)
+        if value != "(null)":
+            cpus.update(parse_cpu_list(value))
+    return cpus
+
+
+CPU_ISOLATION_OPTIONS = ("isolcpus", "nohz_full", "rcu_nocbs", "rcu_nocb_poll", "irqaffinity")
+IOMMU_OPTIONS = (
+    "iommu", "iommu.passthrough", "intel_iommu", "amd_iommu", "vfio-pci.ids", "vfio_pci.ids",
+    "vfio.enable_unsafe_noiommu_mode",
+)
+HUGEPAGE_BOOT_OPTIONS = ("default_hugepagesz", "hugepagesz", "hugepages")
+
+
+def show_boot_arguments(label, options):
+    logging.info(f"Boot settings from {label}")
+    for name in CPU_ISOLATION_OPTIONS + IOMMU_OPTIONS + HUGEPAGE_BOOT_OPTIONS:
+        values = options.get(name, [])
+        if name in CPU_ISOLATION_OPTIONS or values:
+            logging.info(f"  {name}: {', '.join(value or 'present' for value in values) or 'absent'}.")
+
+
+def check_vfio_binding():
+    devices = Path(PCI_SYSFS_DEVICES)
+    vfio_devices = [
+        path for path in sorted(devices.glob("*"))
+        if (path / "driver").is_symlink() and (path / "driver").resolve().name == "vfio-pci"
+    ]
+    if not vfio_devices:
+        logging.info("No PCI devices currently bound to vfio-pci. DAQIRI's mlx5 path uses mlx5 kernel drivers.")
+    for path in vfio_devices:
+        group = path / "iommu_group"
+        if group.is_symlink():
+            logging.info(f"{path.name}: vfio-pci bound with IOMMU group {group.resolve().name}.")
+        else:
+            logging.warning(
+                f"{path.name}: vfio-pci bound without an IOMMU group. Verify hardware and kernel IOMMU support."
+            )
+
+
+def check_kernel_cmdline(boot_config=None):
+    """Report the isolation, RCU offload, and default IRQ CPU lists."""
     try:
-        # Read the contents of /proc/cmdline
-        with open("/proc/cmdline", "r") as file:
-            cmdline = file.read().strip()
+        options = read_cpu_boot_options()
+        online, maximum = cpu_limits()
+        sources = saved_boot_options(boot_config)
+        show_boot_arguments(f"running kernel ({KERNEL_CMDLINE})", options)
+        for source, settings in sources.items():
+            show_boot_arguments(f"saved source ({source})", settings)
+            changed = [name for name in CPU_ISOLATION_OPTIONS + IOMMU_OPTIONS + HUGEPAGE_BOOT_OPTIONS
+                       if options.get(name) != settings.get(name)]
+            if changed:
+                logging.info(f"{source} differs from the running kernel for {', '.join(changed)}.")
+            if {"no_rcucb", "no_rcucbs"}.intersection(settings):
+                logging.warning(f"{source}: use rcu_nocbs=<CPU list> for RCU callback offload.")
+        check_vfio_binding()
+        if {"no_rcucb", "no_rcucbs"}.intersection(options):
+            logging.warning("Use rcu_nocbs=<CPU list> for RCU callback offload.")
 
-        # Check for each required word
-        required_keywords = ["isolcpus", "rcu_nocbs", "irqaffinity"]
-        for keyword in required_keywords:
-            if keyword not in cmdline:
-                logging.warning(
-                    f"The kernel command line is missing '{keyword}'. Please ensure it is configured."
-                )
-            else:
-                logging.info(f"{keyword} found in kernel boot line")
+        reserved = reserved_cpus(options, maximum) & online
+        if not reserved:
+            logging.info("No polling CPUs identified from the boot isolation settings.")
+            return
+        _, _, tickless, rcu, default_irq = cpu_isolation_masks(options, maximum)
+        rcu_offload = tickless | rcu
+        if reserved - rcu_offload:
+            logging.warning(f"Polling CPUs without configured RCU offload: {format_cpu_list(reserved - rcu_offload)}.")
+        overlap = default_irq & reserved
+        if overlap:
+            logging.warning(f"Default IRQ affinity includes polling CPUs {format_cpu_list(overlap)}.")
+        elif not default_irq:
+            logging.warning("No default IRQ CPU list specified. Check actual NIC IRQs with --check irq-affinity.")
+    except (OSError, ValueError) as e:
+        logging.error(f"Could not check kernel boot settings: {e}")
 
-    except FileNotFoundError:
-        logging.error("/proc/cmdline not found. Are you sure you're running on Linux?")
-    except Exception as e:
-        logging.error(f"An unexpected error occurred while checking /proc/cmdline: {e}")
+
+def select_polling_cpus(value, online, current):
+    if value is not None:
+        cpus = parse_cpu_list(value, max(online))
+        if not cpus or not cpus < online:
+            raise ValueError("Choose online polling CPUs and leave at least one online CPU for housekeeping.")
+        return cpus
+
+    default = format_cpu_list(current & online)
+    print(f"Online CPUs: {format_cpu_list(online)}.")
+    while True:
+        answer = input(f"DAQIRI polling CPUs [{default or 'CPU list'}, or 'skip']: ").strip()
+        if answer.lower() == "skip":
+            return set()
+        try:
+            return select_polling_cpus(answer or default, online, current)
+        except ValueError as e:
+            print(e)
+
+
+def cpu_isolation_masks(options, maximum):
+    domain = cpu_boot_list(options, "isolcpus", maximum, flag="domain")
+    managed = cpu_boot_list(options, "isolcpus", maximum, flag="managed_irq")
+    tickless = cpu_boot_list(options, "nohz_full", maximum)
+    tickless |= cpu_boot_list(options, "isolcpus", maximum, flag="nohz")
+    rcu = cpu_boot_list(options, "rcu_nocbs", maximum)
+    irq = cpu_boot_list(options, "irqaffinity", maximum)
+    return domain, managed, tickless, rcu, irq
+
+
+def plan_cpu_isolation(value, boot_config=None):
+    online, maximum = cpu_limits()
+    current = read_cpu_boot_options()
+    sources = saved_boot_options(boot_config)
+    if len(sources) > 1:
+        raise ValueError("Select the saved boot source to use with --boot-config.")
+    source, options = next(iter(sources.items()), ("running kernel", current))
+    domain, managed, tickless, rcu, irq = cpu_isolation_masks(options, maximum)
+    reserved = domain | managed | tickless
+    polling = select_polling_cpus(value, online, reserved or reserved_cpus(current, maximum))
+    if not polling:
+        return True
+    if 0 in polling:
+        raise ValueError("Keep CPU 0 on housekeeping duties for the proposed full-dynticks configuration.")
+    protected = reserved | polling
+    if sources and polling <= domain & managed & tickless and irq & online and not irq & protected:
+        print(f"{source} already covers CPUs {format_cpu_list(polling)} with isolation, RCU offload, and IRQ separation.")
+        active_domain, active_managed, active_tickless, _, active_irq = cpu_isolation_masks(current, maximum)
+        if not (polling <= active_domain & active_managed & active_tickless
+                and active_irq & online and not active_irq & protected):
+            print("The running kernel differs. Verify the boot entry, regenerate it if required, and reboot.")
+        return True
+
+    housekeeping = (irq or online) - protected
+    if not housekeeping & online:
+        raise ValueError("The selected polling CPUs and saved settings leave no online IRQ CPU. Review irqaffinity.")
+    domain |= polling
+    managed |= polling
+    if domain == managed:
+        isolate = f"isolcpus=domain,managed_irq,{format_cpu_list(domain)}"
+    else:
+        isolate = f"isolcpus=domain,{format_cpu_list(domain)} isolcpus=managed_irq,{format_cpu_list(managed)}"
+    print(
+        f"Plan based on {source}. Polling CPUs {format_cpu_list(polling)}. "
+        f"Default IRQ CPUs {format_cpu_list(housekeeping)}.\n"
+        f"{isolate} nohz_full={format_cpu_list(tickless | polling)} "
+        f"rcu_nocbs={format_cpu_list(rcu | polling)} irqaffinity={format_cpu_list(housekeeping)}\n"
+        "Replace the corresponding arguments in your bootloader configuration, then reboot and run "
+        f"--check cmdline and --check irq-affinity. See {SYSTEM_TUNING_GUIDE}#step-5-isolate-cpu-cores"
+    )
+    return True
 
 
 def read_mtu(iface):
@@ -2576,7 +2848,7 @@ def tune_nics(action, per_device=False):
     return success
 
 
-def mlxconfig_devices():
+def nvidia_nic_devices():
     """Discover Mellanox NIC physical functions, including unbound adapters."""
     addresses = []
     for path in sorted(Path(PCI_SYSFS_DEVICES).iterdir()):
@@ -2586,6 +2858,124 @@ def mlxconfig_devices():
                 and not (path / "physfn").is_symlink()):
             addresses.append(path.name)
     return addresses
+
+
+def select_nic_devices(addresses):
+    devices = nvidia_nic_devices()
+    requested = list(dict.fromkeys(address.lower() for address in addresses))
+    unavailable = set(requested) - set(devices)
+    if unavailable:
+        raise ValueError(f"No NVIDIA NIC physical function found at {', '.join(sorted(unavailable))}.")
+    return requested or devices
+
+
+def nic_msi_irqs(address):
+    directory = Path(PCI_SYSFS_DEVICES, address, "msi_irqs")
+    return sorted(int(path.name) for path in directory.glob("*") if path.name.isdecimal())
+
+
+def irq_affinity_list(irq, effective=False):
+    name = "effective_affinity_list" if effective else "smp_affinity_list"
+    return parse_cpu_list((IRQ_PROCFS / str(irq) / name).read_text().strip())
+
+
+def check_irq_affinity(addresses=(), value=None):
+    online, maximum = cpu_limits()
+    polling = reserved_cpus(read_cpu_boot_options(), maximum) & online
+    if value is not None:
+        polling |= select_polling_cpus(value, online, polling)
+    if not polling:
+        logging.info("No polling CPUs identified. Use --cpus to compare IRQs with a polling CPU list.")
+    devices = select_nic_devices(addresses)
+    if not devices:
+        logging.info("No NVIDIA NIC physical functions detected.")
+    for address in devices:
+        checked = 0
+        cpus = set()
+        for irq in nic_msi_irqs(address):
+            try:
+                effective = irq_affinity_list(irq, effective=True)
+            except OSError as e:
+                logging.warning(f"{address} IRQ {irq}: effective affinity unavailable ({e.strerror}).")
+                continue
+            checked += 1
+            cpus.update(effective)
+            overlap = effective & polling
+            if overlap:
+                try:
+                    configured = irq_affinity_list(irq)
+                except OSError:
+                    configured = set()
+                restricted = " The configured mask contains only polling CPUs." if configured and configured <= polling else ""
+                logging.warning(
+                    f"{address} IRQ {irq}: effective affinity includes polling CPUs {format_cpu_list(overlap)}."
+                    f"{restricted}"
+                )
+        logging.info(f"{address}: checked {checked} MSI IRQs. Effective CPUs {format_cpu_list(cpus) or 'unavailable'}.")
+    return True
+
+
+def move_nic_irq(address, irq, before, target, polling):
+    if not Path(PCI_SYSFS_DEVICES, address, "msi_irqs", str(irq)).exists():
+        raise ValueError(f"IRQ {irq} is no longer assigned to {address}.")
+    label = f"{address} IRQ {irq}"
+    path = IRQ_PROCFS / str(irq) / "smp_affinity_list"
+    write_and_verify(
+        label, lambda: format_cpu_list(irq_affinity_list(irq)),
+        lambda value: path.write_text(f"{value}\n"), format_cpu_list(before), format_cpu_list(target),
+    )
+    overlap = irq_affinity_list(irq, effective=True) & polling
+    if overlap:
+        raise ValueError(f"{label} still has effective affinity on polling CPUs {format_cpu_list(overlap)}.")
+    return True
+
+
+def set_irq_affinity(addresses, value):
+    devices = select_nic_devices(addresses)
+    if not devices:
+        logging.info("No NVIDIA NIC physical functions detected.")
+        return True
+
+    online, maximum = cpu_limits()
+    reserved = reserved_cpus(read_cpu_boot_options(), maximum) & online
+    selected = select_polling_cpus(value, online, reserved)
+    if not selected:
+        return True
+    polling = reserved | selected
+    housekeeping = online - polling
+    if not housekeeping:
+        raise ValueError("The selected and already isolated CPUs leave no online housekeeping CPUs.")
+
+    changes = []
+    preview = []
+    success = True
+    for address in devices:
+        for irq in nic_msi_irqs(address):
+            current = run_tuning_action(f"{address} IRQ {irq}", irq_affinity_list, irq)
+            if current is False:
+                success = False
+                continue
+            if current & polling:
+                target = current & housekeeping or housekeeping
+                changes.append((address, irq, current, target))
+                preview.append(f"  {address} IRQ {irq}: {format_cpu_list(current)} to {format_cpu_list(target)}")
+
+    if not changes:
+        logging.info("No NVIDIA NIC IRQ affinity masks include the polling CPUs.")
+        return success
+    if not confirm_change("\n".join((f"Move NIC IRQs off polling CPUs {format_cpu_list(polling)}.", *preview))):
+        return success
+    logging.info(
+        "IRQ affinity writes apply at runtime. For persistence, configure boot IRQ isolation and "
+        "exclude the polling CPUs in irqbalance if it is active. Kernel-managed IRQ affinity "
+        "is controlled by the kernel. See "
+        f"{SYSTEM_TUNING_GUIDE}#step-5-isolate-cpu-cores"
+    )
+    for address, irq, current, target in changes:
+        success &= run_tuning_action(
+            f"{address} IRQ {irq}", move_nic_irq, address, irq, current, target, polling,
+        )
+    return success
 
 
 def parse_mlxconfig(output):
@@ -2711,11 +3101,7 @@ def inspect_mlxconfig_device(address):
 
 
 def review_mlxconfig(addresses=(), apply=False, optional=False):
-    devices = mlxconfig_devices()
-    requested = dict.fromkeys(address.lower() for address in addresses)
-    unavailable = requested.keys() - set(devices)
-    if unavailable:
-        raise ValueError(f"No NVIDIA NIC physical function found at {', '.join(sorted(unavailable))}.")
+    devices = select_nic_devices(addresses)
     if not devices:
         logging.info("mlxconfig: no NVIDIA NIC physical functions detected.")
         return True
@@ -2727,7 +3113,7 @@ def review_mlxconfig(addresses=(), apply=False, optional=False):
         raise FileNotFoundError(message)
     success = True
     settings_by_device = {}
-    for address in requested or devices:
+    for address in devices:
         settings = run_tuning_action(address, inspect_mlxconfig_device, address)
         if settings is False:
             success = False
@@ -2760,6 +3146,11 @@ def tune_system(setting):
 def main():
     setup_logging()
     args = parse_args()
+    if args.plan == "cpu-isolation":
+        try:
+            return 0 if run_tuning_action("CPU isolation", plan_cpu_isolation, args.cpus, args.boot_config) else 1
+        except (EOFError, KeyboardInterrupt):
+            return 130
     if args.set is not None:
         if os.geteuid() != 0:
             sys.exit("Changing system settings requires root. Please use 'sudo'.")
@@ -2768,6 +3159,8 @@ def main():
         try:
             if args.set == "mlxconfig":
                 return 0 if run_tuning_action("mlxconfig", review_mlxconfig, args.pci, True) else 1
+            if args.set == "irq-affinity":
+                return 0 if run_tuning_action("IRQ affinity", set_irq_affinity, args.pci, args.cpus) else 1
             return tune_system(args.set)
         except (EOFError, KeyboardInterrupt):
             logging.info("Tuning cancelled. Earlier approved changes may already be applied.")
@@ -2776,6 +3169,8 @@ def main():
     if args.check is not None:
         if args.check == "mlxconfig":
             return 0 if run_tuning_action("mlxconfig", review_mlxconfig, args.pci) else 1
+        if args.check == "irq-affinity":
+            return 0 if run_tuning_action("IRQ affinity", check_irq_affinity, args.pci, args.cpus) else 1
         if args.check == "all":
             run_tuning_action("mlxconfig", review_mlxconfig, (), False, True)
         if args.check == "all" or args.check == "cpu-freq":
@@ -2797,7 +3192,9 @@ def main():
         if args.check == "all" or args.check == "schematic":
             check_topology_schematic(args.schematic_output)
         if args.check == "all" or args.check == "cmdline":
-            check_kernel_cmdline()
+            check_kernel_cmdline(args.boot_config)
+        if args.check == "all":
+            run_tuning_action("IRQ affinity", check_irq_affinity)
         if args.check == "all" or args.check == "mtu":
             check_mtu_size()
         if args.check == "all" or args.check == "pause":
