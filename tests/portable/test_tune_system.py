@@ -60,6 +60,131 @@ def answer_prompts(monkeypatch, *answers):
     return prompts
 
 
+@pytest.fixture
+def cpu_tuning_files(monkeypatch, tmp_path):
+    cpu = tmp_path / "cpu"
+    cpu.mkdir()
+    monkeypatch.setattr(tune_system, "CPU_SYSFS", cpu)
+    for name, value in (("online", "0-7"), ("possible", "0-7"), ("isolated", "4-5"), ("nohz_full", "(null)")):
+        (cpu / name).write_text(f"{value}\n")
+    cmdline = tmp_path / "cmdline"
+    monkeypatch.setattr(tune_system, "KERNEL_CMDLINE", cmdline)
+    monkeypatch.setattr(tune_system, "GRUB_DEFAULTS", tmp_path / "grub")
+    monkeypatch.setattr(tune_system, "KERNEL_INSTALL_CMDLINE", tmp_path / "kernel-cmdline")
+    monkeypatch.setattr(tune_system, "PCI_SYSFS_DEVICES", str(tmp_path / "devices"))
+    cmdline.write_text("isolcpus=domain,managed_irq,4-5 irqaffinity=0-7 no_rcucb=4-5\n")
+    return cmdline
+
+
+def test_cpu_boot_check_reports_rcu_and_irq_overlap(cpu_tuning_files, caplog):
+    tune_system.check_kernel_cmdline()
+    assert "Use rcu_nocbs=<CPU list>" in caplog.text
+    assert "Polling CPUs without configured RCU offload: 4-5" in caplog.text
+    assert "Default IRQ affinity includes polling CPUs 4-5" in caplog.text
+    caplog.clear()
+    cpu_tuning_files.write_text("isolcpus=domain,4-5 isolcpus=nohz,4-N:2/4 irqaffinity=0-3,6-7\n")
+    tune_system.check_kernel_cmdline()
+    assert not caplog.records
+
+
+def test_cpu_isolation_plan_asks_for_polling_cpus_and_prints_boot_args(
+    monkeypatch, cpu_tuning_files, capsys,
+):
+    before = cpu_tuning_files.read_text()
+    prompts = answer_prompts(monkeypatch, "0-7", "4-5")
+    assert tune_system.plan_cpu_isolation(None)
+    assert len(prompts) == 2
+    assert "isolcpus=domain,managed_irq,4-5 nohz_full=4-5 rcu_nocbs=4-5 irqaffinity=0-3,6-7" in capsys.readouterr().out
+    assert cpu_tuning_files.read_text() == before
+
+
+def test_cmdline_compares_grub_defaults_and_dropins_with_running_kernel(
+    cpu_tuning_files, tmp_path, caplog,
+):
+    grub = tmp_path / "grub"
+    grub.write_text('GRUB_CMDLINE_LINUX="iommu.passthrough=1"\nGRUB_CMDLINE_LINUX_DEFAULT="quiet"\n')
+    dropins = grub.with_suffix(".d")
+    dropins.mkdir()
+    (dropins / "10-isolation.cfg").write_text(
+        'GRUB_CMDLINE_LINUX="${GRUB_CMDLINE_LINUX} isolcpus=domain,managed_irq,4-5"\n'
+    )
+    (dropins / "20-tuning.cfg").write_text(
+        'GRUB_CMDLINE_LINUX_DEFAULT="$GRUB_CMDLINE_LINUX_DEFAULT nohz_full=4-5 rcu_nocbs=4-5 irqaffinity=0-3,6-7"\n'
+    )
+    (dropins / "ignored.cfg.bak").write_text('GRUB_CMDLINE_LINUX="irqaffinity=4-5"\n')
+    pci = tmp_path / "devices" / "0000:02:00.0"
+    pci.mkdir(parents=True)
+    (pci / "driver").symlink_to(tmp_path / "drivers" / "vfio-pci")
+    (pci / "iommu_group").symlink_to(tmp_path / "iommu_groups" / "8")
+
+    with caplog.at_level(logging.INFO):
+        tune_system.check_kernel_cmdline()
+    assert "Boot settings from running kernel" in caplog.text
+    assert f"saved source ({grub} and 2 GRUB drop-ins)" in caplog.text
+    assert "differs from the running kernel for nohz_full, rcu_nocbs, irqaffinity, iommu.passthrough" in caplog.text
+    assert "0000:02:00.0: vfio-pci bound with IOMMU group 8" in caplog.text
+
+
+def test_cpu_isolation_plan_preserves_saved_masks_and_ignores_unrelated_args(
+    cpu_tuning_files, tmp_path, capsys,
+):
+    entry = tmp_path / "linux.conf"
+    entry.write_text(
+        "title Linux\nlinux /vmlinuz\n"
+        "options root=UUID=example iommu=pt isolcpus=domain,6 isolcpus=managed_irq,7 "
+        "nohz_full=6 rcu_nocbs=7 irqaffinity=0-2\n"
+    )
+    original = entry.read_text()
+
+    assert tune_system.plan_cpu_isolation("4-5", entry)
+    output = capsys.readouterr().out
+    assert ("isolcpus=domain,4-6 isolcpus=managed_irq,4-5,7 nohz_full=4-6 "
+            "rcu_nocbs=4-5,7 irqaffinity=0-2") in output
+    assert "iommu=pt" not in output
+    assert entry.read_text() == original
+
+
+def test_cpu_isolation_plan_reports_when_saved_settings_only_need_activation(
+    cpu_tuning_files, tmp_path, capsys,
+):
+    grub = tmp_path / "grub"
+    grub.write_text(
+        'GRUB_CMDLINE_LINUX="isolcpus=domain,managed_irq,4-5 nohz_full=4-5 irqaffinity=0-3,6-7"\n'
+    )
+    assert tune_system.plan_cpu_isolation("4-5")
+    output = capsys.readouterr().out
+    assert "already covers CPUs 4-5 with isolation, RCU offload, and IRQ separation" in output
+    assert "The running kernel differs" in output
+    assert "Replace the corresponding arguments" not in output
+
+
+@pytest.mark.parametrize(("answer", "expected"), [("", "2-5"), ("yes", "2-3")])
+def test_nic_irq_affinity_previews_and_verifies_an_approved_move(
+    monkeypatch, tmp_path, cpu_tuning_files, caplog, answer, expected,
+):
+    devices = tmp_path / "devices"
+    monkeypatch.setattr(tune_system, "PCI_SYSFS_DEVICES", str(devices))
+    nic = devices / "0000:01:00.0"
+    vector = nic / "msi_irqs" / "60"
+    vector.parent.mkdir(parents=True)
+    vector.touch()
+    (nic / "vendor").write_text("0x15b3")
+    (nic / "class").write_text("0x020000")
+    proc_irq = tmp_path / "irq"
+    monkeypatch.setattr(tune_system, "IRQ_PROCFS", proc_irq)
+    path = proc_irq / "60" / "smp_affinity_list"
+    path.parent.mkdir(parents=True)
+    path.write_text("2-5\n")
+    path.with_name("effective_affinity_list").symlink_to(path)
+
+    assert tune_system.check_irq_affinity()
+    assert "IRQ 60: effective affinity includes polling CPUs 4-5" in caplog.text
+    prompts = answer_prompts(monkeypatch, answer)
+    assert tune_system.set_irq_affinity([nic.name], "4-5")
+    assert len(prompts) == 1
+    assert path.read_text().strip() == expected
+
+
 @pytest.mark.parametrize(("answer", "expected"), [("", "powersave"), ("yes", "performance")])
 def test_set_cpu_governor_confirms_once_for_shared_policy(monkeypatch, tmp_path, answer, expected):
     monkeypatch.setattr(tune_system, "CPU_SYSFS", tmp_path)
@@ -262,12 +387,12 @@ def test_mlxconfig_selects_physical_functions_without_requiring_a_driver(monkeyp
         (path / "vendor").write_text(vendor)
         (path / "class").write_text(device_class)
     (tmp_path / "0000:01:00.1" / "physfn").symlink_to(tmp_path / "0000:01:00.0")
-    assert tune_system.mlxconfig_devices() == ["0000:01:00.0"]
+    assert tune_system.nvidia_nic_devices() == ["0000:01:00.0"]
 
 
 def test_check_mlxconfig_distinguishes_current_from_pending(monkeypatch, caplog):
     address = "0005:03:00.0"
-    monkeypatch.setattr(tune_system, "mlxconfig_devices", lambda: [address, "0005:03:00.1"])
+    monkeypatch.setattr(tune_system, "nvidia_nic_devices", lambda: [address, "0005:03:00.1"])
     monkeypatch.setattr(tune_system.shutil, "which", lambda _: "/usr/bin/mlxconfig")
     monkeypatch.setattr(tune_system.sys, "argv", ["tune_system.py", "--check", "mlxconfig", "--pci", address])
     answer_prompts(monkeypatch)
@@ -310,7 +435,7 @@ def test_set_mlxconfig_stages_only_approved_changes_and_reads_back(
         ).replace("REAL_TIME_CLOCK_ENABLE False(0)\n", "REAL_TIME_CLOCK_ENABLE True(1)\n")
 
     monkeypatch.setattr(tune_system, "tuning_command", command)
-    monkeypatch.setattr(tune_system, "mlxconfig_devices", lambda: [primary, secondary])
+    monkeypatch.setattr(tune_system, "nvidia_nic_devices", lambda: [primary, secondary])
     monkeypatch.setattr(tune_system.shutil, "which", lambda _: "/usr/bin/mlxconfig")
     monkeypatch.setattr(tune_system.os, "geteuid", lambda: 0)
     monkeypatch.setattr(tune_system.sys.stdin, "isatty", lambda: True)

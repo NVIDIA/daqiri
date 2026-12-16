@@ -402,7 +402,7 @@ DAQIRI requires an [**NVIDIA SmartNIC**](https://www.nvidia.com/en-us/networking
     | 2 | [PCIe config (MPS/Speed)](#step-2-check-the-nics-pcie-configuration) | `--check mps` | N/A (hardware) |
     | 3 | [NIC MRRS](#step-3-maximize-the-nics-max-read-request-size-mrrs) | `--check mrrs` / `--set mrrs` | No, use a startup script |
     | 4 | [Hugepages](#step-4-enable-huge-pages) | `--check hugepages` / `--set hugepages` | Yes, kernel bootline or `/etc/fstab` |
-    | 5 | [CPU isolation](#step-5-isolate-cpu-cores) | `--check cmdline` | Yes, kernel bootline |
+    | 5 | [CPU isolation and NIC IRQ affinity](#step-5-isolate-cpu-cores) | `--check cmdline`, `--plan cpu-isolation`, `--check irq-affinity`, `--set irq-affinity` | Yes, kernel bootline or host IRQ policy |
     | 6 | [CPU governor](#step-6-prevent-cpu-cores-from-going-idle) | `--check cpu-freq` / `--set cpu-freq` | Yes, see persistent option in section |
     | 7 | [GPU clocks](#step-7-prevent-the-gpu-from-going-idle) | `--check gpu-clocks` / `--set gpu-clocks` | Yes, reapply the locks at boot |
     | 8 | [GPU BAR1 size](#step-8-maximize-gpu-bar1-size) | `--check bar1-size` | Yes, firmware flash |
@@ -861,12 +861,18 @@ DAQIRI requires an [**NVIDIA SmartNIC**](https://www.nvidia.com/en-us/networking
 
     We recommend isolating the CPU cores you will select to interact with the NIC (defined in the `daqiri` configuration [described in the configuration reference](configuration-walkthrough.md) in this tutorial). This is done by setting additional flags on the kernel bootline.
 
-    You can first check if any of the recommended flags were already set on the last boot:
+    First compare the running kernel arguments with the saved boot configuration.
+    The script reads `/proc/cmdline`, GRUB defaults and their `.cfg` drop-ins,
+    and `/etc/kernel/cmdline` when present. Saved arguments can differ from
+    the running kernel until the boot entry is regenerated and the host is
+    rebooted. Use `--boot-config PATH` to select a saved source or a single
+    resolved boot entry when there are multiple choices.
 
     === "tune_system.py"
 
         ```bash
         sudo ./python/tune_system.py --check cmdline
+        sudo ./python/tune_system.py --check irq-affinity
         ```
 
     === "manual"
@@ -899,25 +905,37 @@ DAQIRI requires an [**NVIDIA SmartNIC**](https://www.nvidia.com/en-us/networking
         processor       # 11
         ```
 
-    As an example, the line below will isolate cores 8, 9, 10 and 11 (enough for the two DAQIRI queues and two application worker threads in the base TX+RX config), leaving cores 0-7 free for other tasks and hardware interrupts:
+    To generate boot arguments for your polling CPUs, run:
 
     ```bash
-    isolcpus=8-11 irqaffinity=0-7 nohz_full=8-11 rcu_nocbs=8-11 rcu_nocb_poll
+    ./python/tune_system.py --plan cpu-isolation --cpus 8-11
+    ```
+
+    Omit `--cpus` to choose them interactively. The planner checks the saved
+    arguments first. If they already isolate the requested CPUs and keep
+    default IRQs off them, it reports whether those settings are active. If
+    the saved configuration needs changes, the planner keeps its existing
+    isolation masks and IRQ CPU restrictions while adding the requested
+    polling CPUs. For a 12-CPU host with no existing reservations and polling
+    CPUs 8–11, it prints:
+
+    ```bash
+    isolcpus=domain,managed_irq,8-11 nohz_full=8-11 rcu_nocbs=8-11 irqaffinity=0-7
     ```
 
     ??? info "Show explanation"
 
         | Parameter | Description |
         | --------- | ----------- |
-        | `isolcpus` | Isolates specific CPU cores from the Linux scheduler, preventing regular system tasks from running on them. This ensures dedicated cores are available exclusively for your networking tasks, reducing context switches and interruptions that can cause latency spikes. |
-        | `irqaffinity` | Controls which CPU cores can handle hardware interrupts. By directing network interrupts away from your isolated cores, you prevent networking tasks from being interrupted by hardware events, maintaining consistent processing time. |
+        | `isolcpus` | The `domain` flag excludes the listed CPUs from scheduler load balancing. The `managed_irq` flag asks the kernel to avoid those CPUs for managed IRQs when their allowed mask includes a housekeeping CPU. |
+        | `irqaffinity` | Sets the default interrupt CPU mask. Inspect the effective NIC IRQ affinity to see where interrupts are directed after driver initialization. |
         | `nohz_full` | Disables regular kernel timer ticks on specified cores when they're running user space applications. This reduces overhead and prevents periodic interruptions, allowing your networking code to run with fewer disturbances. |
         | `rcu_nocbs` | Offloads Read-Copy-Update (RCU) callback processing from specified cores. RCU is a synchronization mechanism in the Linux kernel that can cause periodic processing bursts. Moving this work away from your networking cores helps maintain consistent performance. |
         | `rcu_nocb_poll` | Works with `rcu_nocbs` to improve how RCU callbacks are processed on non-callback CPUs. This can reduce latency spikes by changing how the kernel polls for RCU work. |
 
         Together, these parameters create an environment where specific CPU cores can focus exclusively on network packet processing with minimal interference from the operating system, resulting in lower and more consistent latency.
 
-    Add these flags to the `GRUB_CMDLINE_LINUX` variable in `/etc/default/grub`, then rebuild your GRUB configuration and reboot:
+    On a GRUB host, replace the corresponding arguments in `GRUB_CMDLINE_LINUX` in `/etc/default/grub` with the planned values, then rebuild your GRUB configuration and reboot:
 
     ```bash
     sudo update-grub
@@ -925,6 +943,31 @@ DAQIRI requires an [**NVIDIA SmartNIC**](https://www.nvidia.com/en-us/networking
     ```
 
     Verify that the flags were properly set after boot by rerunning the check commands above.
+
+    To move writable NIC MSI IRQs off polling CPUs during the current boot, run:
+
+    ```bash
+    sudo ./python/tune_system.py --set irq-affinity --cpus 8-11
+    ```
+
+    The script asks for the list if you omit `--cpus`, and offers the current boot
+    isolation list as a default. Use `--pci <BDF>` to select a NIC physical function.
+    The script previews the moves and verifies the new affinity after approval.
+    If `irqbalance` is active, configure it to exclude your polling CPUs so it
+    does not undo the changes. Kernel-managed IRQs use the driver's assigned mask
+    and the kernel's best-effort `managed_irq` rule. To reapply exact writable IRQ
+    affinities after boot, use a host startup policy to resolve IRQ numbers from
+    the NIC's PCI address after the driver loads.
+
+    `--check cmdline` also reports saved and running hugepage sizing and IOMMU
+    options, any VFIO PCI IDs on the command line, and the IOMMU groups of devices
+    currently bound to `vfio-pci`. Reserve boot-time hugepages when the benchmark
+    or application needs them, using [Step 4](#step-4-enable-huge-pages) to size the
+    pool. For a device that actually uses VFIO, verify that it has an IOMMU group.
+    DAQIRI's DPDK mlx5 and ibverbs paths use the mlx5 kernel drivers and require
+    no VFIO binding for those NICs. Choose IOMMU passthrough settings for the
+    platform and workload before changing the boot configuration. See the
+    [DPDK Linux drivers guide](https://doc.dpdk.org/guides/linux_gsg/linux_drivers.html).
 
     ### Step 6: Prevent CPU cores from going idle
 
