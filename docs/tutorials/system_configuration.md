@@ -404,7 +404,7 @@ DAQIRI requires an [**NVIDIA SmartNIC**](https://www.nvidia.com/en-us/networking
     | 4 | [Hugepages](#step-4-enable-huge-pages) | `--check hugepages` / `--set hugepages` | Yes, kernel bootline or `/etc/fstab` |
     | 5 | [CPU isolation](#step-5-isolate-cpu-cores) | `--check cmdline` | Yes, kernel bootline |
     | 6 | [CPU governor](#step-6-prevent-cpu-cores-from-going-idle) | `--check cpu-freq` / `--set cpu-freq` | Yes, see persistent option in section |
-    | 7 | [GPU clocks](#step-7-prevent-the-gpu-from-going-idle) | `--check gpu-clock` | Partial. `nvidia-smi -pm 1` persists driver, clock locks need a startup script |
+    | 7 | [GPU clocks](#step-7-prevent-the-gpu-from-going-idle) | `--check gpu-clocks` / `--set gpu-clocks` | Yes, reapply the locks at boot |
     | 8 | [GPU BAR1 size](#step-8-maximize-gpu-bar1-size) | `--check bar1-size` | Yes, firmware flash |
     | 9 | [Jumbo frames (MTU)](#step-9-enable-jumbo-frames) | `--check mtu` / `--set mtu` | Yes, see persistent option in section |
     | 10 | [Ethernet flow control (pause)](#step-10-disable-ethernet-flow-control-pause) | `--check pause` / `--set pause` | Yes, see persistent option in section |
@@ -1027,7 +1027,7 @@ DAQIRI requires an [**NVIDIA SmartNIC**](https://www.nvidia.com/en-us/networking
 
     Similarly to the above, we want to maximize the GPU's clock speed and prevent it from going idle.
 
-    Run the following command to check your current clocks and whether they're locked (persistence mode):
+    Run the following commands to see the sampled clocks and whether NVIDIA persistence mode is enabled:
 
     ```text
     nvidia-smi -q | grep -i "Persistence Mode"
@@ -1062,29 +1062,29 @@ DAQIRI requires an [**NVIDIA SmartNIC**](https://www.nvidia.com/en-us/networking
             ...
         ```
 
-    To lock the GPU's clocks to their max values:
+    Review and approve the reported maximum clock targets for each GPU:
 
-    === "One-time"
+    ```bash
+    sudo ./python/tune_system.py --set gpu-clocks
+    ```
 
-        ```bash
-        sudo nvidia-smi -pm 1
-        sudo nvidia-smi -lgc=$(nvidia-smi --query-gpu=clocks.max.sm --format=csv,noheader,nounits)
-        sudo nvidia-smi -lmc=$(nvidia-smi --query-gpu=clocks.max.mem --format=csv,noheader,nounits)
-        ```
+    The script uses each GPU's own SM and memory clock targets. GPUs with deferred memory clock locking, such as Hopper, need a separate `nvidia-smi --lock-memory-clocks-deferred` operation and GPU reinitialization for the memory clock change. The interactive setter applies runtime locks.
 
-    === "Persistent"
+    The clock settings must be reapplied after reboot. NVIDIA persistence mode keeps the GPU initialized between workloads during the current boot. To reapply approved settings at boot, copy the commands printed after confirmation into a root systemd oneshot service. Use the absolute path to `nvidia-smi` in each `ExecStart` line. The example below uses one GPU. Replace the example UUID and frequencies with the printed values and include only the commands supported by your GPUs.
+
+    ??? example "Boot service for GPU clock locks"
 
         ```bash
         cat << EOF | sudo tee /etc/systemd/system/gpu-max-clocks.service
         [Unit]
         Description=Max GPU clocks
-        After=multi-user.target
+        After=nvidia-persistenced.service
 
         [Service]
         Type=oneshot
-        ExecStart=/usr/bin/nvidia-smi -pm 1
-        ExecStart=/bin/bash -c '/usr/bin/nvidia-smi --lock-gpu-clocks=$(/usr/bin/nvidia-smi --query-gpu=clocks.max.sm --format=csv,noheader,nounits)'
-        ExecStart=/bin/bash -c '/usr/bin/nvidia-smi --lock-memory-clocks=$(/usr/bin/nvidia-smi --query-gpu=clocks.max.mem --format=csv,noheader,nounits)'
+        ExecStart=/usr/bin/nvidia-smi -i GPU-<uuid> --persistence-mode=1
+        ExecStart=/usr/bin/nvidia-smi -i GPU-<uuid> --lock-gpu-clocks=2100,2100
+        ExecStart=/usr/bin/nvidia-smi -i GPU-<uuid> --lock-memory-clocks=8001,8001
         RemainAfterExit=true
 
         [Install]
@@ -1095,10 +1095,6 @@ DAQIRI requires an [**NVIDIA SmartNIC**](https://www.nvidia.com/en-us/networking
         sudo systemctl start gpu-max-clocks.service
         ```
 
-    ??? info "Show explanation"
-
-        This queries the max clocks for the GPU SM (`clocks.max.sm`) and memory (`clocks.max.mem`) and sets them to the current clocks (`lock-gpu-clocks` and `lock-memory-clocks` respectively). `-pm 1` (or `--persistence-mode=1`) enables persistence mode to lock these values.
-
     ??? abstract "See an example output"
 
         ```
@@ -1108,7 +1104,7 @@ DAQIRI requires an [**NVIDIA SmartNIC**](https://www.nvidia.com/en-us/networking
         All done.
         ```
 
-    You can confirm that the clocks are set to the max values by running `nvidia-smi -q -d CLOCK` again.
+    Use `nvidia-smi -q -d CLOCK` during the workload to see the clock speeds the GPU is reaching.
 
     !!! note
 
@@ -1721,14 +1717,13 @@ DAQIRI requires an [**NVIDIA SmartNIC**](https://www.nvidia.com/en-us/networking
 
     ### Step 7: Prevent the GPU from going idle
 
-    The IGX [`gpu-max-clocks.service`](#step-7-prevent-the-gpu-from-going-idle) systemd-unit recipe works on Spark with one item dropped: GB10's unified CPU/GPU memory has no separate VRAM clock domain, so `clocks.max.mem` reports `N/A` and `nvidia-smi -lmc` fails. Lock only the SM clock at runtime:
+    GB10's unified CPU/GPU memory has no separate VRAM clock domain, so `clocks.max.mem` reports `N/A`. The tuning script offers the SM lock on Spark:
 
     ```bash
-    sudo nvidia-smi -pm 1
-    sudo nvidia-smi -lgc=$(nvidia-smi --query-gpu=clocks.max.sm --format=csv,noheader,nounits)
+    sudo ./python/tune_system.py --set gpu-clocks
     ```
 
-    On a production GB10 the locked SM clock is 3003 MHz. If `nvidia-smi -pm 1` reports persistence mode is unsupported on this platform, the lock-clocks call still takes effect for the current driver session. Fold it into a unit (omitting the `--lock-memory-clocks` line from the IGX recipe) and start it after reboot.
+    On a production GB10 the locked SM clock is 3003 MHz. If the driver reports that persistence mode is unsupported, the script still requests the SM lock for the current driver session. Use the printed command in the [boot service](#step-7-prevent-the-gpu-from-going-idle) to reapply it after reboot.
 
     ### Step 8: GPU BAR1 size (N/A on Spark)
 

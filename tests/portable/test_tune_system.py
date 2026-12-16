@@ -3,6 +3,9 @@
 
 from __future__ import annotations
 
+import logging
+import subprocess
+
 import pytest
 
 from python import tune_system
@@ -159,6 +162,80 @@ def test_set_mrrs_confirms_once_and_preserves_the_register_mask(monkeypatch):
     assert tune_system.tune_system("mrrs") == 0
     assert register == "5833"
     assert len(prompts) == 1
+
+
+def test_gpu_clock_locks_are_confirmed_per_gpu_and_report_boot_commands(monkeypatch, caplog):
+    writes = []
+
+    def command(*args):
+        option = args[1]
+        if option.startswith("--query-gpu"):
+            return 'GPU-a1, "Example GPU, A", Disabled, 2100, 8001\nGPU-b2, Second GPU, Enabled, 1400, 1500\n'
+        gpu, option = args[2:4]
+        if option == "-lmci":
+            return "Memory Clock Switching Type: Runtime\n"
+        assert gpu == "GPU-a1"
+        if option.startswith("--query-gpu"):
+            return "Enabled\n" if option.endswith("persistence_mode") else "1950, 8000\n"
+        writes.append(option)
+        return {
+            "--persistence-mode=1": "Enabled persistence mode\n",
+            "--lock-gpu-clocks=2100,2100": 'GPU clocks set to "(gpuClkMin 2100, gpuClkMax 2100)"\n',
+            "--lock-memory-clocks=8001,8001": 'Memory clocks set to "(memClkMin 8001, memClkMax 8001)"\n',
+        }[option]
+
+    monkeypatch.setattr(tune_system, "tuning_command", command)
+    prompts = answer_prompts(monkeypatch, "y", "")
+    with caplog.at_level(logging.INFO):
+        assert tune_system.tune_system("gpu-clocks") == 0
+    assert len(prompts) == 2
+    assert writes == ["--persistence-mode=1", "--lock-gpu-clocks=2100,2100", "--lock-memory-clocks=8001,8001"]
+    assert "must be reapplied after reboot" in caplog.text
+    assert "systemd oneshot service" in caplog.text
+    assert "nvidia-smi -i GPU-a1 --lock-memory-clocks=8001,8001" in caplog.text
+    assert "sampled SM clock 1950" in caplog.text
+
+
+@pytest.mark.parametrize("mem_max", ["[N/A]", "1593"])
+def test_gpu_clock_lock_continues_without_runtime_memory_or_persistence(
+    monkeypatch, caplog, mem_max,
+):
+    def command(*args):
+        if args[1].startswith("--query-gpu"):
+            return f"GPU-a1, GPU, Disabled, 1400, {mem_max}\n"
+        option = args[3]
+        if option == "-lmci":
+            assert mem_max != "[N/A]"
+            return "Memory Clock Switching Type: Deferred (requires driver reload)\n"
+        if option == "--persistence-mode=1":
+            raise subprocess.CalledProcessError(
+                3, args, output="Persistence mode is not supported for GPU 0000:01:00.0."
+            )
+        if option == "--query-gpu=clocks.sm,clocks.mem":
+            return "1400, [N/A]\n"
+        assert option == "--lock-gpu-clocks=1400,1400"
+        return 'GPU clocks set to "(gpuClkMin 1400, gpuClkMax 1400)"\n'
+
+    monkeypatch.setattr(tune_system, "tuning_command", command)
+    answer_prompts(monkeypatch, "yes")
+    with caplog.at_level(logging.INFO):
+        assert tune_system.tune_system("gpu-clocks") == 0
+    assert "persistence mode is unsupported" in caplog.text
+    assert "Boot service command: nvidia-smi -i GPU-a1 --lock-gpu-clocks=1400,1400" in caplog.text
+    assert "Boot service command: nvidia-smi -i GPU-a1 --persistence-mode=1" not in caplog.text
+
+
+def test_gpu_clock_lock_reports_an_unconfirmed_target(monkeypatch, caplog):
+    def command(*args):
+        if args[1].startswith("--query-gpu"):
+            return "GPU-a1, GPU, [N/A], 2100, [N/A]\n"
+        assert args[3] == "--lock-gpu-clocks=2100,2100"
+        return 'GPU clocks set to "(gpuClkMin 1800, gpuClkMax 1800)"\n'
+
+    monkeypatch.setattr(tune_system, "tuning_command", command)
+    answer_prompts(monkeypatch, "y")
+    assert tune_system.tune_system("gpu-clocks") == 1
+    assert "did not confirm a 2100 MHz lock" in caplog.text
 
 
 def test_set_refuses_noninteractive_confirmation(monkeypatch):

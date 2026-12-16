@@ -16,6 +16,7 @@
 # limitations under the License.
 
 import argparse
+import csv
 import functools
 import html
 import json
@@ -55,6 +56,7 @@ HUGEPAGE_SYSFS = Path("/sys/kernel/mm/hugepages")
 MEMINFO = Path("/proc/meminfo")
 MIN_HUGEPAGE_KIB = 500 * 1024
 STANDARD_MTU_LIMIT = 1518
+SYSTEM_TUNING_GUIDE = "https://nvidia.github.io/daqiri/tutorials/system_configuration/"
 
 
 @dataclass
@@ -167,13 +169,14 @@ def parse_args():
 
     group.add_argument(
         "--set",
-        choices=["all", "cpu-freq", "mrrs", "hugepages", "mtu", "pause"],
+        choices=["all", "cpu-freq", "mrrs", "hugepages", "gpu-clocks", "mtu", "pause"],
         help=(
             "Apply runtime fixes as root in an interactive terminal. Each change requires approval.\n"
             "  all        - Review fixes for the settings below\n"
             "  cpu-freq   - Set supported CPU policies to the performance governor\n"
             "  mrrs       - Set NVIDIA NIC MRRS to 4096 bytes\n"
             "  hugepages  - Increase the hugepage pool of the selected page size\n"
+            "  gpu-clocks - Lock supported NVIDIA GPU clocks to their reported maxima\n"
             "  mtu        - Increase MTU for NVIDIA interfaces with standard-sized frames\n"
             "  pause      - Disable 802.3x pause on selected lossy raw-Ethernet links"
         ),
@@ -623,78 +626,26 @@ def check_numa():
 
 
 def check_nvidia_gpu_clocks():
-    """
-    Checks all NVIDIA GPUs to ensure that the SM clock and memory clock are set to their maximum values.
-    If not, logs the current and maximum values for each GPU.
-    """
+    """Compare sampled GPU clocks with the reported maxima."""
     try:
-        # Define the fields to query
-        fields = ["clocks.sm", "clocks.max.sm", "clocks.mem", "clocks.max.mem"]
-        query = ",".join(fields)
-
-        # Run nvidia-smi to get clock information
-        result = subprocess.run(
-            ["nvidia-smi", f"--query-gpu={query}", "--format=csv,noheader,nounits"],
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-
-        # Parse the output of nvidia-smi
-        output = result.stdout.strip().splitlines()
-
-        for idx, line in enumerate(output):
-            fields = [f.strip() for f in line.split(",")]
-
-            def parse_clock(val):
-                try:
-                    return int(val)
-                except ValueError:
-                    return None
-
-            sm_current, sm_max, mem_current, mem_max = (parse_clock(f) for f in fields)
-
-            logging.debug(f"GPU {idx}: Checking clocks...")
-
-            # Some GPUs have a boost clock that appears as the "max clock", but when you set the
-            # GPU to that frequency it will not report as that with nvidia-smi. For example:
-            # nvidia-smi --lock-gpu-clocks 3105 --mode 1
-            # GPU clocks set to "(gpuClkMin 3105, gpuClkMax 3105)" for GPU 00000005:09:00.0
-            #
-            # Clocks
-            #  SM                                : 2730 MHz
-            #
-            # Anecdotally if a user has not set their clocks at all the value will be very low,
-            # around 100-300MHz. Having a check within 500MHz should be sufficient to catch this.
-            if sm_max is None:
-                logging.info(f"GPU {idx}: SM clock reported as N/A (not applicable for this GPU).")
-            elif sm_current is None:
-                logging.warning(f"GPU {idx}: SM clock current value is N/A but max is {sm_max} MHz — unexpected.")
-            else:
-                sm_margin = 500
-                if abs(sm_current - sm_max) > sm_margin:
+        rows = query_gpu_fields("clocks.sm,clocks.max.sm,clocks.mem,clocks.max.mem")
+        for idx, fields in enumerate(rows):
+            sm, sm_max, memory, memory_max = (gpu_clock_mhz(field) for field in fields)
+            for name, current, maximum, margin in (
+                ("SM", sm, sm_max, 500),
+                ("Memory", memory, memory_max, 1),
+            ):
+                if maximum is None:
+                    logging.info(f"GPU {idx}: {name} clock maximum is unavailable.")
+                elif current is None:
+                    logging.warning(f"GPU {idx}: {name} clock is unavailable (maximum {maximum} MHz).")
+                elif abs(current - maximum) > margin:
                     logging.warning(
-                        f"GPU {idx}: SM Clock is set to {sm_current} MHz, but should be within {sm_margin} MHz of the {sm_max} MHz theoretical Max."
-                    )
-                elif sm_current < sm_max:
-                    logging.info(
-                        f"GPU {idx}: SM Clock is correctly set to {sm_current} MHz (within {sm_margin} of the {sm_max} MHz theoretical Max)."
+                        f"GPU {idx}: {name} clock measured {current} MHz "
+                        f"(reported maximum {maximum} MHz)."
                     )
                 else:
-                    logging.info(f"GPU {idx}: SM Clock is correctly set to {sm_current} MHz.")
-
-            # nvidia-smi has a bug where the memory clock is reported as 1 MHz less than the max in
-            # some cases
-            if mem_max is None:
-                logging.info(f"GPU {idx}: Memory clock reported as N/A (not applicable for this GPU).")
-            elif mem_current is None:
-                logging.warning(f"GPU {idx}: Memory clock current value is N/A but max is {mem_max} MHz — unexpected.")
-            elif abs(mem_current - mem_max) > 1:
-                logging.warning(
-                    f"GPU {idx}: Memory Clock is set to {mem_current} MHz, but should be {mem_max} MHz."
-                )
-            else:
-                logging.info(f"GPU {idx}: Memory Clock is correctly set to {mem_current} MHz.")
+                    logging.info(f"GPU {idx}: {name} clock measured {current} MHz.")
 
     except FileNotFoundError:
         logging.error("nvidia-smi command not found. Ensure NVIDIA drivers are installed.")
@@ -2277,7 +2228,9 @@ def run_tuning_action(label, action, *args):
     try:
         return action(*args)
     except (OSError, ValueError, subprocess.CalledProcessError) as e:
-        detail = e.stderr.strip() if isinstance(e, subprocess.CalledProcessError) and e.stderr else ""
+        detail = ""
+        if isinstance(e, subprocess.CalledProcessError):
+            detail = (e.stderr or e.stdout or "").strip()
         logging.error(f"{label}: {e}" + (f" ({detail})" if detail else ""))
         return False
 
@@ -2449,6 +2402,136 @@ def set_interface_pause(iface, pci_address):
     )
 
 
+def query_gpu_fields(fields, gpu=None):
+    command = ["nvidia-smi"]
+    if gpu is not None:
+        command.extend(("-i", gpu))
+    output = tuning_command(*command, f"--query-gpu={fields}", "--format=csv,noheader,nounits")
+    return csv.reader(output.splitlines(), skipinitialspace=True)
+
+
+def gpu_clock_mhz(value):
+    value = value.strip()
+    return int(value) if re.fullmatch(r"[1-9][0-9]*", value) else None
+
+
+def can_lock_memory_at_runtime(gpu, label):
+    try:
+        info = tuning_command("nvidia-smi", "-i", gpu, "-lmci")
+    except subprocess.CalledProcessError as e:
+        detail = f"{e.stdout} {e.stderr}".lower()
+        if "not supported for this gpu" in detail:
+            logging.info(f"{label}: memory clock locking is unsupported.")
+            return False
+        # Older drivers may expose the setter without the capability query.
+        return True
+    match = re.search(
+        r"^[ \t]*Memory Clock Switching Type:[ \t]*(Deferred|Not Supported)\b", info, re.MULTILINE
+    )
+    if not match:
+        return True
+    if match.group(1) == "Deferred":
+        logging.info(f"{label}: memory clock locking requires a GPU reinitialization.")
+    else:
+        logging.info(f"{label}: memory clock locking is unsupported.")
+    return False
+
+
+def enable_gpu_persistence(gpu, label, already_enabled):
+    command = ("nvidia-smi", "-i", gpu, "--persistence-mode=1")
+    if not already_enabled:
+        try:
+            reply = tuning_command(*command)
+        except subprocess.CalledProcessError as e:
+            reply = f"{e.stdout} {e.stderr}"
+            if "not supported" not in reply.lower():
+                raise
+        if "not supported" in reply.lower():
+            logging.warning(f"{label}: persistence mode is unsupported. Applying clock locks for this session.")
+            return True
+        ((mode,),) = query_gpu_fields("persistence_mode", gpu)
+        if mode.strip() != "Enabled":
+            raise ValueError(f"Persistence mode read back as {mode.strip()}.")
+        logging.info(f"{label}: persistence mode enabled for the current boot.")
+    logging.info(f"Boot service command: {shlex.join(command)}")
+    return True
+
+
+def lock_gpu_clock(gpu, label, option, field, target):
+    command = ("nvidia-smi", "-i", gpu, f"--{option}={target},{target}")
+    reply = tuning_command(*command)
+    # The lock command reports the requested bounds. The read-only clock query
+    # reports an instantaneous frequency, which can differ from those bounds.
+    bounds = re.search(rf"\({field}Min (\d+), {field}Max (\d+)\)", reply)
+    if not bounds or tuple(map(int, bounds.groups())) != (target, target):
+        raise ValueError(f"nvidia-smi did not confirm a {target} MHz lock: {reply.strip()}")
+    logging.info(f"{label}: nvidia-smi confirmed a {target} MHz lock request.")
+    logging.info(f"Boot service command: {shlex.join(command)}")
+    return True
+
+
+def set_gpu_clocks(gpu, label, persistence, sm_max, memory_max):
+    clocks = []
+    if sm_max is not None:
+        clocks.append(("SM", "lock-gpu-clocks", "gpuClk", sm_max))
+    if memory_max is not None and can_lock_memory_at_runtime(gpu, label):
+        clocks.append(("memory", "lock-memory-clocks", "memClk", memory_max))
+    if not clocks:
+        logging.info(f"{label}: no runtime clock targets available.")
+        return True
+
+    targets = ", ".join(f"{name} at {target} MHz" for name, _, _, target in clocks)
+    enable_persistence = persistence == "Disabled"
+    persistence_message = (
+        " Also enable persistence mode for the current boot to keep the GPU initialized."
+        if enable_persistence else ""
+    )
+    if not confirm_change(
+        f"Request clock locks for {label} ({targets}). This can increase power usage."
+        f"{persistence_message}"
+    ):
+        return True
+
+    logging.info("To reapply GPU settings at boot, put the listed commands in a root systemd oneshot service.")
+    success = True
+    if persistence in ("Disabled", "Enabled"):
+        success &= run_tuning_action(label, enable_gpu_persistence, gpu, label, persistence == "Enabled")
+    for name, option, field, target in clocks:
+        clock_label = f"{label} {name}"
+        success &= run_tuning_action(clock_label, lock_gpu_clock, gpu, clock_label, option, field, target)
+    if success:
+        ((sm, memory),) = query_gpu_fields("clocks.sm,clocks.mem", gpu)
+        logging.info(f"{label}: sampled SM clock {sm}, memory clock {memory} (MHz where available).")
+    return success
+
+
+def tune_gpu_clocks(optional=False):
+    try:
+        rows = query_gpu_fields("uuid,name,persistence_mode,clocks.max.sm,clocks.max.mem")
+    except FileNotFoundError:
+        if not optional:
+            raise
+        logging.info("GPU clocks: nvidia-smi is unavailable.")
+        return True
+    except subprocess.CalledProcessError as e:
+        if not optional or e.returncode != 6:  # nvidia-smi found no usable devices.
+            raise
+        logging.info("GPU clocks: no NVIDIA GPU detected.")
+        return True
+
+    success = True
+    for gpu, name, persistence, sm, memory in rows:
+        if not re.fullmatch(r"GPU-[0-9a-fA-F-]+", gpu):
+            logging.error(f"Invalid NVIDIA GPU UUID {gpu!r}.")
+            success = False
+            continue
+        label = f"{name} ({gpu})"
+        success &= run_tuning_action(
+            label, set_gpu_clocks, gpu, label, persistence.strip(), gpu_clock_mhz(sm), gpu_clock_mhz(memory)
+        )
+    return success
+
+
 def tune_nics(action, per_device=False):
     seen = set()
     success = True
@@ -2472,10 +2555,15 @@ def tune_nics(action, per_device=False):
 
 
 def tune_system(setting):
+    logging.info(
+        "Runtime tuning changes must be reapplied after reboot. "
+        f"See the persistent options in {SYSTEM_TUNING_GUIDE}"
+    )
     actions = {
         "cpu-freq": set_cpu_governor,
         "mrrs": functools.partial(tune_nics, set_nic_mrrs, per_device=True),
         "hugepages": functools.partial(set_hugepages, setting == "all"),
+        "gpu-clocks": functools.partial(tune_gpu_clocks, setting == "all"),
         "mtu": functools.partial(tune_nics, set_interface_mtu),
         "pause": functools.partial(tune_nics, set_interface_pause),
     }
