@@ -292,6 +292,19 @@ def test_physical_port_discovery_uses_switch_identity_and_port(frontend, raw_por
         frontend.physical_port_groups(args.interfaces, tmp_path)
 
 
+def test_monitor_keeps_phy_byte_deltas_without_physical_port_group(frontend, monkeypatch):
+    monkeypatch.setattr(frontend.shutil, "which", lambda _: None)
+    snapshots = iter([
+        {"tx_packets_phy": 10, "tx_bytes_phy": 500, "rx_bytes_phy": 100},
+        {"tx_packets_phy": 15, "tx_bytes_phy": 2500, "rx_bytes_phy": 10},
+    ])
+    monkeypatch.setattr(frontend, "phy_counters", lambda _: next(snapshots))
+    result = frontend.Monitor("p0").result({}, False)
+    assert result["phy_byte_delta"] == {"tx_bytes_phy": 2000, "rx_bytes_phy": None}
+    assert result["phy_packet_delta"]["tx_packets_phy"] == 5
+    assert "physical_port" not in result
+
+
 def test_idle_physical_direction_contributes_zero(frontend, monkeypatch):
     monkeypatch.setattr(frontend.shutil, "which", lambda _: None)
     monkeypatch.setattr(frontend, "phy_counters", lambda _: {"tx_bytes_phy": 50, "rx_bytes_phy": 1})

@@ -7,6 +7,7 @@ import hashlib
 import importlib
 import json
 import os
+import signal
 import subprocess
 import sys
 import time
@@ -1908,6 +1909,7 @@ def ip_peers(tmp_path, monkeypatch):
             if size == 67 and role == "client":
                 measurements[0]["errors"] = 1
             counters = [{"endpoint_roles": [peer], "phy_packet_delta": {f"{direction}_packets_phy": 3},
+                         "phy_byte_delta": {f"{direction}_bytes_phy": 100 * size},
                          "stable_gbps_samples": {f"{direction}_bytes_phy": [10, 12]} if size != 68 else {}}
                         for peer, direction in (("server", "rx"), ("client", "tx"))]
             if role == "client":
@@ -2524,6 +2526,53 @@ def test_ip_reports_preserve_roles_status_and_wire_evidence(ip_peers, tmp_path, 
     assert json.loads((attempt / "attempt.json").read_text())["ports"]["tx"]["bdf"] == "0000:01:00.1"
 
 
+@pytest.mark.parametrize(("packet_delta", "tx_bytes", "rx_bytes", "path", "evidence"), [
+    (None, 100_000, 100_000, "wire", "unverified"),
+    (60, None, 100_000, "wire", "unverified"),
+    (1, 64, 64, "wire", "insufficient_directional_phy"),
+    (60, 92_000, 91_999, "wire", "insufficient_directional_phy"),
+    (60, 91_999, 92_000, "wire", "insufficient_directional_phy"),
+    (60, 92_000, 92_000, "wire", "directional_phy_samples"),
+    (60, 100_000, 100_000, "local kernel path", "local_route"),
+])
+def test_paired_tcp_wire_proof_uses_phy_bytes(
+        ip_peers, tmp_path, monkeypatch, packet_delta, tx_bytes, rx_bytes, path, evidence):
+    launcher, _ = ip_peers
+    output = tmp_path / "results"
+    run_ip_commands = harness.run_ip_commands
+
+    def run(commands, directory, prefix, timeout):
+        statuses = run_ip_commands(commands, directory, prefix, timeout)
+        if prefix == "perftest":
+            for role in commands:
+                report_file = directory / role / "perftest.json"
+                report = json.loads(report_file.read_text())
+                case, = report["cases"]
+                case["path"] = path
+                received, = (row for row in case["measurements"] if row["kind"] == "received")
+                received.update(drain_packets=2, drain_bytes=2000)
+                for counter in case["counters"]:
+                    peer, = counter["endpoint_roles"]
+                    direction, volume = ("tx", tx_bytes) if peer == "client" else ("rx", rx_bytes)
+                    counter["phy_packet_delta"] = {f"{direction}_packets_phy": packet_delta}
+                    if volume is None:
+                        counter.pop("phy_byte_delta")
+                    else:
+                        counter["phy_byte_delta"] = {f"{direction}_bytes_phy": volume}
+                report_file.write_text(json.dumps(report))
+        return statuses
+
+    monkeypatch.setattr(harness, "run_ip_commands", run)
+    assert harness.main(ip_args(launcher, output, "tcp") + ["--message-size", "1000"]) == 0
+    attempt = json.loads((output / "tcp-1000B-r001/attempt.json").read_text())
+    assert attempt["status"] == "completed"
+    assert attempt["wire_evidence"] == evidence
+    assert attempt["path"] == {
+        "directional_phy_samples": "physical path verified by directional PHY samples",
+        "local_route": "local kernel path",
+    }.get(evidence, "wire path unverified")
+
+
 def test_paired_latency_keeps_each_queue_once_per_attempt(ip_peers, tmp_path, monkeypatch):
     launcher, calls = ip_peers
     output = tmp_path / "results"
@@ -2660,6 +2709,84 @@ def test_udp_route_mtu_caps_payload_with_jumbo_netdev(ip_peers, tmp_path, monkey
     assert record["socket_routes"]["server"][0]["route"]["metrics"] == [{"mtu": 1500}]
 
 
+def linux_process_is_live(pid):
+    try:
+        return not Path(f"/proc/{pid}/stat").read_text().split(") ", 1)[1].startswith("Z ")
+    except FileNotFoundError:
+        return False
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="exercises Linux process groups")
+def test_raw_recipe_sigterm_stops_descendants_and_records_interruption(launcher, tmp_path):
+    fake, _ = launcher
+    marker = tmp_path / "worker.json"
+    worker = dedent(f'''\
+        import json, os, signal, time
+        from pathlib import Path
+
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        marker = Path({str(marker)!r})
+        temporary = marker.with_suffix(".tmp")
+        temporary.write_text(json.dumps([os.getppid(), os.getpid()]))
+        temporary.replace(marker)
+        time.sleep(30)
+    ''')
+    waiting = tmp_path / "waiting.py"
+    waiting.write_text(dedent(f'''\
+        import os, subprocess, sys
+
+        if "--dry-run" in sys.argv:
+            os.execv(sys.executable, [sys.executable, {str(fake)!r}, *sys.argv[1:]])
+        sys.exit(subprocess.call([sys.executable, "-c", {worker!r}]))
+    '''))
+    _, output, args = recipe_args(tmp_path, waiting, '''
+        - id: stopped
+          title: Stopped
+          options: {engine: ibverbs, packet_size: 64}
+    ''')
+    bindings = {name: vars(harness.perftest.resolve_interface(name))
+                for name in ("enp1s0f0", "0000:01:00.1")}
+    entry = dedent(f'''\
+        import sys
+        from pathlib import Path
+        from scripts import run_benchmark_harness as harness
+
+        harness.SYSFS = Path({str(harness.SYSFS)!r})
+        bindings = {bindings!r}
+        harness.perftest.resolve_interface = lambda name, **kwargs: harness.perftest.Interface(**bindings[name])
+        harness.detect_memory = lambda: harness.MemoryChoice("host_pinned", 0, "test")
+        raise SystemExit(harness.main(sys.argv[1:]))
+    ''')
+    with subprocess.Popen([sys.executable, "-c", entry, *args], cwd=harness.REPO_ROOT) as runner:
+        try:
+            deadline = time.monotonic() + 10
+            while not marker.exists() and runner.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.02)
+            assert marker.exists(), "the fake worker never started"
+            runner.send_signal(signal.SIGTERM)
+            assert runner.wait(timeout=10) == 130
+            pids = json.loads(marker.read_text())
+            deadline = time.monotonic() + 2
+            while any(map(linux_process_is_live, pids)) and time.monotonic() < deadline:
+                time.sleep(0.02)
+            assert not any(map(linux_process_is_live, pids))
+        finally:
+            if runner.poll() is None:
+                runner.kill()
+            if marker.exists():
+                for pid in json.loads(marker.read_text()):
+                    if linux_process_is_live(pid):
+                        with contextlib.suppress(ProcessLookupError):
+                            os.kill(pid, signal.SIGKILL)
+
+    attempt = json.loads((output / "stopped/ibverbs-64B-r001/attempt.json").read_text())
+    manifest = json.loads((output / "manifest.json").read_text())
+    assert attempt["status"] == "interrupted"
+    assert manifest["status"] == "interrupted" and manifest["exit_code"] == 130
+    assert manifest["cases"][0]["status"] == "interrupted"
+    assert "Suite status interrupted" in (output / "report.md").read_text()
+
+
 @pytest.mark.skipif(sys.platform != "linux", reason="exercises Linux process groups")
 @pytest.mark.parametrize("mode", ["complete", "failed", "timeout", "interrupt"])
 def test_ip_supervisor_cleans_up_descendants(tmp_path, mode):
@@ -2693,25 +2820,18 @@ def test_ip_supervisor_cleans_up_descendants(tmp_path, mode):
     else:
         assert {"failed": "client exited 7", "timeout": "timed out", "interrupt": "interrupted"}[mode] in result.error
     pid = int(pid_file.read_text())
-    status = Path(f"/proc/{pid}/stat")
-
-    def still_live():
-        try:
-            return not status.read_text().split(") ", 1)[1].startswith("Z ")
-        except FileNotFoundError:
-            return False
-
     try:
         deadline = time.monotonic() + 1
         while time.monotonic() < deadline:
-            if not still_live():
+            if not linux_process_is_live(pid):
                 break
             time.sleep(0.02)
         else:
             pytest.fail("worker remained live after its launcher exited")
     finally:
-        if still_live():
-            os.kill(pid, 9)
+        if linux_process_is_live(pid):
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(pid, signal.SIGKILL)
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="exercises Linux process groups")

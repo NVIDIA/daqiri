@@ -1337,14 +1337,25 @@ def summarize_paired_reports(directory: Path, attempt: dict, ports: dict, *, suc
         if succeeded:
             return summarize_measurements(server, attempt, assess_pacing=True)
     row = summarize_measurements(server, attempt)
-    deltas = [row[f"{direction}_phy_packets_delta"] for direction in ROLE_DIRECTIONS.values()]
+    packet_deltas = [row[f"{direction}_phy_packets_delta"] for direction in ROLE_DIRECTIONS.values()]
     rates = [row.get(f"{direction}_phy_median_gbps") for direction in ROLE_DIRECTIONS.values()]
+    byte_deltas = []
+    for role, direction in ROLE_DIRECTIONS.items():
+        counter = next((entry for entry in server["counters"] if role in entry["endpoint_roles"]), {})
+        physical_bytes = counter.get("phy_byte_delta")
+        byte_deltas.append(physical_bytes.get(f"{direction}_bytes_phy") if isinstance(physical_bytes, dict) else None)
+    # The PHY snapshots enclose the worker run. Delivered payload is a lower bound
+    # on both ends: TCP can coalesce messages and the sender can still have queued bytes.
+    delivered_bytes = row["rx_bytes"] + row["rx_drain_bytes"]
     if server["path"] == "local kernel path":
         row["wire_evidence"] = "local_route"
-    elif all(rate is not None and rate > 0 for rate in rates) and 0 not in deltas:
-        row["wire_evidence"] = "directional_phy_samples"
-    elif 0 in deltas or 0 in rates:
+    elif 0 in packet_deltas or 0 in rates or 0 in byte_deltas:
         row["wire_evidence"] = "flat_or_incomplete_phy"
+    elif (all(delta is not None and delta > 0 for delta in packet_deltas)
+          and all(rate is not None and rate > 0 for rate in rates)
+          and all(type(delta) is int and delta > 0 for delta in byte_deltas)):
+        row["wire_evidence"] = ("directional_phy_samples" if 0 < delivered_bytes <= min(byte_deltas)
+                                else "insufficient_directional_phy")
     else:
         row["wire_evidence"] = "unverified"
     row["path"] = ("physical path verified by directional PHY samples"
@@ -1387,8 +1398,12 @@ def verify_adaptive_attempt(directory: Path, attempt: dict, ports: dict, row: di
 
 
 def run_logged(argv: list[str], stdout: Path, stderr: Path) -> int:
-    with stdout.open("wb") as out, stderr.open("wb") as err:
-        return subprocess.run(argv, stdout=out, stderr=err, check=False).returncode
+    result = supervise_commands({"raw": argv}, {"raw": (stdout, stderr)}, "raw command")
+    if result.interrupted:
+        raise KeyboardInterrupt
+    if (code := result.codes["raw"]) is None:
+        raise OSError(result.error or "raw command did not return an exit status")
+    return code
 
 
 @dataclass
@@ -1414,13 +1429,19 @@ def signal_peer(proc: subprocess.Popen, sig: int) -> None:
 
 
 def run_ip_commands(commands: dict, directory: Path, prefix: str, timeout: int) -> PeerStatuses:
+    log_prefix = "" if prefix == "perftest" else "validation."
+    logs = {role: (directory / role / f"{log_prefix}stdout.log", directory / role / f"{log_prefix}stderr.log")
+            for role in commands}
+    # Start the server first. The native client retries the control handshake.
+    return supervise_commands(commands, logs, prefix, timeout)
+
+
+def supervise_commands(commands: dict, logs: dict, prefix: str, timeout: int | None = None) -> PeerStatuses:
     processes = {}
     codes = dict.fromkeys(commands)
-    live = prefix == "perftest"
-    log_prefix = "" if live else "validation."
     error = None
     interrupted = False
-    deadline = time.monotonic() + timeout
+    deadline = time.monotonic() + timeout if timeout is not None else None
 
     def request_stop(_sig, _frame):
         nonlocal interrupted
@@ -1434,12 +1455,10 @@ def run_ip_commands(commands: dict, directory: Path, prefix: str, timeout: int) 
             for role, argv in commands.items():
                 if interrupted:
                     break
-                role_dir = directory / role
-                with (role_dir / f"{log_prefix}stdout.log").open("wb") as out, \
-                        (role_dir / f"{log_prefix}stderr.log").open("wb") as err:
-                    # Start the server first. The native client retries the control handshake.
+                stdout, stderr = logs[role]
+                with stdout.open("wb") as out, stderr.open("wb") as err:
                     processes[role] = subprocess.Popen(argv, stdout=out, stderr=err, start_new_session=True)
-            while not interrupted and time.monotonic() < deadline:
+            while not interrupted and (deadline is None or time.monotonic() < deadline):
                 codes.update({role: peer_exit_code(proc) for role, proc in processes.items()})
                 if failures := [f"{role} exited {code}" for role, code in codes.items() if code]:
                     error = f"{prefix} failed ({', '.join(failures)})"

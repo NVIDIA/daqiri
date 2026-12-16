@@ -553,11 +553,11 @@ class Monitor:
                         rows.setdefault(counter, []).append(rate * 8 / 1e9)
         result = {"interface": self.name, "phy_packet_delta": {
                     name: delta.get(name) for name in PHY_PACKETS},
+                "phy_byte_delta": {name: delta.get(name) for name in PHY_BYTES},
                 "stable_gbps_samples": rows, "available": bool(rows),
                 "label": "hardware-loopback throughput" if loopback else "physical-port throughput"}
         if self.physical_port:
-            result.update(physical_port=self.physical_port, member_interfaces=self.members,
-                          phy_byte_delta={name: delta.get(name) for name in PHY_BYTES})
+            result.update(physical_port=self.physical_port, member_interfaces=self.members)
         return result
 
 
