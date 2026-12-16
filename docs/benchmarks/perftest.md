@@ -159,12 +159,21 @@ ip:
   rx_netns: <server-namespace>
   tx_address: <client-ipv4-address>
   rx_address: <server-ipv4-address>
+cases:
+  udp-2-pairs:
+    tx_app_cores: "<tx-worker-cpu-1>,<tx-worker-cpu-2>"
+    rx_app_cores: "<rx-worker-cpu-1>,<rx-worker-cpu-2>"
+    rx_cores: "<rx-io-cpu-1>,<rx-io-cpu-2>"
 ```
 
-Use the case ID under `cases` in the setup file to override bindings for
-one case. For example, the direct echo case can have its own `tx_port`,
-`rx_port`, and distinct `tx_app_cores` and `rx_app_cores`. Shared raw
-application and poller CPU bindings apply to the raw bandwidth cases.
+The `udp-2-pairs` override matches the CPU placement used for the pinned
+two-pair UDP results. Replace each placeholder with a CPU ID available to
+the benchmark. Give the socket RX I/O threads (`rx_cores`) cores separate
+from the TX and RX application workers.
+
+The direct echo case can also have its own `tx_port`, `rx_port`, and
+distinct `tx_app_cores` and `rx_app_cores`. Shared raw application and
+poller CPU bindings apply to the raw bandwidth cases.
 
 ### Verify the link and disable Ethernet pause
 
