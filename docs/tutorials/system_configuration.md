@@ -401,13 +401,13 @@ DAQIRI requires an [**NVIDIA SmartNIC**](https://www.nvidia.com/en-us/networking
     | 1 | [PCIe topology](#step-1-ensure-ideal-pcie-topology) | `--check topo` | N/A (hardware) |
     | 2 | [PCIe config (MPS/Speed)](#step-2-check-the-nics-pcie-configuration) | `--check mps` | N/A (hardware) |
     | 3 | [NIC MRRS](#step-3-maximize-the-nics-max-read-request-size-mrrs) | `--check mrrs` / `--set mrrs` | No, use a startup script |
-    | 4 | [Hugepages](#step-4-enable-huge-pages) | `--check hugepages` | Yes, kernel bootline or `/etc/fstab` |
+    | 4 | [Hugepages](#step-4-enable-huge-pages) | `--check hugepages` / `--set hugepages` | Yes, kernel bootline or `/etc/fstab` |
     | 5 | [CPU isolation](#step-5-isolate-cpu-cores) | `--check cmdline` | Yes, kernel bootline |
-    | 6 | [CPU governor](#step-6-prevent-cpu-cores-from-going-idle) | `--check cpu-freq` | Yes, see persistent option in section |
+    | 6 | [CPU governor](#step-6-prevent-cpu-cores-from-going-idle) | `--check cpu-freq` / `--set cpu-freq` | Yes, see persistent option in section |
     | 7 | [GPU clocks](#step-7-prevent-the-gpu-from-going-idle) | `--check gpu-clock` | Partial. `nvidia-smi -pm 1` persists driver, clock locks need a startup script |
     | 8 | [GPU BAR1 size](#step-8-maximize-gpu-bar1-size) | `--check bar1-size` | Yes, firmware flash |
-    | 9 | [Jumbo frames (MTU)](#step-9-enable-jumbo-frames) | `--check mtu` | Yes, see persistent option in section |
-    | 10 | [Ethernet flow control (pause)](#step-10-disable-ethernet-flow-control-pause) | `--check pause` | Yes, see persistent option in section |
+    | 9 | [Jumbo frames (MTU)](#step-9-enable-jumbo-frames) | `--check mtu` / `--set mtu` | Yes, see persistent option in section |
+    | 10 | [Ethernet flow control (pause)](#step-10-disable-ethernet-flow-control-pause) | `--check pause` / `--set pause` | Yes, see persistent option in section |
 
     !!! tip "Plan your reboots"
 
@@ -415,13 +415,19 @@ DAQIRI requires an [**NVIDIA SmartNIC**](https://www.nvidia.com/en-us/networking
 
     Before diving in each of the setups below, we provide a utility script as part of the DAQIRI library which provides an overview of the configurations that potentially need to be tuned on your system. The script (`python/tune_system.py`) is run on the host from a clone of the DAQIRI repo. It touches host PCIe/sysfs and is not intended to run inside the build container.
 
-    ??? example "Work In Progress"
-
-        This utility script is under active development and will be updated in future releases with additional checks, more actionable recommendations, and automated tuning.
-
     ```bash
     sudo ./python/tune_system.py --check all
     ```
+
+    To review and apply the runtime fixes from an interactive terminal, run:
+
+    ```bash
+    sudo ./python/tune_system.py --set all
+    ```
+
+    The script shows the proposed changes, defaults each confirmation to No, and reads back each approved setting. For hugepages, choose a supported page size and the desired total page count. `--set all` offers an increase when the host has less than 500 MiB allocated. Use `--set hugepages` to expand a pool for a specific workload at any allocation level. For MTU, enter the size supported by the entire network path. Approve pause changes only on dedicated lossy raw-Ethernet links whose peers can absorb line rate.
+
+    The table lists the individual `--set` options. These options apply runtime settings. Use the persistent configuration steps below when a setting needs to survive a reboot.
 
     ??? abstract "See an example output"
 
@@ -444,9 +450,8 @@ DAQIRI requires an [**NVIDIA SmartNIC**](https://www.nvidia.com/en-us/networking
         2025-03-12 14:16:06 - INFO - cx7_1/0005:03:00.1: MRRS is correctly set to 4096.
         2025-03-12 14:16:06 - WARNING - cx7_0/0005:03:00.0: PCIe Max Payload Size is not set to 256 bytes. Found: 128 bytes.
         2025-03-12 14:16:06 - WARNING - cx7_1/0005:03:00.1: PCIe Max Payload Size is not set to 256 bytes. Found: 128 bytes.
-        2025-03-12 14:16:06 - INFO - HugePages_Total: 4
-        2025-03-12 14:16:06 - INFO - HugePage Size: 1024.00 MB
-        2025-03-12 14:16:06 - INFO - Total Allocated HugePage Memory: 4096.00 MB
+        2025-03-12 14:16:06 - INFO - Hugepages of 1048576 KiB: 4 allocated.
+        2025-03-12 14:16:06 - INFO - Total allocated hugepage memory: 4096 MiB.
         2025-03-12 14:16:06 - INFO - Hugepages are sufficiently allocated with at least 500 MB.
         2025-03-12 14:16:06 - INFO - GPU 0: SM Clock is correctly set to 1920 MHz (within 500 of the 2100 MHz theoretical Max).
         2025-03-12 14:16:06 - INFO - GPU 0: Memory Clock is correctly set to 8000 MHz.
