@@ -4506,24 +4506,37 @@ bool IbverbsEngine::rx_alloc_burst(IbvRxQueue* q) {
   }
   init_burst_segment_arrays(b);
   q->cur_n = 0;
+  q->cur_strides = 0;
   return true;
 }
 
-void IbverbsEngine::rx_flush_burst(IbvRxQueue* q) {
+BurstParams* IbverbsEngine::rx_finish_burst(IbvRxQueue* q) {
   if (q->cur_burst == nullptr || q->cur_n == 0) {
-    return;
+    return nullptr;
   }
-  q->cur_burst->hdr.hdr.num_pkts = q->cur_n;
-  if (!q->ring->enqueue(q->cur_burst)) {
-    // Ring full: drop the burst's claims by releasing its strides.
-    release_stride_runs(*q, burst_wqe_arr(q->cur_burst), burst_strd_arr(q->cur_burst),
-                        static_cast<size_t>(q->cur_n));
-    rx_meta_pool_->put(q->cur_burst);
-    q->ring_full_bursts++;
-    q->ring_full_pkts += static_cast<uint64_t>(q->cur_n);
-  }
+  BurstParams* burst = q->cur_burst;
+  burst->hdr.hdr.num_pkts = q->cur_n;
+  // Account for the whole burst before a consumer can return any of its strides.
+  q->outstanding_strides.fetch_add(q->cur_strides, std::memory_order_relaxed);
   q->cur_burst = nullptr;
   q->cur_n = 0;
+  q->cur_strides = 0;
+  return burst;
+}
+
+void IbverbsEngine::rx_flush_burst(IbvRxQueue* q) {
+  BurstParams* burst = rx_finish_burst(q);
+  if (burst == nullptr) {
+    return;
+  }
+  if (!q->ring->enqueue(burst)) {
+    // Ring full: drop the burst's claims by releasing its strides.
+    const auto count = static_cast<size_t>(burst->hdr.hdr.num_pkts);
+    release_stride_runs(*q, burst_wqe_arr(burst), burst_strd_arr(burst), count);
+    rx_meta_pool_->put(burst);
+    q->ring_full_bursts++;
+    q->ring_full_pkts += count;
+  }
 }
 
 // One bounded pass over a single queue's CQ: drains up to ~batch_size CQEs into
@@ -4549,15 +4562,6 @@ Status IbverbsEngine::rx_poll_queue(IbvRxQueue* q, BurstParams** direct_burst) {
                      q->queue_id);
     return Status::NO_FREE_BURST_BUFFERS;
   }
-  auto finish_direct_burst = [&]() {
-    if (!direct || q->cur_burst == nullptr || q->cur_n == 0) {
-      return;
-    }
-    q->cur_burst->hdr.hdr.num_pkts = q->cur_n;
-    *direct_burst = q->cur_burst;
-    q->cur_burst = nullptr;
-    q->cur_n = 0;
-  };
   uint16_t* wqe_arr = burst_wqe_arr(q->cur_burst);
   uint16_t* strd_arr = burst_strd_arr(q->cur_burst);
 
@@ -4735,14 +4739,14 @@ Status IbverbsEngine::rx_poll_queue(IbvRxQueue* q, BurstParams** direct_burst) {
     // delivers it in sop_drop_qpn (24-bit). 0 = untagged.
     burst_flowtag_arr(q->cur_burst)[n] = flow_tag;
     q->cur_n++;
-    q->outstanding_strides.fetch_add(strd, std::memory_order_relaxed);
+    q->cur_strides += strd;
     if (!direct && q->cur_n == 1) {
       q->last_flush_tsc = ibv_now_ns();
     }
 
     if (q->cur_n >= q->batch_size) {
       if (direct) {
-        finish_direct_burst();
+        *direct_burst = rx_finish_burst(q);
         break;
       } else {
         rx_flush_burst(q);
@@ -4778,7 +4782,7 @@ Status IbverbsEngine::rx_poll_queue(IbvRxQueue* q, BurstParams** direct_burst) {
     *q->dv_cq.dbrec = htobe32(q->cq_ci & 0xffffff);
   }
   if (direct && *direct_burst == nullptr) {
-    finish_direct_burst();
+    *direct_burst = rx_finish_burst(q);
   }
   return direct ? (*direct_burst != nullptr ? Status::SUCCESS : Status::NOT_READY)
                 : Status::SUCCESS;
@@ -7262,11 +7266,12 @@ void IbverbsEngine::destroy_rx_queue(IbvRxQueue& q) {
     uint16_t* wqe = burst_wqe_arr(q.cur_burst);
     uint16_t* strides = burst_strd_arr(q.cur_burst);
     for (int i = 0; i < q.cur_n; ++i) {
-      release_strides(q, wqe[i], strides[i]);
+      release_strides(q, wqe[i], strides[i], false);
     }
     rx_meta_pool_->put(q.cur_burst);
     q.cur_burst = nullptr;
     q.cur_n = 0;
+    q.cur_strides = 0;
   }
   if (q.reorder != nullptr) {
     while (!q.reorder->ready.empty()) {
@@ -8063,11 +8068,12 @@ void IbverbsEngine::shutdown() {
       uint16_t* wqe_arr = burst_wqe_arr(q->cur_burst);
       uint16_t* strd_arr = burst_strd_arr(q->cur_burst);
       for (int i = 0; i < q->cur_n; ++i) {
-        release_strides(*q, wqe_arr[i], strd_arr[i]);
+        release_strides(*q, wqe_arr[i], strd_arr[i], false);
       }
       rx_meta_pool_->put(q->cur_burst);
       q->cur_burst = nullptr;
       q->cur_n = 0;
+      q->cur_strides = 0;
     }
     reorder_cleanup(*q);
     direct_cleanup(*q);

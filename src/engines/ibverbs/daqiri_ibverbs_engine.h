@@ -332,7 +332,7 @@ struct IbvRxQueue {
   uint32_t cur_wqe = 0;              // region currently being filled
   uint32_t cur_consumed = 0;         // strides consumed in cur_wqe
   std::atomic<uint64_t> reposts{0};  // diagnostic: WQE reposts
-  std::atomic<uint64_t> outstanding_strides{0};
+  std::atomic<uint64_t> outstanding_strides{0};  // published in RX bursts
   std::atomic<uint64_t> outstanding_reorder_outputs{0};
 
   // Indirect-mode app-facing burst ring (worker enqueues, get_rx_burst dequeues).
@@ -356,6 +356,7 @@ struct IbvRxQueue {
   // burst per queue between passes).
   BurstParams* cur_burst = nullptr;
   int cur_n = 0;
+  uint32_t cur_strides = 0;
   uint64_t last_flush_tsc = 0;
   uint64_t dbg_cqe = 0, dbg_data = 0, dbg_filler = 0, dbg_err = 0;
   // Opt-in CQE compression. zip_* describe the compressed session currently
@@ -724,6 +725,7 @@ class IbverbsEngine : public Engine {
   void rx_worker(std::vector<IbvRxQueue*> group);
   Status rx_poll_queue(IbvRxQueue* q, BurstParams** direct_burst = nullptr);
   bool rx_alloc_burst(IbvRxQueue* q);  // grab a metadata burst into q->cur_burst
+  BurstParams* rx_finish_burst(IbvRxQueue* q);
   void rx_flush_burst(IbvRxQueue* q);  // enqueue q->cur_burst to the app ring
   // Release `strd` strides belonging to `wqe_idx`; repost the region if fully
   // released. This is the per-burst free hot path.
