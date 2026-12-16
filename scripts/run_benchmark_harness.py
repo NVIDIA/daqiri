@@ -23,7 +23,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from itertools import product
 from pathlib import Path
 
@@ -440,6 +440,83 @@ def read_in_namespace(namespace: str, *argv: str, required: bool = True) -> str:
             raise ValueError(f"{' '.join(argv)} failed: {checked.stderr.strip() or checked.returncode}")
         return ""
     return checked.stdout.strip()
+
+
+def ethernet_pause(netdev: str, namespace: str | None) -> dict:
+    argv = ("ethtool", "-a", netdev)
+    if namespace:
+        output = read_in_namespace(namespace, *argv)
+    else:
+        result = subprocess.run(argv, capture_output=True, text=True, timeout=5, check=False)
+        if result.returncode:
+            raise ValueError(f"ethtool -a failed: {result.stderr.strip() or result.returncode}")
+        output = result.stdout
+    pause = {}
+    for line in output.splitlines():
+        key, _, value = line.strip().partition(":")
+        if key in ("RX", "TX"):
+            pause[key.lower()] = value.strip()
+    return pause
+
+
+def pcie_attachment(netdev: str, namespace: str | None, expected_bdf: str | None) -> str:
+    device = SYSFS / "class/net" / netdev / "device"
+    if namespace:
+        resolved = Path(read_in_namespace(namespace, "readlink", "-e", str(device)))
+    else:
+        resolved = device.resolve(strict=True)
+    ancestors = resolved.relative_to(SYSFS / "devices").parts[:-1]
+    root = next((part for part in ancestors if re.fullmatch(r"pci[0-9a-f]{4}:[0-9a-f]{2}", part)), None)
+    if not root or not perftest.BDF.fullmatch(resolved.name):
+        raise ValueError(f"{resolved} does not identify a device under a PCIe root")
+    if resolved.name != expected_bdf:
+        raise ValueError(f"PCI device changed from {expected_bdf} to {resolved.name}")
+    return root
+
+
+def require_recipe_link_settings(plan: dict, required: dict, checked: dict) -> None:
+    observed = {}
+    plan["link_preflight"] = required | {"ports": observed}
+    require_distinct = required.get("require_distinct_pcie_attachments", False)
+    for direction, port in plan["ports"].items():
+        netdev, namespace = port.get("netdev"), port.get("namespace")
+        label = f"{direction.upper()} " + (f"{namespace}/" if namespace else "") + (netdev or "port")
+        if "error" in port:
+            raise ValueError(f"{label}: {port['error']}")
+        bdf = port.get("bdf")
+        cache_key = (netdev, namespace, bdf, require_distinct)
+        if cache_key not in checked:
+            observed[direction] = evidence = {"netdev": netdev, "namespace": namespace}
+            actual = link_speed_mbps(netdev, namespace)
+            evidence["speed_mbps"] = actual
+            if (speed := required.get("required_speed_gbps")) and actual != speed * 1000:
+                reported = f"{actual / 1000:g} Gbps" if actual is not None else "unavailable"
+                raise ValueError(f"{label} link speed is {reported}, expected {speed} Gbps")
+            if required.get("require_no_pause"):
+                try:
+                    pause = ethernet_pause(netdev, namespace)
+                except (OSError, subprocess.SubprocessError, ValueError) as exc:
+                    raise ValueError(f"{label} could not verify Ethernet pause: {exc}") from exc
+                evidence["pause"] = pause
+                if pause != {"rx": "off", "tx": "off"}:
+                    raise ValueError(f"{label} must report Ethernet RX and TX pause off "
+                                     f"(RX {pause.get('rx', 'unavailable')}, TX {pause.get('tx', 'unavailable')})")
+            if require_distinct:
+                try:
+                    evidence["pcie_attachment"] = pcie_attachment(netdev, namespace, bdf)
+                except (OSError, RuntimeError, subprocess.SubprocessError, ValueError) as exc:
+                    raise ValueError(f"{label} could not verify PCIe attachment: {exc}") from exc
+            checked[cache_key] = evidence
+        observed[direction] = checked[cache_key]
+    if require_distinct and observed["tx"]["pcie_attachment"] == observed["rx"]["pcie_attachment"]:
+        attachment = observed["tx"]["pcie_attachment"]
+        raise ValueError(f"TX and RX must use distinct PCIe attachments for bandwidth; both use {attachment}. "
+                         "Bind functions on different PCIe roots.")
+    if "required_speed_gbps" in required and (adaptive := plan.get("adaptive_no_drop")):
+        for direction, evidence in observed.items():
+            key = f"{direction}_link_speed_mbps"
+            if key in adaptive:
+                adaptive[key] = evidence["speed_mbps"]
 
 
 def read_ip_route(endpoint: dict, peer: str, *selectors: str) -> dict:
@@ -1770,9 +1847,11 @@ def run_plan(plan: dict, output: Path, *, prepared: bool = False) -> int:
                                                   verify_adaptive=verify_adaptive_attempt)
         summary = benchmark_recipe.summarize_adaptive_no_drop(saved_plan, groups, interrupted=interrupted)
         benchmark_recipe.write_bundle_json(output / "no-drop-summary.json", json_text(summary))
-        if plan.get("bidirectional"):
-            failed |= any(result["unpaced_outcome"] != "loss_free"
-                          and result["highest_verified_pacing_gbps"] is None for result in summary["frame_sizes"])
+        if not benchmark_recipe.adaptive_no_drop_succeeded(summary):
+            failed = True
+            if not interrupted:
+                print("At least one size lacks a loss-free unpaced baseline or verified pacing rate.",
+                      file=sys.stderr)
     if interrupted:
         return 130
     print(f"Results written to {output}", file=sys.stderr)
@@ -1793,6 +1872,14 @@ def resolve_plan(args: argparse.Namespace, launcher: list[str], output: Path) ->
 def run_recipe(args: argparse.Namespace) -> int:
     recipe = benchmark_recipe.load(args.recipe)
     setup = benchmark_recipe.load_setup(args.setup, recipe) if args.setup else None
+    recipe = benchmark_recipe.select_link_profile(recipe, args.link_speed_gbps)
+    if args.case_family:
+        cases = [case for case in recipe.cases
+                 if ("ip" if "transport" in (recipe.defaults | case.options) else "raw") == args.case_family]
+        if not cases:
+            selection = f"recipe link profile at {args.link_speed_gbps} Gbps" if recipe.link_profiles else "recipe"
+            raise ValueError(f"{selection} contains no {args.case_family} cases")
+        recipe = replace(recipe, cases=cases)
     output = args.output_dir.resolve()
     defaults_parser = point_parser(prog=f"{Path(sys.argv[0]).name} (recipe defaults)")
     benchmark_recipe.option_argv(defaults_parser, recipe.defaults)
@@ -1810,9 +1897,23 @@ def run_recipe(args: argparse.Namespace) -> int:
         bindings[case.id] = parse_args(benchmark_recipe.option_argv(parser, options) + runtime, parser=parser)
 
     launcher = launcher_argv(args)
+    required = {}
+    if args.link_speed_gbps is not None:
+        required["required_speed_gbps"] = args.link_speed_gbps
+    if args.require_no_pause:
+        required["require_no_pause"] = True
+    suite_required = required.copy()
+    if recipe.require_distinct_pcie_attachments and any(binding.test == "bw" for binding in bindings.values()):
+        suite_required["require_distinct_pcie_attachments"] = True
+    case_requirements = {name: suite_required if binding.test == "bw" else required
+                         for name, binding in bindings.items()}
+    checked_ports = {}
     for case in recipe.cases:
         try:
-            plans[case.id] = resolve_plan(bindings[case.id], launcher, output / case.id)
+            plan = resolve_plan(bindings[case.id], launcher, output / case.id)
+            if case_required := case_requirements[case.id]:
+                require_recipe_link_settings(plan, case_required, checked_ports)
+            plans[case.id] = plan
         except (OSError, ValueError) as exc:
             raise ValueError(f"recipe case {case.id}: {exc}") from exc
     if args.dry_run:
@@ -1824,6 +1925,10 @@ def run_recipe(args: argparse.Namespace) -> int:
 
     manifest = benchmark_recipe.bundle_manifest(recipe, bindings, plans, launcher, REPO_ROOT,
                                                 args.source_revision, system_model(), setup)
+    if args.case_family:
+        manifest["case_family"] = args.case_family
+    if suite_required:
+        manifest["link_preflight"] = suite_required
     try:
         output.mkdir(parents=True)
     except FileExistsError as exc:
@@ -1848,6 +1953,15 @@ def run_recipe(args: argparse.Namespace) -> int:
             name = case["id"]
             print(f"Running recipe case {name}", file=sys.stderr, flush=True)
             try:
+                if case_required := case_requirements[name]:
+                    plan = plans[name]
+                    try:
+                        require_recipe_link_settings(plan, case_required, {})
+                    except ValueError as exc:
+                        plan["link_preflight"]["error"] = str(exc)
+                        raise
+                    finally:
+                        benchmark_recipe.write_bundle_json(output / name / "plan.json", json_text(plan))
                 code = run_plan(plans[name], output / name, prepared=True)
             except (OSError, ValueError) as exc:
                 code = 1

@@ -1,7 +1,10 @@
 # Supply local network and CPU bindings with --setup.
+# Run all cases at the negotiated link speed. Disable Ethernet pause.
+# See docs/benchmarks/perftest.md for setup and run commands.
 schema: 1
-title: DGX Spark cabled bandwidth across all protocols
+title: DGX Spark cabled benchmarks
 platform: NVIDIA DGX Spark
+require_distinct_pcie_attachments: true
 
 defaults:
   test: bw

@@ -159,6 +159,13 @@ Use the [project container](../getting-started.md#run-a-benchmark), the test-sys
 settings above, and a 200 GbE p0↔p1 cable. Configure the host using the individual
 steps in [System Configuration](../tutorials/system_configuration.md).
 
+Build and run from the historical checkout that contains the legacy runner used
+below. [Source at `e18c8d6d3e14`](https://github.com/NVIDIA/daqiri/tree/e18c8d6d3e14cfa0e180ceb4f884232dbb2beb27).
+
+```bash
+git checkout --detach e18c8d6d3e14cfa0e180ceb4f884232dbb2beb27
+```
+
 Run these commands from the repository root as root inside the privileged
 container with all GPUs and host hugepages passed through; set `DAQIRI_BUILD_DIR`
 to your Release build. The runners save configs, logs, counters, and CSVs under

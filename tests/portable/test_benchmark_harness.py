@@ -791,6 +791,65 @@ def test_recipe_rejects_invalid_inputs(tmp_path, capsys, cases, defaults, messag
     assert not output.exists()
 
 
+@pytest.mark.parametrize(("profiles", "message", "exit_code"), [
+    ("[]", "link_profiles must be a nonempty mapping", 1),
+    ("{}", "link_profiles must be a nonempty mapping", 1),
+    ("{100: {}}", "expected a string key", 1),
+    ('{"0": {}}', "quoted positive integer", 1),
+    ('{"100": null}', "100 Gbps must be a mapping", 1),
+    ('{"100": {repeats: 1}}', "unknown fields: repeats", 1),
+    ('{"100": {cases: [raw-test]}}', "cases must be a mapping", 1),
+    ('{"100": {cases: {}}}', "must select at least one recipe case", 1),
+    ('{"100": {cases: {missing: {}}}}', "cases has unknown fields: missing", 1),
+    ('{"100": {cases: {raw-test: null}}}', "must be an options mapping", 1),
+    ('{"100": {cases: {raw-test: {output_dir: elsewhere}}}}', "runtime-only recipe option", 2),
+])
+def test_recipe_rejects_invalid_link_profiles(tmp_path, capsys, profiles, message, exit_code):
+    recipe, output, args = recipe_args(tmp_path, tmp_path / "absent", """
+        - {id: raw-test, title: Raw test, options: {engine: ibverbs}}
+        """)
+    with recipe.open("a", encoding="utf-8") as handle:
+        handle.write(f"link_profiles: {profiles}\n")
+    args += ["--link-speed-gbps", "100"]
+    if exit_code == 2:
+        with pytest.raises(SystemExit) as exc:
+            harness.main(args)
+        assert exc.value.code == 2
+    else:
+        assert harness.main(args) == 1
+    assert message in capsys.readouterr().err
+    assert not output.exists()
+
+
+def test_recipe_link_profile_validates_selected_cases_in_recipe_order(launcher, tmp_path, monkeypatch):
+    fake, trace = launcher
+    recipe, output, args = recipe_args(tmp_path, fake, """
+        - {id: first, title: First, options: {engine: ibverbs, packet_size: 106}}
+        - {id: second, title: Second, options: {engine: ibverbs, packet_size: 512}}
+        - {id: third, title: Third, options: {engine: ibverbs, packet_size: 1024}}
+        """)
+    with recipe.open("a", encoding="utf-8") as handle:
+        handle.write('link_profiles: {"200": {cases: {third: {}, first: {packet_size: [256, 300]}}}}\n')
+    monkeypatch.setattr(harness, "link_speed_mbps", lambda *args: 200_000)
+    assert harness.main([*args, "--link-speed-gbps", "200", "--case-family", "raw", "--dry-run"]) == 0
+    calls = [json.loads(line) for line in trace.read_text(encoding="utf-8").splitlines()]
+    assert [option_values(call, "--packet-size") for call in calls] == [["256"], ["300"], ["1024"]]
+    assert all("--dry-run" in call for call in calls)
+    assert not output.exists()
+
+
+@pytest.mark.parametrize("value", ['"true"', "1", "null"])
+def test_recipe_requires_boolean_pcie_attachment_policy(tmp_path, capsys, value):
+    recipe, output, args = recipe_args(tmp_path, tmp_path / "absent", """
+        - {id: raw-test, title: Raw test, options: {engine: ibverbs}}
+        """)
+    with recipe.open("a", encoding="utf-8") as handle:
+        handle.write(f"require_distinct_pcie_attachments: {value}\n")
+    assert harness.main(args) == 1
+    assert "require_distinct_pcie_attachments must be a boolean" in capsys.readouterr().err
+    assert not output.exists()
+
+
 def test_recipe_preserves_hardware_echo_methods_and_rejects_software_fallback(
     launcher, tmp_path, monkeypatch
 ):
@@ -1297,6 +1356,29 @@ def test_adaptive_baseline_requires_distinct_repeats_and_excludes_damaged_phy_ev
     report = harness.benchmark_recipe.render_bandwidth({("ibverbs", 106, 120, 120): [under_target]},
                                                       raw=True, target_fraction=0.98, adaptive_repeats=2)
     assert any(line.endswith("| 1 / 1 | 0 / 2 | 1 under target |") for line in report)
+
+
+def test_raw_adaptive_recipe_fails_with_completed_attempt_but_no_verified_result(launcher, tmp_path):
+    fake, _ = launcher
+    _, output, args = recipe_args(tmp_path, fake, """
+        - id: adaptive
+          title: Adaptive raw bandwidth
+          options:
+            engine: ibverbs
+            packet_size: [64, 69]
+            adaptive_no_drop: true
+        """)
+    assert harness.main(args) == 1
+    case = output / "adaptive"
+    with (case / "summary.csv").open(newline="") as stream:
+        rows = list(csv.DictReader(stream))
+    assert [(row["status"], row["wire_evidence"]) for row in rows] == [
+        ("completed", "directional_phy_samples"), ("completed", "unverified")]
+    clean, missing = json.loads((case / "no-drop-summary.json").read_text())["frame_sizes"]
+    assert clean["unpaced_outcome"] == "loss_free"
+    assert missing["unpaced_outcome"] == "inconclusive"
+    assert missing["highest_verified_pacing_gbps"] is None
+    assert json.loads((output / "manifest.json").read_text())["cases"][0]["status"] == "failed"
 
 
 @pytest.mark.parametrize(("link_speed_mbps", "probe_rate"), [(None, 20), (12_000, 12)])
@@ -1846,6 +1928,305 @@ def ip_peers(tmp_path, monkeypatch):
     return launcher, calls
 
 
+def link_test_pcie_device(netdev, bdf, *ancestors):
+    device = harness.SYSFS / "devices" / Path(*ancestors, bdf)
+    device.mkdir(parents=True, exist_ok=True)
+    netdev_path = harness.SYSFS / "class/net" / netdev
+    netdev_path.mkdir(parents=True, exist_ok=True)
+    (netdev_path / "device").symlink_to(device, target_is_directory=True)
+    (netdev_path / "mtu").write_text("9000")
+
+
+@pytest.mark.parametrize(("speed", "family", "count"), [(100, None, 19), (200, None, 19), (100, "ip", 12)])
+def test_spark_recipe_uses_negotiated_link_speed(launcher, ip_peers, tmp_path, monkeypatch, capsys,
+                                                speed, family, count):
+    fake, trace = launcher
+    recipe = harness.REPO_ROOT / "benchmarks/recipes/dgx-spark-cabled.yaml"
+    output = tmp_path / "spark-suite"
+    setup = tmp_path / "setup.yaml"
+    setup.write_text(dedent("""\
+        raw:
+          tx_port: enp1s0f0
+          rx_port: 0002:01:00.1
+        ip:
+          tx_port: eth0
+          rx_port: eth0
+          tx_netns: sender
+          rx_netns: receiver
+          tx_address: 192.0.2.1
+          rx_address: 192.0.2.2
+        cases:
+          raw-ibverbs-direct-echo:
+            rx_port: enp1s0f2
+          udp-4-pairs:
+            tx_app_cores: "8,9,10,11"
+        """), encoding="utf-8")
+    link_test_pcie_device("enp1s0f0", "0000:01:00.0", "pci0000:00", "0000:00:00.0")
+    link_test_pcie_device("enp1s0f1", "0002:01:00.1", "pci0002:00", "0002:00:00.0")
+    link_test_pcie_device("enp1s0f2", "0000:01:00.1", "pci0000:00", "0000:00:00.0")
+    resolve_interface = harness.perftest.resolve_interface
+    raw_interfaces = {
+        "0002:01:00.1": harness.perftest.Interface("enp1s0f1", "0002:01:00.1", "02:00:00:00:00:02"),
+        "enp1s0f2": harness.perftest.Interface("enp1s0f2", "0000:01:00.1", "02:00:00:00:00:03"),
+    }
+
+    def resolve(binding, **kwargs):
+        return raw_interfaces[binding] if binding in raw_interfaces else resolve_interface(binding, **kwargs)
+
+    monkeypatch.setattr(harness.perftest, "resolve_interface", resolve)
+    inspect_ip_port = harness.inspect_ip_port
+    ip_devices = {"sender": ("pci0002:00", "0002:01:00.0"), "receiver": ("pci0000:00", "0000:01:00.1")}
+
+    def inspect(endpoint, peer):
+        return inspect_ip_port(endpoint, peer) | {"bdf": ip_devices[endpoint["namespace"]][1]}
+
+    def read_in_namespace(namespace, *argv):
+        assert argv == ("readlink", "-e", str(harness.SYSFS / "class/net/eth0/device"))
+        root, bdf = ip_devices[namespace]
+        return str(harness.SYSFS / "devices/platform/test-controller" / root / bdf)
+
+    monkeypatch.setattr(harness, "inspect_ip_port", inspect)
+    monkeypatch.setattr(harness, "read_in_namespace", read_in_namespace)
+    monkeypatch.setattr(harness.os, "sched_getaffinity", lambda pid: {0, 1, 2}, raising=False)
+    monkeypatch.setattr(harness.perftest, "isolated_cpus", lambda: set())
+    monkeypatch.setattr(harness, "detect_memory", lambda: harness.MemoryChoice("host_pinned", 0, "test"))
+    monkeypatch.setattr(harness, "link_speed_mbps", lambda *args: speed * 1000)
+    monkeypatch.setattr(harness, "ethernet_pause", lambda *args: {"rx": "off", "tx": "off"})
+    monkeypatch.setattr(harness, "run_plan", lambda plan, output, *, prepared: 0)
+    args = ["--recipe", str(recipe), "--output-dir", str(output), "--setup", str(setup),
+            "--perftest", str(fake), "--require-no-pause"]
+    if family:
+        args.extend(["--case-family", family])
+    assert harness.main(args) == 0
+    manifest = json.loads((output / "manifest.json").read_text())
+    assert len(manifest["cases"]) == count
+    assert manifest["link_preflight"] == {"require_no_pause": True, "require_distinct_pcie_attachments": True}
+    assert (output / "recipe.yaml").read_bytes() == recipe.read_bytes()
+    assert (output / "setup.yaml").read_bytes() == setup.read_bytes()
+    raw = [case for case in manifest["cases"] if "engine" in case["options"]]
+    assert {case["options"]["transport"] for case in manifest["cases"] if case not in raw} == {"roce", "tcp", "udp"}
+    for case in manifest["cases"]:
+        plan = json.loads((output / case["plan"]).read_text())
+        preflight = plan["link_preflight"]
+        assert "required_speed_gbps" not in preflight
+        assert {port["speed_mbps"] for port in preflight["ports"].values()} == {speed * 1000}
+        assert all(port["pause"] == {"rx": "off", "tx": "off"} for port in preflight["ports"].values())
+        if case["id"] == "raw-ibverbs-direct-echo":
+            assert "require_distinct_pcie_attachments" not in preflight
+            assert "pcie_attachment" not in preflight["ports"]["rx"]
+            assert plan["ports"]["rx"]["netdev"] == "enp1s0f2"
+        else:
+            assert preflight["require_distinct_pcie_attachments"] is True
+            assert {port["pcie_attachment"] for port in preflight["ports"].values()} == {"pci0000:00", "pci0002:00"}
+    if family == "ip":
+        assert not raw
+    else:
+        bidirectional = [case["options"] for case in manifest["cases"] if case["options"].get("bidirectional")]
+        assert [(options["queues"], options["packet_size"]) for options in bidirectional] == [
+            (1, [4160, 8064]),
+            (2, [4096, 8192]),
+        ]
+        assert [case["id"] for case in raw] == [f"raw-ibverbs-{name}" for name in (
+            "bandwidth", "bidirectional", "bidirectional-2-pairs", "direct-echo", "gpu-baseline", "fft", "gemm")]
+        bandwidth = raw[0]
+        sizes = [106, 298, 1066, 4138, 8234]
+        assert bandwidth["options"]["packet_size"] == bandwidth["effective_options"]["packet_size"] == sizes
+        plan = json.loads((output / bandwidth["plan"]).read_text())
+        assert plan["adaptive_no_drop"]["tx_link_speed_mbps"] == speed * 1000
+        assert [attempt["packet_size"] for attempt in plan["attempts"]] == [size for size in sizes for _ in range(3)]
+        assert all(attempt["requested_pacing_gbps"] == 0 for attempt in plan["attempts"])
+    assert not trace.exists()
+    capsys.readouterr()
+    assert harness.main(["--render-report", str(output)]) == 0
+    report = capsys.readouterr().out
+    assert f"negotiated link {speed} Gbps" in report
+    assert "Required link speed" not in report
+    assert "Required distinct PCIe attachments for bandwidth cases" in report
+    assert "pci0000:00" not in report and "pci0002:00" not in report
+    assert all(port["netdev"] not in report for port in plan["ports"].values())
+    assert "Case `udp-4-pairs`" in report
+
+
+@pytest.mark.parametrize(("rx_ancestors", "error"), [
+    (("pci0000:00", "0000:00:00.0"), "must use distinct PCIe attachments for bandwidth"),
+    (("platform", "test-controller"), "does not identify a device under a PCIe root"),
+    (None, "could not verify PCIe attachment"),
+])
+def test_pcie_attachment_policy_fails_before_dry_run(launcher, tmp_path, monkeypatch, capsys, rx_ancestors, error):
+    fake, trace = launcher
+    link_test_pcie_device("enp1s0f0", "0000:01:00.0", "pci0000:00", "0000:00:00.0")
+    if rx_ancestors:
+        link_test_pcie_device("enp1s0f1", "0000:01:00.1", *rx_ancestors)
+    monkeypatch.setattr(harness, "link_speed_mbps", lambda *args: 100_000)
+    recipe, output, args = recipe_args(tmp_path, fake, """
+        - {id: echo, title: Echo, options: {engine: ibverbs, test: lat}}
+        - {id: bandwidth, title: Bandwidth, options: {engine: ibverbs}}
+        """)
+    with recipe.open("a", encoding="utf-8") as handle:
+        handle.write("require_distinct_pcie_attachments: true\n")
+    assert harness.main([*args, "--link-speed-gbps", "100", "--dry-run"]) == 1
+    stderr = capsys.readouterr().err
+    assert "recipe case bandwidth" in stderr and error in stderr
+    assert not output.exists() and not trace.exists()
+
+
+@pytest.mark.parametrize(("selection", "message"), [
+    ([], "recipe requires --link-speed-gbps. Available speeds in Gbps: 100, 200"),
+    (["--link-speed-gbps", "50"], "no link profile for 50 Gbps. Available speeds in Gbps: 100, 200"),
+    (["--link-speed-gbps", "200", "--case-family", "ip"], "link profile at 200 Gbps contains no ip cases"),
+])
+def test_recipe_rejects_empty_or_unknown_link_selection(tmp_path, capsys, selection, message):
+    recipe, output, args = recipe_args(tmp_path, tmp_path / "absent", """
+        - {id: raw-case, title: Raw sweep, options: {engine: ibverbs}}
+        """)
+    with recipe.open("a", encoding="utf-8") as handle:
+        handle.write('link_profiles: {"100": {}, "200": {cases: {raw-case: {}}}}\n')
+    assert harness.main([*args, *selection]) == 1
+    assert message in capsys.readouterr().err
+    assert not output.exists()
+
+
+@pytest.mark.parametrize(("family", "speed", "pause", "error"), [
+    ("raw", 100_000, "off", None),
+    ("ip", 100_000, "off", None),
+    ("ip", 200_000, "off", "RX receiver/eth0 link speed is 200 Gbps, expected 100 Gbps"),
+    ("ip", 100_000, "on", "RX receiver/eth0 must report Ethernet RX and TX pause off"),
+    ("ip", None, "off", "RX receiver/eth0 link speed is unavailable, expected 100 Gbps"),
+])
+def test_recipe_family_and_link_guards(launcher, ip_peers, tmp_path, monkeypatch, capsys,
+                                       family, speed, pause, error):
+    raw_launcher, raw_trace = launcher
+    ip_launcher, ip_calls = ip_peers
+    for name in ("enp1s0f0", "enp1s0f1"):
+        (harness.SYSFS / "class/net" / name / "speed").write_text("100000")
+    pause_queries = []
+
+    def read_in_namespace(namespace, *argv, required=True):
+        if argv[0] == "cat":
+            assert Path(argv[1]).parts[-2:] == ("eth0", "speed")
+            actual = 100_000 if namespace == "sender" else speed
+            return str(actual) if actual is not None else ""
+        assert argv == ("ethtool", "-a", "eth0")
+        pause_queries.append(namespace)
+        rx_pause = pause if namespace == "receiver" else "off"
+        return f"Pause parameters for eth0:\nAutonegotiate: off\nRX: {rx_pause}\nTX: off\n"
+
+    monkeypatch.setattr(harness, "read_in_namespace", read_in_namespace)
+    if family == "raw":
+        monkeypatch.setattr(harness, "ethernet_pause", lambda netdev, namespace: {"rx": "off", "tx": "off"})
+    recipe, output, args = recipe_args(tmp_path, raw_launcher if family == "raw" else ip_launcher, """
+        - id: raw-test
+          title: Raw test
+          options: { engine: ibverbs, packet_size: 64 }
+        - id: ip-test
+          title: IP test
+          options:
+            transport: tcp
+            message_size: 512
+            tx_port: eth0
+            rx_port: eth0
+            tx_netns: sender
+            rx_netns: receiver
+            tx_address: 192.0.2.1
+            rx_address: 192.0.2.2
+        """)
+    assert harness.main([*args, "--case-family", family, "--link-speed-gbps", "100", "--require-no-pause"]) == bool(error)
+    if error:
+        assert error in capsys.readouterr().err
+        assert not output.exists() and not ip_calls and not raw_trace.exists()
+        return
+    selected = f"{family}-test"
+    manifest = json.loads((output / "manifest.json").read_text())
+    assert manifest["case_family"] == family
+    assert [case["id"] for case in manifest["cases"]] == [selected]
+    assert manifest["link_preflight"] == {"required_speed_gbps": 100, "require_no_pause": True}
+    preflight = json.loads((output / selected / "plan.json").read_text())["link_preflight"]
+    assert {direction: (port["netdev"], port["namespace"]) for direction, port in preflight["ports"].items()} == (
+        {"tx": ("enp1s0f0", None), "rx": ("enp1s0f1", None)} if family == "raw"
+        else {"tx": ("eth0", "sender"), "rx": ("eth0", "receiver")})
+    for port in preflight["ports"].values():
+        assert port["speed_mbps"] == 100_000 and port["pause"] == {"rx": "off", "tx": "off"}
+    assert (output / "recipe.yaml").read_bytes() == recipe.read_bytes()
+    assert pause_queries == (["sender", "receiver"] * 2 if family == "ip" else [])
+    assert bool(ip_calls) == (family == "ip")
+    assert raw_trace.exists() == (family == "raw")
+
+
+@pytest.mark.parametrize("changed", ["speed", "pause", "attachment"])
+def test_recipe_rechecks_link_before_each_case(launcher, tmp_path, monkeypatch, changed):
+    fake, trace = launcher
+    rx_checks = 0
+
+    def link_speed(netdev, namespace=None):
+        nonlocal rx_checks
+        if netdev == "enp1s0f1":
+            rx_checks += 1
+            # Initial suite preflight and the first case pass. Only the second case sees the change.
+            if rx_checks == 3 and changed == "speed":
+                return 200_000
+        return 100_000
+
+    def ethernet_pause(netdev, namespace):
+        rx_pause = "on" if netdev == "enp1s0f1" and rx_checks == 3 and changed == "pause" else "off"
+        return {"rx": rx_pause, "tx": "off"}
+
+    def pcie_attachment(netdev, namespace, bdf):
+        return "pci0000:00" if netdev == "enp1s0f0" or rx_checks == 3 else "pci0002:00"
+
+    monkeypatch.setattr(harness, "link_speed_mbps", link_speed)
+    monkeypatch.setattr(harness, "ethernet_pause", ethernet_pause)
+    recipe, output, args = recipe_args(tmp_path, fake, """
+        - id: first
+          title: Initial case
+          options: { engine: ibverbs, packet_size: 64 }
+        - id: second
+          title: Changed link
+          options: { engine: ibverbs, packet_size: 74 }
+        - id: third
+          title: Recovered link
+          options: { engine: ibverbs, packet_size: 84 }
+        """)
+    if changed == "attachment":
+        monkeypatch.setattr(harness, "pcie_attachment", pcie_attachment)
+        with recipe.open("a", encoding="utf-8") as handle:
+            handle.write("require_distinct_pcie_attachments: true\n")
+    assert harness.main([*args, "--link-speed-gbps", "100", "--require-no-pause"]) == 1
+    assert rx_checks == 4
+    calls = [json.loads(line) for line in trace.read_text().splitlines()]
+    assert [option_values(call, "--packet-size") for call in calls] == [["64"], ["64"], ["84"], ["84"]]
+    manifest = json.loads((output / "manifest.json").read_text())
+    assert [case["status"] for case in manifest["cases"]] == ["completed", "failed", "completed"]
+    skipped = output / "second"
+    plan = json.loads((skipped / "plan.json").read_text())
+    preflight = plan["link_preflight"]
+    if changed == "speed":
+        assert preflight["ports"]["rx"]["speed_mbps"] == 200_000
+        assert "expected 100 Gbps" in preflight["error"]
+    elif changed == "pause":
+        assert preflight["ports"]["rx"]["pause"] == {"rx": "on", "tx": "off"}
+        assert "must report Ethernet RX and TX pause off" in preflight["error"]
+    else:
+        assert all(port["pcie_attachment"] == "pci0000:00" for port in preflight["ports"].values())
+        assert "must use distinct PCIe attachments for bandwidth" in preflight["error"]
+    assert manifest["cases"][1]["error"] == preflight["error"]
+    assert not (skipped / "summary.csv").exists()
+    report = (output / "report.md").read_text(encoding="utf-8")
+    assert "Link preflight failed. See the case plan for details." in report
+    assert "enp1s0f1" not in report and preflight["error"] not in report
+    assert "pci0000:00" not in report and "pci0002:00" not in report
+
+
+def test_recipe_link_guard_uses_verified_rates_for_adaptive_search(monkeypatch):
+    settings = {"repeats": 3, "tx_link_speed_mbps": 200_000, "rx_link_speed_mbps": None}
+    ports = {"tx": {"netdev": "enp1s0f0"}, "rx": {"netdev": "enp1s0f1"}}
+    plan = {"adaptive_no_drop": settings, "ports": ports}
+    monkeypatch.setattr(harness, "link_speed_mbps", lambda netdev, namespace: 100_000)
+    harness.require_recipe_link_settings(plan, {"required_speed_gbps": 100}, {})
+    assert plan["adaptive_no_drop"] == {
+        "repeats": 3, "tx_link_speed_mbps": 100_000, "rx_link_speed_mbps": 100_000,
+    }
+
+
 def test_udp_adaptive_recipe_requires_each_tx_queue_at_target_and_falls_back(ip_peers, tmp_path, monkeypatch, capsys):
     launcher, calls = ip_peers
     monkeypatch.setattr(harness, "link_speed_mbps", lambda netdev, namespace: 50_000)
@@ -1933,6 +2314,31 @@ def test_udp_adaptive_recipe_requires_each_tx_queue_at_target_and_falls_back(ip_
     rendered = capsys.readouterr().out
     assert "1 evidence mismatch" in rendered
     assert "| 1000 | packet loss |" not in rendered
+
+
+def test_udp_adaptive_recipe_fails_with_completed_attempt_but_no_verified_result(ip_peers, tmp_path, monkeypatch):
+    launcher, _ = ip_peers
+    original = fake_adaptive_udp_results
+
+    def omit_wire_evidence(argv, directory, role, size, participants):
+        original(argv, directory, role, size, participants)
+        native_result = directory / role / "perftest.json"
+        payload = json.loads(native_result.read_text())
+        payload["cases"][0]["counters"] = []
+        native_result.write_text(json.dumps(payload))
+
+    monkeypatch.setattr(sys.modules[__name__], "fake_adaptive_udp_results", omit_wire_evidence)
+    monkeypatch.setattr(harness, "link_speed_mbps", lambda netdev, namespace: 50_000)
+    output = tmp_path / "adaptive-udp-unverified"
+    assert harness.main(ip_args(launcher, output, "udp") + [
+        "--adaptive-no-drop", "--message-size", "1000", "--queues", "2", "--seconds", "30",
+    ]) == 1
+    with (output / "summary.csv").open(newline="") as stream:
+        attempt, = csv.DictReader(stream)
+    assert attempt["status"] == "completed" and attempt["wire_evidence"] == "unverified"
+    verdict, = json.loads((output / "no-drop-summary.json").read_text())["message_sizes"]
+    assert verdict["unpaced_outcome"] == "inconclusive"
+    assert verdict["highest_verified_pacing_gbps"] is None
 
 
 @pytest.mark.parametrize(("field", "value", "diagnostic"), [

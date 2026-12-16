@@ -17,7 +17,7 @@ import statistics
 import subprocess
 import sys
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -70,6 +70,8 @@ class Recipe:
     platform: str
     defaults: dict
     cases: list[RecipeCase]
+    link_profiles: dict[int, dict[str, dict] | None]
+    require_distinct_pcie_attachments: bool
 
 
 @dataclass(frozen=True)
@@ -101,16 +103,23 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--output-dir", type=Path, metavar="DIR", help="fresh suite results directory")
     parser.add_argument("--perftest", type=Path, metavar="PATH", help="path to the daqiri_perftest launcher")
     parser.add_argument("--build-dir", type=Path, help="build directory containing the launcher or its tools")
-    parser.add_argument("--dry-run", action="store_true", help="validate all case configurations without writing results")
+    parser.add_argument("--dry-run", action="store_true", help="validate selected case configurations without writing results")
     parser.add_argument("--source-revision", metavar="LABEL", help="record the tested source or build revision")
+    parser.add_argument("--case-family", choices=("raw", "ip"), help="run only raw or IP transport cases")
+    parser.add_argument("--link-speed-gbps", type=int, metavar="GBPS",
+                        help="select the recipe's link profile, if defined, and require this speed on both ports")
+    parser.add_argument("--require-no-pause", action="store_true", help="require TX and RX Ethernet pause off on both ports")
     args = parser.parse_args(argv)
     if args.render_report:
-        if any(getattr(args, name) for name in RUNTIME_OPTIONS) or args.source_revision is not None:
+        if (any(getattr(args, name) for name in RUNTIME_OPTIONS | {"case_family", "require_no_pause"})
+                or args.source_revision is not None or args.link_speed_gbps is not None):
             parser.error("--render-report RUN_DIR takes no additional options")
     elif not args.output_dir:
         parser.error("--recipe requires --output-dir")
     if args.source_revision is not None and not args.source_revision.strip():
         parser.error("--source-revision must be nonempty")
+    if args.link_speed_gbps is not None and args.link_speed_gbps <= 0:
+        parser.error("--link-speed-gbps must be positive")
     return args
 
 
@@ -160,15 +169,40 @@ def load_yaml(path: Path, label: str) -> tuple[bytes, object]:
         raise ValueError(f"cannot load benchmark {label} {path}: {exc}") from exc
 
 
+def load_link_profiles(profiles, case_ids: set[str]) -> dict[int, dict[str, dict] | None]:
+    if not isinstance(profiles, dict) or not profiles:
+        raise ValueError("recipe link_profiles must be a nonempty mapping")
+    resolved = {}
+    for speed, profile in profiles.items():
+        if not re.fullmatch(r"[1-9][0-9]*", speed):
+            raise ValueError(f"invalid recipe link profile speed {speed!r}. Use a quoted positive integer in Gbps")
+        label = f"recipe link profile {speed} Gbps"
+        require_fields(profile, set(), {"cases"}, label)
+        cases = None
+        if "cases" in profile:
+            selected = profile["cases"]
+            require_fields(selected, set(), case_ids, f"{label} cases")
+            if not selected:
+                raise ValueError(f"{label} cases must select at least one recipe case")
+            cases = {case_id: require_options(options, f"{label} case {case_id} options")
+                     for case_id, options in selected.items()}
+        resolved[int(speed)] = cases
+    return resolved
+
+
 def load(path: Path) -> Recipe:
     path = path.resolve()
     source, document = load_yaml(path, "recipe")
-    require_fields(document, {"schema", "title", "platform", "cases"}, {"defaults"}, "recipe")
+    require_fields(document, {"schema", "title", "platform", "cases"},
+                   {"defaults", "link_profiles", "require_distinct_pcie_attachments"}, "recipe")
     if type(document["schema"]) is not int or document["schema"] != 1:
         raise ValueError("benchmark recipe requires schema: 1")
     title = require_text(document["title"], "recipe title")
     platform = require_text(document["platform"], "recipe platform")
     defaults = require_options(document.get("defaults", {}), "recipe defaults")
+    require_distinct = document.get("require_distinct_pcie_attachments", False)
+    if type(require_distinct) is not bool:
+        raise ValueError("recipe require_distinct_pcie_attachments must be a boolean")
     if not isinstance(document["cases"], list) or not document["cases"]:
         raise ValueError("recipe cases must be a nonempty sequence")
     cases = []
@@ -181,7 +215,24 @@ def load(path: Path) -> Recipe:
         used_ids.add(case_id)
         cases.append(RecipeCase(case_id, require_text(entry["title"], f"case {case_id} title"),
                                 require_options(entry["options"], f"case {case_id} options")))
-    return Recipe(path, source, title, platform, defaults, cases)
+    link_profiles = load_link_profiles(document["link_profiles"], used_ids) if "link_profiles" in document else {}
+    return Recipe(path, source, title, platform, defaults, cases, link_profiles, require_distinct)
+
+
+def select_link_profile(recipe: Recipe, speed_gbps: int | None) -> Recipe:
+    if not recipe.link_profiles:
+        return recipe
+    if speed_gbps not in recipe.link_profiles:
+        available = ", ".join(map(str, sorted(recipe.link_profiles)))
+        problem = ("recipe requires --link-speed-gbps" if speed_gbps is None
+                   else f"recipe has no link profile for {speed_gbps} Gbps")
+        raise ValueError(f"{problem}. Available speeds in Gbps: {available}")
+    selected = recipe.link_profiles[speed_gbps]
+    if selected is None:
+        return recipe
+    cases = [replace(case, options=case.options | selected[case.id])
+             for case in recipe.cases if case.id in selected]
+    return replace(recipe, cases=cases)
 
 
 def require_setup_options(options, label: str) -> dict:
@@ -602,6 +653,12 @@ def summarize_adaptive_no_drop(plan: dict, groups: dict, *, interrupted: bool) -
             "repeats": repeats, "interrupted": interrupted, "message_sizes" if udp else "frame_sizes": results}
 
 
+def adaptive_no_drop_succeeded(summary: dict) -> bool:
+    results = summary["message_sizes"] if "message_sizes" in summary else summary["frame_sizes"]
+    return bool(results) and all(result["unpaced_outcome"] == "loss_free"
+                                 or result["highest_verified_pacing_gbps"] is not None for result in results)
+
+
 def payload_bytes(size: int, *, raw: bool) -> int:
     return size - UDP_IPV4_HEADER_SIZE if raw else size
 
@@ -792,12 +849,19 @@ def render_case(root: Path, case: dict, case_id: str, *, verify_adaptive=None) -
     if not plan:
         return lines + ["The native plan is unavailable.", ""]
     lines += [f"Run plan `{case_id}/plan.json` in the results bundle.", ""]
+    preflight = plan.get("link_preflight", {})
+    if preflight.get("error"):
+        lines += ["Link preflight failed. See the case plan for details.", ""]
     bidirectional = plan.get("bidirectional", False)
     hardware_rtt = plan.get("hardware_rtt", False)
     port_labels = ("Client", "Server") if bidirectional or hardware_rtt else ("TX", "RX")
     for direction, label in zip(("tx", "rx"), port_labels):
         mtu = plan["ports"][direction].get("mtu")
-        lines.append(f"- {label} port MTU {mtu if type(mtu) is int else 'unavailable'}")
+        speed = preflight.get("ports", {}).get(direction, {}).get("speed_mbps")
+        port_label = f"- {label} port MTU {mtu if type(mtu) is int else 'unavailable'}"
+        if type(speed) is int and speed > 0:
+            port_label += f", negotiated link {speed / 1000:g} Gbps"
+        lines.append(port_label)
     options = case["effective_options"]
     queue_pairs = plan["queues"]
     queue_label = "queue pair" if queue_pairs == 1 else "queue pairs"
@@ -858,6 +922,15 @@ def render(output: Path, *, verify_adaptive=None) -> str:
              f"- Recipe snapshot `recipe.yaml` in the results bundle, SHA-256 `{manifest['recipe']['sha256']}`"]
     if label := provenance.get("source_revision"):
         lines.append(f"- Source revision {md(label)}")
+    if family := manifest.get("case_family"):
+        lines.append(f"- Selected case family {md(family)}")
+    if preflight := manifest.get("link_preflight"):
+        if speed := preflight.get("required_speed_gbps"):
+            lines.append(f"- Required link speed {md(speed)} Gbps on both ports")
+        if preflight.get("require_no_pause"):
+            lines.append("- Required TX and RX Ethernet pause off on both ports")
+        if preflight.get("require_distinct_pcie_attachments"):
+            lines.append("- Required distinct PCIe attachments for bandwidth cases")
     if head := provenance.get("git_head"):
         changed = provenance["git_worktree_dirty"]
         state = "working tree had changes" if changed else "working tree clean" if changed is False else "status unavailable"

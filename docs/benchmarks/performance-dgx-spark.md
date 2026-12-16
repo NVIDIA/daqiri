@@ -14,7 +14,8 @@ This report covers DAQIRI receive performance in two configurations.
 [Cross-host measurements](#cross-host-benchmarks) include [I/O throughput](#raw-ethernet-gpudirect-ibverbs-throughput-by-payload-size),
 [I/O with GPU workloads](#two-link-receive-throughput-with-gpu-workloads), and
 [I/O with ResNet inference](#end-to-end-resnet-inference-throughput).
-[Single-host loopback measurements](#single-host-loopback-benchmarks) use the cabled benchmark recipe.
+[Single-host loopback measurements](#single-host-loopback-benchmarks) record
+earlier runs and link to the procedure for a new cabled sweep.
 
 ## Cross-host benchmarks
 
@@ -165,41 +166,39 @@ offered rate for that model.
 
 ## Single-host loopback benchmarks
 
-### Loopback setup
+### Setup for the measurements below
 
 | Component | Detail |
 | --------- | ------ |
 | Platform | NVIDIA DGX Spark with GB10 Arm CPU and GPU, 120 GiB unified memory |
 | NIC | NVIDIA ConnectX-7, with two physical ports connected by one cable |
-| Link and MTU | MTU 9000 for both link speeds. RoCE, TCP, and UDP used 100 GbE. Raw GPU workloads and direct echo latency used 200 GbE. |
+| Link and MTU | MTU 9000. The two cabled ports negotiated 200 GbE. |
 | Host and build | Ubuntu 24.04.4 LTS, Linux 6.17 NVIDIA kernels, Release build with ibverbs enabled |
 | Memory | CUDA-accessible host-pinned buffers for raw ibverbs and RoCE. Host memory for TCP and UDP. |
-| Placement | Dedicated application CPUs and, for indirect polling, dedicated poller CPUs. Direct echo pinned the initiator and responder to distinct isolated CPUs and used functions on the same PCIe root. |
+| Placement | TX and RX used functions on different PCIe attachments. Direct echo pinned the initiator and responder to distinct isolated CPUs. |
 | Transport setup | Raw interfaces stayed in the calling namespace. RoCE, TCP, and UDP used separate namespaces to force traffic over the cable. |
-| Raw bandwidth | Ethernet pause enabled in both directions for raw bandwidth and disabled for IP bandwidth. Raw bandwidth used a 4,096-byte PCIe MRRS. One-way raw bandwidth uses one queue pair. Bidirectional tests use one or two queue pairs per port and sum both traffic directions. |
+| Bandwidth | Ethernet TX and RX pause were disabled. The participating PCIe functions used a 4,096-byte maximum read request size (MRRS). |
 
 Throughput is the median of three repeats. App rates count L2 frame bytes for
-raw ibverbs and payload bytes for the other transports. Raw wire rates use the
-receiver's physical byte counters. The bidirectional table uses L2 frame sizes
-excluding FCS. The other raw tables use UDP payload sizes.
+raw ibverbs and payload bytes for the other transports. Link speeds are per direction.
+Raw wire rates use the receiver's physical byte counters. The bidirectional
+table uses L2 frame sizes excluding FCS. The other raw tables use UDP payload
+sizes.
 
-### Reproduce the loopback tests
+### Run a new cabled sweep
 
-Follow the [cabled recipe setup](perftest.md#run-a-cabled-benchmark-recipe) to
-configure the cable, namespaces, and local setup file. Use the link speed in
-the setup table for the results you want to reproduce.
+Run the DGX Spark recipe at the negotiated link speed. It covers the one-way
+bandwidth and latency cases plus the four frame-size and queue-count combinations
+in the bidirectional table.
 
-```bash
-sudo python3 scripts/run_benchmark_harness.py \
-  --recipe benchmarks/recipes/dgx-spark-cabled.yaml \
-  --setup "$HOME/.config/daqiri/dgx-spark-cabled.yaml" \
-  --perftest ./build/daqiri_perftest --output-dir results/dgx-spark-cabled
-```
+Bind TX and RX to different PCIe attachments for every bandwidth case.
+The recipe checks this automatically for raw ibverbs, RoCE, TCP, and UDP.
+Disable global TX and RX Ethernet pause on every participating interface.
+Use a local binding file and a fresh output directory for each run.
+Follow the [cabled recipe setup and run commands](perftest.md#run-a-cabled-benchmark-recipe).
 
-The harness saves a Markdown report, resolved configurations, and per-run
-evidence in the output directory. The
-[previous loopback report](https://github.com/NVIDIA/daqiri/blob/e18c8d6d3e14cfa0e180ceb4f884232dbb2beb27/docs/benchmarks/performance-dgx-spark.md#single-host-loopback-benchmarks)
-contains the historical results and setup.
+For the earlier two-queue raw reproduction command and historical measurements,
+see the [previous loopback report](https://github.com/NVIDIA/daqiri/blob/e18c8d6d3e14cfa0e180ceb4f884232dbb2beb27/docs/benchmarks/performance-dgx-spark.md#single-host-loopback-benchmarks).
 
 ### Raw ibverbs throughput
 
@@ -207,33 +206,34 @@ contains the historical results and setup.
 
 | UDP payload (B) | App RX (Gb/s) | Wire RX (Gb/s) |
 | --------------: | ------------: | -------------: |
-| 64 | 27.91 | 29.37 |
-| 256 | 91.38 | 93.99 |
-| 1,024 | 94.57 | 96.39 |
-| 4,096 | 100.42 | 102.18 |
-| 8,192 | 100.71 | 102.54 |
+| 64 | 30.84\* | 32.43\* |
+| 256 | 85.90\* | 88.38\* |
+| 1,024 | 94.67 | 96.56 |
+| 4,096 | 100.43 | 102.05 |
+| 8,192 | 100.48 | 102.19 |
 
-The 64 B result used 100 GbE. The other one-way results used 200 GbE.
+\* An asterisk marks throughput from a paced run with zero packet loss in all
+three repeats. Unmarked results came from loss-free unpaced runs.
 
 #### Bidirectional throughput
 
 | Queue pairs per port | L2 frame (B) | Combined wire (Gb/s) | Combined app (Gb/s) |
 | -------------------: | -----------: | -------------------: | ------------------: |
-| 1 | 4,160 | 165.29 | 162.42 |
-| 1 | 8,064 | 197.65 | 194.30 |
-| 2 | 4,096 | 206.61 | 203.42 |
-| 2 | 8,192 | 206.97 | 203.76 |
+| 1 | 4,160 | 159.81 | 157.12 |
+| 1 | 8,064 | 197.79 | 194.31 |
+| 2 | 4,096 | 206.61 | 203.43 |
+| 2 | 8,192 | 206.83 | 203.75 |
 
-All four cases used a 200 GbE link and ran unpaced. Each result is the
-median of three loss-free repeats.
+All four rows sum RX across both directions on a 200 GbE link. Each result is
+the median of three loss-free unpaced repeats with Ethernet pause disabled.
 
 #### Raw ibverbs with GPU workloads
 
 | Workload on 8,192-byte UDP payloads | App RX (Gb/s) | Wire RX (Gb/s) |
 | ---------------------------------- | ------------: | -------------: |
-| No workload (baseline) | 100.74 | 102.60 |
-| FP32 FFT, length 1,024 | 99.36 | 101.24 |
-| FP32 GEMM, 1,024 × 1,024 | 100.06 | 101.90 |
+| No workload (baseline) | 100.68 | 102.59 |
+| FP32 FFT, length 1,024 | 99.44 | 101.30 |
+| FP32 GEMM, 1,024 × 1,024 | 100.23 | 102.17 |
 
 Each case used three unpaced repeats, with a 2-second warmup and a 30-second
 measurement window. FFT and GEMM processed 1,024 packets per input window.
@@ -243,41 +243,45 @@ All nine repeats delivered every packet after RX drain.
 
 | UDP payload (B) | Hardware echo latency |
 | --------------: | --------------------: |
-| 22 | 1.643 / 1.801 / 2.083 |
-| 86 | 1.691 / 1.843 / 2.131 |
-| 214 | 2.241 / 2.309 / 2.855 |
-| 470 | 2.335 / 2.397 / 2.965 |
-| 982 | 2.441 / 2.507 / 3.163 |
+| 22 | 1.645 / 1.811 / 2.787 |
+| 86 | 1.683 / 1.851 / 2.813 |
+| 214 | 2.241 / 2.315 / 3.085 |
+| 470 | 2.329 / 2.403 / 3.275 |
+| 982 | 2.421 / 2.491 / 3.511 |
 
-Values are p0 / p50 / p99 in µs, pooled across 30,000 measured probes per
-size. Hardware echo measures from the request TX completion to the reply RX
+Values are min / p50 / p99 in µs. For each payload, the statistics use one
+sorted pool of 30,000 measured hardware RTT samples across all three repeats.
+The p50 is the median and the p99 uses nearest rank.
+Hardware echo measures from the request TX completion to the reply RX
 hardware timestamp on the initiator. All probes completed without timeouts.
 
 ### RoCE throughput
 
 | Payload | App RX (Gb/s) | Wire RX (Gb/s) |
 | ------: | ------------: | -------------: |
-| 4 KiB | 76.28 | 78.58 |
-| 8 KiB | 96.22 | 98.90 |
-| 64 KiB | 96.36 | 99.08 |
-| 1 MiB | 95.61 | 98.12 |
-| 8,000,000 B | 96.50 | 99.00 |
-| 8 MiB | 95.22 | 97.74 |
+| 4 KiB | 60.15 | 62.03 |
+| 8 KiB | 99.14 | 102.05 |
+| 64 KiB | 99.98 | 103.00 |
+| 1 MiB | 99.49 | 102.15 |
+| 8,000,000 B | 99.27 | 101.83 |
+| 8 MiB | 99.48 | 102.11 |
 
 ### TCP throughput
 
 | Payload | 1 pair app RX (Gb/s) | 2 pairs app RX (Gb/s) | 4 pairs app RX (Gb/s) |
 | -----------: | -------------------: | --------------------: | --------------------: |
-| 1,000 B | 13.36 | 22.28 | 27.38 |
-| 8,000 B | 44.15 | 80.09 | 96.50 |
-| 1 MiB | 52.86 | 92.83 | 97.49 |
+| 1,000 B | 13.34 | 22.39 | 27.39 |
+| 8,000 B | 46.57 | 85.38 | 100.75 |
+| 1 MiB | 46.44 | 94.97 | 101.45 |
 
 ### UDP throughput
 
 | Payload | 1 pair app RX (Gb/s) | 2 pairs app RX (Gb/s) | 4 pairs app RX (Gb/s) |
 | -----------: | -------------------: | --------------------: | --------------------: |
-| 1,000 B | 8.09 | 14.92 | 16.00\* |
-| 8,000 B | 23.00\* | 44.00\* | 68.00\* |
+| 1,000 B | 10.52 | 11.99\* | 12.00\* |
+| 8,000 B | 47.90\* | 50.00\* | 92.00\* |
 
-\* The value is delivered throughput from a paced run with zero packet loss
-in all three repeats. Unmarked values came from unpaced runs.
+\* An asterisk marks delivered throughput from a paced run with zero packet
+loss in all three repeats. Unmarked results came from unpaced runs. The
+two-pair column uses a follow-up run with TX workers and RX socket I/O threads
+on separate cores.
