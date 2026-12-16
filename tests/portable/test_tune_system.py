@@ -238,6 +238,118 @@ def test_gpu_clock_lock_reports_an_unconfirmed_target(monkeypatch, caplog):
     assert "did not confirm a 2100 MHz lock" in caplog.text
 
 
+MLXCONFIG_VERBOSE = """
+Device type: ConnectX7
+Configurations:                    Default     Current      Next Boot
+* REAL_TIME_CLOCK_ENABLE           False(0)    False(0)     True(1)
+  ACCURATE_TX_SCHEDULER             False(0)    False(0)     False(0)
+  PROG_PARSE_GRAPH                  False(0)    False(0)     False(0)
+* FLEX_PARSER_PROFILE_ENABLE        0           4            4
+  CQE_COMPRESSION                   BALANCED(0) BALANCED(0)  BALANCED(0)
+"""
+
+
+def test_mlxconfig_selects_physical_functions_without_requiring_a_driver(monkeypatch, tmp_path):
+    monkeypatch.setattr(tune_system, "PCI_SYSFS_DEVICES", str(tmp_path))
+    for bdf, vendor, device_class in (
+        ("0000:01:00.0", "0x15b3", "0x020000"),
+        ("0000:01:00.1", "0x15b3", "0x020000"),
+        ("0000:02:00.0", "0x8086", "0x020000"),
+        ("0000:03:00.0", "0x15b3", "0x080000"),
+    ):
+        path = tmp_path / bdf
+        path.mkdir()
+        (path / "vendor").write_text(vendor)
+        (path / "class").write_text(device_class)
+    (tmp_path / "0000:01:00.1" / "physfn").symlink_to(tmp_path / "0000:01:00.0")
+    assert tune_system.mlxconfig_devices() == ["0000:01:00.0"]
+
+
+def test_check_mlxconfig_distinguishes_current_from_pending(monkeypatch, caplog):
+    address = "0005:03:00.0"
+    monkeypatch.setattr(tune_system, "mlxconfig_devices", lambda: [address, "0005:03:00.1"])
+    monkeypatch.setattr(tune_system.shutil, "which", lambda _: "/usr/bin/mlxconfig")
+    monkeypatch.setattr(tune_system.sys, "argv", ["tune_system.py", "--check", "mlxconfig", "--pci", address])
+    answer_prompts(monkeypatch)
+
+    def command(*args):
+        assert args == ("mlxconfig", "--enable_verbosity", "-d", address, "query")
+        return MLXCONFIG_VERBOSE
+
+    monkeypatch.setattr(tune_system, "tuning_command", command)
+    with caplog.at_level(logging.INFO):
+        assert tune_system.main() == 0
+    assert "REAL_TIME_CLOCK_ENABLE: current False(0), next boot True(1) (change pending)" in caplog.text
+    assert "CQE_COMPRESSION: current BALANCED(0), next boot BALANCED(0)" in caplog.text
+
+
+@pytest.mark.parametrize("all_devices", [False, True])
+def test_set_mlxconfig_stages_only_approved_changes_and_reads_back(
+    monkeypatch, caplog, capsys, all_devices,
+):
+    primary = "0000:01:00.0"
+    secondary = "0000:02:00.0"
+    queries = []
+    writes = []
+    next_boot_only = "Configurations: Next Boot\nREAL_TIME_CLOCK_ENABLE False(0)\n"
+    outputs = {primary: MLXCONFIG_VERBOSE, secondary: next_boot_only}
+    expected = {
+        primary: ("ACCURATE_TX_SCHEDULER=1", "PROG_PARSE_GRAPH=1"),
+        secondary: ("REAL_TIME_CLOCK_ENABLE=1",),
+    }
+
+    def command(*args):
+        address = args[args.index("-d") + 1]
+        if args[-1] == "query":
+            queries.append(address)
+            return outputs[address]
+        assert args == ("mlxconfig", "-d", address, "--yes", "set", *expected[address])
+        writes.append(address)
+        outputs[address] = outputs[address].replace(
+            "False(0)    False(0)     False(0)", "False(0)    False(0)     True(1)"
+        ).replace("REAL_TIME_CLOCK_ENABLE False(0)\n", "REAL_TIME_CLOCK_ENABLE True(1)\n")
+
+    monkeypatch.setattr(tune_system, "tuning_command", command)
+    monkeypatch.setattr(tune_system, "mlxconfig_devices", lambda: [primary, secondary])
+    monkeypatch.setattr(tune_system.shutil, "which", lambda _: "/usr/bin/mlxconfig")
+    monkeypatch.setattr(tune_system.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(tune_system.sys.stdin, "isatty", lambda: True)
+    args = ["tune_system.py", "--set", "mlxconfig"]
+    selected = [primary, secondary] if all_devices else [primary]
+    if not all_devices:
+        args.extend(("--pci", primary))
+    monkeypatch.setattr(tune_system.sys, "argv", args)
+    prompts = answer_prompts(monkeypatch, "yes", "y", "")
+    with caplog.at_level(logging.INFO):
+        assert tune_system.main() == 0
+    assert len(prompts) == 3
+    assert writes == selected
+    assert queries == selected + [address for address in selected for _ in range(2)]
+    preview = capsys.readouterr().out
+    assert f"{primary}: ACCURATE_TX_SCHEDULER from False(0) to 1" in preview
+    assert (f"{secondary}: REAL_TIME_CLOCK_ENABLE from False(0) to 1" in preview) is all_devices
+    for address in selected:
+        assert f"{address}: verified persistent next-boot settings" in caplog.text
+
+
+def test_set_mlxconfig_verifies_next_boot_on_firmware_without_current_values(monkeypatch, caplog):
+    state = tune_system.parse_mlxconfig(
+        "Configurations: Next Boot\nREAL_TIME_CLOCK_ENABLE True(1)\nCQE_COMPRESSION BALANCED(0)\n"
+    )
+    assert "Current" not in state["REAL_TIME_CLOCK_ENABLE"]
+    monkeypatch.setattr(tune_system, "read_mlxconfig", lambda _: state)
+    address = "0000:01:00.0"
+
+    def command(*args):
+        assert args == ("mlxconfig", "-d", address, "--yes", "set", "CQE_COMPRESSION=1")
+
+    monkeypatch.setattr(tune_system, "tuning_command", command)
+    prompts = answer_prompts(monkeypatch, "yes")
+    assert not tune_system.stage_mlxconfig({address: state})
+    assert "CQE_COMPRESSION: requested 1 for next boot, read back BALANCED" in caplog.text
+    assert len(prompts) == 1
+
+
 def test_set_refuses_noninteractive_confirmation(monkeypatch):
     monkeypatch.setattr(tune_system.os, "geteuid", lambda: 0)
     monkeypatch.setattr(tune_system.sys, "argv", ["tune_system.py", "--set", "all"])

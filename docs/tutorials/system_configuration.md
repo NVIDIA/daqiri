@@ -408,6 +408,7 @@ DAQIRI requires an [**NVIDIA SmartNIC**](https://www.nvidia.com/en-us/networking
     | 8 | [GPU BAR1 size](#step-8-maximize-gpu-bar1-size) | `--check bar1-size` | Yes, firmware flash |
     | 9 | [Jumbo frames (MTU)](#step-9-enable-jumbo-frames) | `--check mtu` / `--set mtu` | Yes, see persistent option in section |
     | 10 | [Ethernet flow control (pause)](#step-10-disable-ethernet-flow-control-pause) | `--check pause` / `--set pause` | Yes, see persistent option in section |
+    | 11 | [NVIDIA NIC firmware](#review-nvidia-nic-firmware-settings) | `--check mlxconfig` / `--set mlxconfig` | Persistent, takes effect after the adapter reloads its firmware |
 
     !!! tip "Plan your reboots"
 
@@ -427,7 +428,7 @@ DAQIRI requires an [**NVIDIA SmartNIC**](https://www.nvidia.com/en-us/networking
 
     The script shows the proposed changes, defaults each confirmation to No, and reads back each approved setting. For hugepages, choose a supported page size and the desired total page count. `--set all` offers an increase when the host has less than 500 MiB allocated. Use `--set hugepages` to expand a pool for a specific workload at any allocation level. For MTU, enter the size supported by the entire network path. Approve pause changes only on dedicated lossy raw-Ethernet links whose peers can absorb line rate.
 
-    The table lists the individual `--set` options. These options apply runtime settings. Use the persistent configuration steps below when a setting needs to survive a reboot.
+    Use the persistent configuration steps below when a runtime setting needs to survive a reboot. Review optional firmware changes separately with `--set mlxconfig`.
 
     ??? abstract "See an example output"
 
@@ -1761,6 +1762,39 @@ DAQIRI requires an [**NVIDIA SmartNIC**](https://www.nvidia.com/en-us/networking
     With the system tuned, continue to [Benchmarking](../benchmarks/index.md) to choose and run your first DAQIRI benchmark.
 
 </div>
+
+## Review NVIDIA NIC Firmware Settings
+
+With NVIDIA Firmware Tools installed, inspect the active and next-boot values on NVIDIA NIC physical functions:
+
+```bash
+sudo ./python/tune_system.py --check mlxconfig
+sudo ./python/tune_system.py --set mlxconfig
+sudo ./python/tune_system.py --set mlxconfig --pci 0005:03:00.0
+```
+
+By default, `--set mlxconfig` reviews all detected NVIDIA NIC physical
+functions together. Each feature prompts once and lists the affected BDFs
+and proposed next-boot changes. Use `--pci` to restrict the review to a
+specific adapter, or repeat it to select a group of BDFs.
+
+| Feature | Firmware settings |
+|---|---|
+| [Real-time timestamps and TX WAIT WQE](#enable-accurate-tx-scheduling-packet-pacing-and-hardware-rx-timestamps) | `REAL_TIME_CLOCK_ENABLE=1` and `ACCURATE_TX_SCHEDULER=1` where exposed |
+| [Hardware RX reorder](#enable-programmable-flex-parsing) | `PROG_PARSE_GRAPH=1` and `FLEX_PARSER_PROFILE_ENABLE=4` |
+| Aggressive CQE compression | `CQE_COMPRESSION=1` |
+
+Consider aggressive CQE compression for small-packet throughput on queues
+that already use compression. Compare latency with your workload before
+adopting it. Raw ibverbs still requires
+[`cqe_compression: true`](../api-reference/configuration.md#receive-configuration-rx)
+on an eligible single-region striding RX queue. Leave queue compression off
+when hardware RX timestamps or packet reordering are required on the interface.
+
+Firmware settings are persistent. The script verifies the next-boot values
+after a write. Cold reboot or power-cycle the host to activate them, then rerun
+`--check mlxconfig` to verify the current values. Some firmware reports only
+next-boot values. DAQIRI checks effective capabilities during initialization.
 
 ## Enable Accurate TX Scheduling, Packet Pacing, and Hardware RX Timestamps
 

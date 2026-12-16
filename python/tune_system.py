@@ -24,6 +24,7 @@ import logging
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import textwrap
@@ -57,6 +58,14 @@ MEMINFO = Path("/proc/meminfo")
 MIN_HUGEPAGE_KIB = 500 * 1024
 STANDARD_MTU_LIMIT = 1518
 SYSTEM_TUNING_GUIDE = "https://nvidia.github.io/daqiri/tutorials/system_configuration/"
+MLXCONFIG_CLOCK = "REAL_TIME_CLOCK_ENABLE"
+MLXCONFIG_SCHEDULER = "ACCURATE_TX_SCHEDULER"
+MLXCONFIG_FLEX = "PROG_PARSE_GRAPH"
+MLXCONFIG_PROFILE = "FLEX_PARSER_PROFILE_ENABLE"
+MLXCONFIG_CQE = "CQE_COMPRESSION"
+MLXCONFIG_SETTINGS = (
+    MLXCONFIG_CLOCK, MLXCONFIG_SCHEDULER, MLXCONFIG_FLEX, MLXCONFIG_PROFILE, MLXCONFIG_CQE,
+)
 
 
 @dataclass
@@ -140,6 +149,7 @@ def parse_args():
             "hugepages",
             "numa",
             "gpu-clocks",
+            "mlxconfig",
             "bar1-size",
             "topo",
             "schematic",
@@ -158,6 +168,7 @@ def parse_args():
             "  hugepages  - Check if hugepages are enabled\n"
             "  numa       - Check for libnuma (optional; enables NUMA-aware pool/ring placement).\n"
             "  gpu-clocks - Check GPU clocks\n"
+            "  mlxconfig  - Check active and next-boot NVIDIA NIC firmware settings\n"
             "  bar1-size  - Check the BAR1 size of the GPU\n"
             "  topo       - Check the GPU and NIC topology\n"
             "  schematic  - Write a PCIe topology image with link speed labels\n"
@@ -169,17 +180,22 @@ def parse_args():
 
     group.add_argument(
         "--set",
-        choices=["all", "cpu-freq", "mrrs", "hugepages", "gpu-clocks", "mtu", "pause"],
+        choices=["all", "cpu-freq", "mrrs", "hugepages", "gpu-clocks", "mtu", "pause", "mlxconfig"],
         help=(
-            "Apply runtime fixes as root in an interactive terminal. Each change requires approval.\n"
-            "  all        - Review fixes for the settings below\n"
+            "Apply fixes as root in an interactive terminal. Each change requires approval.\n"
+            "  all        - Review runtime fixes\n"
             "  cpu-freq   - Set supported CPU policies to the performance governor\n"
             "  mrrs       - Set NVIDIA NIC MRRS to 4096 bytes\n"
             "  hugepages  - Increase the hugepage pool of the selected page size\n"
             "  gpu-clocks - Lock supported NVIDIA GPU clocks to their reported maxima\n"
             "  mtu        - Increase MTU for NVIDIA interfaces with standard-sized frames\n"
-            "  pause      - Disable 802.3x pause on selected lossy raw-Ethernet links"
+            "  pause      - Disable 802.3x pause on selected lossy raw-Ethernet links\n"
+            "  mlxconfig  - Review firmware changes for all detected NVIDIA NICs or selected BDFs"
         ),
+    )
+    parser.add_argument(
+        "--pci", action="append", default=[], metavar="BDF",
+        help="Limit --check mlxconfig or --set mlxconfig to a NIC physical function (repeatable).",
     )
     parser.add_argument(
         "--schematic-output",
@@ -195,7 +211,13 @@ def parse_args():
         parser.print_help()
         sys.exit(1)
 
-    return parser.parse_args()
+    args = parser.parse_args()
+    if args.pci:
+        if args.check != "mlxconfig" and args.set != "mlxconfig":
+            parser.error("--pci requires --check mlxconfig or --set mlxconfig")
+        if any(not PCI_BDF_RE.fullmatch(address) for address in args.pci):
+            parser.error("--pci requires a full PCI address such as 0000:01:00.0")
+    return args
 
 
 @functools.lru_cache(maxsize=1)
@@ -2189,9 +2211,9 @@ def tuning_command(*args):
     return subprocess.run(args, check=True, capture_output=True, text=True).stdout
 
 
-def confirm_change(description):
+def confirm_change(description, prompt="Apply this runtime change?"):
     print(description)
-    return input("Apply this runtime change? [y/N] ").strip().lower() in ("y", "yes")
+    return input(f"{prompt} [y/N] ").strip().lower() in ("y", "yes")
 
 
 def prompt_integer(description, default, is_valid, requirements):
@@ -2554,6 +2576,168 @@ def tune_nics(action, per_device=False):
     return success
 
 
+def mlxconfig_devices():
+    """Discover Mellanox NIC physical functions, including unbound adapters."""
+    addresses = []
+    for path in sorted(Path(PCI_SYSFS_DEVICES).iterdir()):
+        if (PCI_BDF_RE.fullmatch(path.name)
+                and read_text_file(path / "vendor") == "0x15b3"
+                and read_text_file(path / "class").startswith("0x02")
+                and not (path / "physfn").is_symlink()):
+            addresses.append(path.name)
+    return addresses
+
+
+def parse_mlxconfig(output):
+    columns = []
+    settings = {}
+    for line in output.splitlines():
+        if line.lstrip().startswith("Configurations:"):
+            columns = re.findall(r"Default|Current|Next Boot", line)
+            continue
+        fields = line.lstrip().lstrip("*").split()
+        if ("Next Boot" in columns and fields and fields[0] in MLXCONFIG_SETTINGS
+                and len(fields) == len(columns) + 1):
+            settings[fields[0]] = dict(zip(columns, fields[1:]))
+    if "Next Boot" not in columns:
+        raise ValueError("mlxconfig did not report a Next Boot column.")
+    return settings
+
+
+def read_mlxconfig(address):
+    try:
+        output = tuning_command("mlxconfig", "--enable_verbosity", "-d", address, "query")
+    except subprocess.CalledProcessError:
+        # Some MFT/firmware combinations expose only the next-boot values.
+        output = tuning_command("mlxconfig", "-d", address, "query")
+    return parse_mlxconfig(output)
+
+
+def mlxconfig_number(value):
+    match = re.fullmatch(r"([0-9]+)|[\w-]+\(([0-9]+)\)", value or "")
+    return int(match.group(1) or match.group(2)) if match else None
+
+
+def show_mlxconfig(address, settings):
+    for name in MLXCONFIG_SETTINGS:
+        fields = settings.get(name)
+        if fields is None:
+            logging.info(f"{address} {name}: unavailable in this firmware query.")
+            continue
+        current = fields.get("Current", "unavailable")
+        next_boot = fields["Next Boot"]
+        active = mlxconfig_number(current)
+        pending = mlxconfig_number(next_boot)
+        status = " (change pending)" if None not in (active, pending) and active != pending else ""
+        logging.info(f"{address} {name}: current {current}, next boot {next_boot}{status}.")
+
+
+def stage_mlxconfig(devices):
+    profiles = (
+        ("Real-time NIC clock and TX WAIT WQE", {MLXCONFIG_CLOCK: 1},
+         "Use for real-time timestamps or accurate TX scheduling. TX WAIT WQE requires "
+         "ConnectX-7 or later. Synchronize the NIC clock with PTP."),
+        ("Programmable flex parser for hardware reorder", {MLXCONFIG_FLEX: 1, MLXCONFIG_PROFILE: 4},
+         'Use on receiving adapters for configurations with reorder_engine: "hw". '
+         "Changing the firmware profile can affect workloads using the existing parser."),
+        ("Aggressive CQE compression", {MLXCONFIG_CQE: 1},
+         "Use for small-packet throughput on queues that opt into compression. "
+         "Compare latency before adopting this mode. DAQIRI raw ibverbs requires "
+         "single-region striding RX queues without RX hardware timestamps or packet reordering."),
+    )
+    approved = defaultdict(dict)
+    for title, required, context in profiles:
+        planned = {}
+        preview = []
+        for address, settings in devices.items():
+            targets = required.copy()
+            if MLXCONFIG_CLOCK in targets and mlxconfig_number(
+                settings.get(MLXCONFIG_SCHEDULER, {}).get("Next Boot")
+            ) is not None:
+                targets[MLXCONFIG_SCHEDULER] = 1
+            before = {name: settings.get(name, {}).get("Next Boot") for name in targets}
+            if any(mlxconfig_number(value) is None for value in before.values()):
+                logging.info(f"{address}: {title} cannot be configured from the reported settings.")
+                continue
+            changes = [
+                f"{name} from {before[name]} to {value}"
+                for name, value in targets.items() if mlxconfig_number(before[name]) != value
+            ]
+            if changes:
+                planned[address] = targets
+                preview.append(f"  {address}: {', '.join(changes)}")
+        if planned and confirm_change(
+            "\n".join((title, context, "Proposed next-boot settings:", *preview,
+                      "Activation requires a firmware reload.")),
+            prompt="Stage these persistent firmware changes?",
+        ):
+            for address, targets in planned.items():
+                approved[address].update(targets)
+
+    success = True
+    for address, targets in approved.items():
+        success &= run_tuning_action(address, write_mlxconfig, address, devices[address], targets)
+    return success
+
+
+def write_mlxconfig(address, settings, approved):
+    latest = read_mlxconfig(address)
+    changes = []
+    for name, value in approved.items():
+        next_boot = mlxconfig_number(latest.get(name, {}).get("Next Boot"))
+        if next_boot == value:
+            continue
+        if next_boot != mlxconfig_number(settings[name]["Next Boot"]):
+            raise ValueError(f"{name} changed during review. Rerun to review the new settings.")
+        changes.append(f"{name}={value}")
+    if changes:
+        tuning_command("mlxconfig", "-d", address, "--yes", "set", *changes)
+        latest = read_mlxconfig(address)
+    for name, value in approved.items():
+        next_boot = latest.get(name, {}).get("Next Boot", "unavailable")
+        if mlxconfig_number(next_boot) != value:
+            raise ValueError(f"{name}: requested {value} for next boot, read back {next_boot}.")
+    logging.info(
+        f"{address}: verified persistent next-boot settings. Cold reboot or power-cycle the host "
+        "to reload the adapter firmware, then rerun --check mlxconfig to verify current values."
+    )
+    return True
+
+
+def inspect_mlxconfig_device(address):
+    settings = read_mlxconfig(address)
+    show_mlxconfig(address, settings)
+    return settings
+
+
+def review_mlxconfig(addresses=(), apply=False, optional=False):
+    devices = mlxconfig_devices()
+    requested = dict.fromkeys(address.lower() for address in addresses)
+    unavailable = requested.keys() - set(devices)
+    if unavailable:
+        raise ValueError(f"No NVIDIA NIC physical function found at {', '.join(sorted(unavailable))}.")
+    if not devices:
+        logging.info("mlxconfig: no NVIDIA NIC physical functions detected.")
+        return True
+    if not shutil.which("mlxconfig"):
+        message = "mlxconfig is unavailable. Install NVIDIA Firmware Tools (MFT) to inspect NIC firmware."
+        if optional:
+            logging.info(message)
+            return True
+        raise FileNotFoundError(message)
+    success = True
+    settings_by_device = {}
+    for address in requested or devices:
+        settings = run_tuning_action(address, inspect_mlxconfig_device, address)
+        if settings is False:
+            success = False
+        else:
+            settings_by_device[address] = settings
+    if apply:
+        success &= stage_mlxconfig(settings_by_device)
+    return success
+
+
 def tune_system(setting):
     logging.info(
         "Runtime tuning changes must be reapplied after reboot. "
@@ -2582,12 +2766,18 @@ def main():
         if not sys.stdin.isatty():
             sys.exit("Changing system settings requires an interactive terminal for confirmation.")
         try:
+            if args.set == "mlxconfig":
+                return 0 if run_tuning_action("mlxconfig", review_mlxconfig, args.pci, True) else 1
             return tune_system(args.set)
         except (EOFError, KeyboardInterrupt):
             logging.info("Tuning cancelled. Earlier approved changes may already be applied.")
             return 130
 
     if args.check is not None:
+        if args.check == "mlxconfig":
+            return 0 if run_tuning_action("mlxconfig", review_mlxconfig, args.pci) else 1
+        if args.check == "all":
+            run_tuning_action("mlxconfig", review_mlxconfig, (), False, True)
         if args.check == "all" or args.check == "cpu-freq":
             check_cpu_governor()
         if args.check == "all" or args.check == "mrrs":
