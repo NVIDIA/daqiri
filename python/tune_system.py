@@ -18,6 +18,7 @@
 import argparse
 import functools
 import html
+import json
 import logging
 import os
 import re
@@ -28,6 +29,7 @@ import textwrap
 from collections import Counter, defaultdict
 from ctypes import CDLL, byref, c_int, create_string_buffer
 from dataclasses import dataclass, field
+from pathlib import Path
 
 
 PCI_SYSFS_DEVICES = "/sys/bus/pci/devices"
@@ -48,6 +50,11 @@ BAR1_BLACKWELL_MIN_MIB = 32768  # 32 GiB
 PCIE_DEVICE_CONTROL_REGISTER = "CAP_EXP+8.w"
 PCIE_MRRS_MASK = 0x7000
 PCIE_MRRS_4096 = 0x5000
+CPU_SYSFS = Path("/sys/devices/system/cpu")
+HUGEPAGE_SYSFS = Path("/sys/kernel/mm/hugepages")
+MEMINFO = Path("/proc/meminfo")
+MIN_HUGEPAGE_KIB = 500 * 1024
+STANDARD_MTU_LIMIT = 1518
 
 
 @dataclass
@@ -104,7 +111,7 @@ def parse_args():
     Parses command-line arguments.
     """
     parser = argparse.ArgumentParser(
-        description="Check system tuning for DAQIRI performance",
+        description="Check and interactively tune system settings for DAQIRI performance",
         epilog=(
             "Examples:\n"
             f"  python {sys.argv[0]} --check cpu-freq    # Check CPU frequency governor\n"
@@ -112,7 +119,7 @@ def parse_args():
             f"  python {sys.argv[0]} --check mps         # Check max payload size settings\n"
             f"  python {sys.argv[0]} --check schematic   # Write PCIe topology image\n"
             f"  python {sys.argv[0]} --check schematic --schematic-output topo.svg\n"
-            f"  python {sys.argv[0]} --set mrrs          # Set PCIe MRRS\n\n"
+            f"  sudo python {sys.argv[0]} --set all      # Review available runtime fixes\n\n"
         ),
         formatter_class=argparse.RawTextHelpFormatter,
     )
@@ -158,7 +165,19 @@ def parse_args():
         ),
     )
 
-    group.add_argument("--set", choices=["mrrs"], help=("  mrrs      - Update MRRS of NICs\n"))
+    group.add_argument(
+        "--set",
+        choices=["all", "cpu-freq", "mrrs", "hugepages", "mtu", "pause"],
+        help=(
+            "Apply runtime fixes as root in an interactive terminal. Each change requires approval.\n"
+            "  all        - Review fixes for the settings below\n"
+            "  cpu-freq   - Set supported CPU policies to the performance governor\n"
+            "  mrrs       - Set NVIDIA NIC MRRS to 4096 bytes\n"
+            "  hugepages  - Increase the hugepage pool of the selected page size\n"
+            "  mtu        - Increase MTU for NVIDIA interfaces with standard-sized frames\n"
+            "  pause      - Disable 802.3x pause on selected lossy raw-Ethernet links"
+        ),
+    )
     parser.add_argument(
         "--schematic-output",
         default="pcie_schematic.png",
@@ -339,25 +358,19 @@ def get_online_cpus():
     """
     Returns a list of online CPUs by reading /sys/devices/system/cpu/online.
     """
-    try:
-        with open("/sys/devices/system/cpu/online", "r") as f:
-            online_cpus = f.read().strip()
+    online_cpus = (CPU_SYSFS / "online").read_text().strip()
+    cpu_list = []
+    for part in online_cpus.split(","):
+        if "-" in part:
+            start, end = map(int, part.split("-"))
+            cpu_list.extend(range(start, end + 1))
+        else:
+            cpu_list.append(int(part))
+    return cpu_list
 
-        # Parse ranges (e.g., "0-3" -> [0, 1, 2, 3])
-        cpu_list = []
-        for part in online_cpus.split(","):
-            if "-" in part:
-                start, end = map(int, part.split("-"))
-                cpu_list.extend(range(start, end + 1))
-            else:
-                cpu_list.append(int(part))
 
-        return cpu_list
-    except FileNotFoundError:
-        logging.error(
-            "Could not determine online CPUs. File /sys/devices/system/cpu/online not found."
-        )
-        sys.exit(1)
+def cpu_governor_path(cpu):
+    return CPU_SYSFS / f"cpu{cpu}" / "cpufreq" / "scaling_governor"
 
 
 def check_cpu_governor():
@@ -367,7 +380,11 @@ def check_cpu_governor():
     governor (e.g. 256/256 online CPUs set to 'performance'), plus separate counts
     for CPUs whose scaling_governor file is missing or unreadable.
     """
-    online_cpus = get_online_cpus()
+    try:
+        online_cpus = get_online_cpus()
+    except (OSError, ValueError) as e:
+        logging.error(f"Could not determine online CPUs: {e}")
+        sys.exit(1)
     total = len(online_cpus)
 
     by_governor = defaultdict(list)
@@ -375,10 +392,8 @@ def check_cpu_governor():
     permission_denied = []
 
     for cpu in online_cpus:
-        scaling_governor_path = f"/sys/devices/system/cpu/cpu{cpu}/cpufreq/scaling_governor"
         try:
-            with open(scaling_governor_path, "r") as f:
-                by_governor[f.read().strip()].append(cpu)
+            by_governor[cpu_governor_path(cpu).read_text().strip()].append(cpu)
         except FileNotFoundError:
             missing.append(cpu)
         except PermissionError:
@@ -408,6 +423,13 @@ def check_cpu_governor():
         )
 
 
+def read_mrrs(pci_address):
+    # Device Control is eight bytes into the PCI Express capability, whose
+    # absolute offset is device-dependent. The MRRS field occupies bits 14:12.
+    register = int(tuning_command("setpci", "-s", pci_address, PCIE_DEVICE_CONTROL_REGISTER), 16)
+    return 128 << ((register & PCIE_MRRS_MASK) >> 12)
+
+
 def check_mrrs():
     """
     Checks if the Maximum Read Request Size (MRRS) of NVIDIA Ethernet controllers
@@ -419,29 +441,18 @@ def check_mrrs():
             name = intf[0]
             pci_address = intf[1]
 
-            # Device Control is eight bytes into the PCI Express capability.  Its
-            # absolute offset is not guaranteed to be 0x68 on every device.
-            mrrs_result = subprocess.run(
-                ["setpci", "-s", pci_address, PCIE_DEVICE_CONTROL_REGISTER],
-                capture_output=True,
-                text=True,
-                check=True,
-            )
-
-            # MRRS is the three-bit Device Control field at bits 14:12.
-            mrrs_value = (int(mrrs_result.stdout.strip(), 16) & PCIE_MRRS_MASK) >> 12
-
-            if mrrs_value == 5:
+            mrrs_value = read_mrrs(pci_address)
+            if mrrs_value == 4096:
                 logging.info(f"{name}/{pci_address}: MRRS is correctly set to 4096.")
             else:
                 logging.warning(
-                    f"{name}/{pci_address}: MRRS is set to {2**(7+mrrs_value)}, not 4096."
+                    f"{name}/{pci_address}: MRRS is set to {mrrs_value}, not 4096."
                 )
 
     except FileNotFoundError:
         logging.error("The required tools (lspci or setpci) are not available on this system.")
         sys.exit(1)
-    except subprocess.CalledProcessError as e:
+    except (subprocess.CalledProcessError, ValueError) as e:
         logging.error(f"Error while checking MRRS: {e}")
         sys.exit(1)
 
@@ -529,51 +540,38 @@ def check_max_payload_size():
         sys.exit(1)
 
 
+def hugepage_count_path(size_kib):
+    return HUGEPAGE_SYSFS / f"hugepages-{size_kib}kB" / "nr_hugepages"
+
+
+def read_hugepage_pools():
+    pools = {}
+    for path in HUGEPAGE_SYSFS.iterdir():
+        match = re.fullmatch(r"hugepages-([1-9][0-9]*)kB", path.name)
+        if match:
+            size_kib = int(match.group(1))
+            pools[size_kib] = int(hugepage_count_path(size_kib).read_text())
+    return pools
+
+
 def check_hugepages():
-    """
-    Checks if hugepages are allocated and ensures that the total allocated hugepage memory
-    is at least 500 MB.
-    """
+    """Reports allocated hugepage memory across all supported page sizes."""
     try:
-        # Initialize variables
-        total_hugepages = 0
-        hugepage_size_kB = 0
-
-        # Read /proc/meminfo for hugepage details
-        with open("/proc/meminfo", "r") as file:
-            for line in file:
-                if "HugePages_Total" in line:
-                    total_hugepages = int(line.split(":")[1].strip())
-                elif "Hugepagesize" in line:
-                    hugepage_size_kB = int(line.split(":")[1].strip().split()[0])  # Size in kB
-
-        # Check if hugepages are allocated
-        if total_hugepages > 0:
-            # Calculate total memory allocated to hugepages in MB
-            hugepage_size_MB = hugepage_size_kB / 1024  # Convert kB to MB
-            total_allocated_memory_MB = total_hugepages * hugepage_size_MB
-
-            logging.info(f"HugePages_Total: {total_hugepages}")
-            logging.info(f"HugePage Size: {hugepage_size_MB:.2f} MB")
-            logging.info(f"Total Allocated HugePage Memory: {total_allocated_memory_MB:.2f} MB")
-
-            # Check if the total memory meets the 500 MB requirement
-            if total_allocated_memory_MB >= 500:
-                logging.info("Hugepages are sufficiently allocated with at least 500 MB.")
-                return True
-            else:
-                logging.warning("Hugepages are allocated but do not meet the 500 MB requirement.")
-                return False
-        else:
-            logging.warning("No hugepages are allocated.")
-            return False
-
-    except FileNotFoundError:
-        logging.error("/proc/meminfo not found. Are you sure you're running on Linux?")
+        pools = read_hugepage_pools()
+    except (OSError, ValueError) as e:
+        logging.error(f"Could not read hugepage pools: {e}")
         return False
-    except Exception as e:
-        logging.error(f"An error occurred while checking hugepages: {e}")
-        return False
+    for size_kib, count in sorted(pools.items()):
+        logging.info(f"Hugepages of {size_kib} KiB: {count} allocated.")
+    total_mib = sum(size * count for size, count in pools.items()) / 1024
+    if total_mib >= MIN_HUGEPAGE_KIB / 1024:
+        logging.info(f"Total allocated hugepage memory: {total_mib:g} MiB.")
+        return True
+    logging.warning(
+        f"Total allocated hugepage memory: {total_mib:g} MiB, "
+        f"below the {MIN_HUGEPAGE_KIB // 1024} MiB tuning target."
+    )
+    return False
 
 
 def check_numa():
@@ -2101,6 +2099,10 @@ def check_kernel_cmdline():
         logging.error(f"An unexpected error occurred while checking /proc/cmdline: {e}")
 
 
+def read_mtu(iface):
+    return int(Path("/sys/class/net", iface, "mtu").read_text())
+
+
 def check_mtu_size():
     """
     Checks the MTU size of each NVIDIA NIC using the sysfs interface and prints a warning if it's not over 1500 bytes.
@@ -2110,22 +2112,18 @@ def check_mtu_size():
         for intf in nic_info:
             iface = intf[0]
 
-            # Check MTU size for each NVIDIA NIC using sysfs
-            mtu_path = f"/sys/class/net/{iface}/mtu"
-            if os.path.exists(mtu_path):
-                with open(mtu_path, "r") as f:
-                    mtu_value = int(f.read().strip())
-                    if mtu_value <= 1518:
-                        logging.warning(
-                            f"Interface {iface} has an MTU of {mtu_value} bytes. "
-                            "If possible use larger frame sizes ( > 1518B) for better performance"
-                        )
-                    else:
-                        logging.info(
-                            f"Interface {iface} has an acceptable MTU of {mtu_value} bytes."
-                        )
+            try:
+                mtu_value = read_mtu(iface)
+            except (OSError, ValueError) as e:
+                logging.error(f"Could not read MTU for interface {iface}: {e}")
+                continue
+            if mtu_value <= STANDARD_MTU_LIMIT:
+                logging.warning(
+                    f"Interface {iface} has an MTU of {mtu_value} bytes. If possible use "
+                    f"an MTU above {STANDARD_MTU_LIMIT} bytes for better performance."
+                )
             else:
-                logging.error(f"MTU file for interface {iface} does not exist.")
+                logging.info(f"Interface {iface} has an acceptable MTU of {mtu_value} bytes.")
 
     except FileNotFoundError:
         logging.error(
@@ -2136,6 +2134,15 @@ def check_mtu_size():
         logging.error(f"Error while executing a command: {e}")
     except Exception as e:
         logging.error(f"An unexpected error occurred: {e}")
+
+
+def read_pause(iface):
+    params = tuning_command("ethtool", "-a", iface)
+    # Anchor field names so negotiated RX/TX lines cannot match.
+    fields = dict(re.findall(r"^(Autonegotiate|RX|TX):[ \t]+(on|off)[ \t]*$", params, re.MULTILINE))
+    if len(fields) != 3:
+        raise ValueError(f"Could not parse pause parameters for {iface}")
+    return fields["Autonegotiate"], fields["RX"], fields["TX"]
 
 
 def check_pause_frames():
@@ -2161,21 +2168,12 @@ def check_pause_frames():
             iface = intf[0]
 
             try:
-                params = subprocess.run(
-                    ["ethtool", "-a", iface], capture_output=True, text=True, check=True
-                ).stdout
-            except subprocess.CalledProcessError as e:
+                _, rx, tx = read_pause(iface)
+            except (subprocess.CalledProcessError, ValueError) as e:
                 logging.error(f"Could not read pause parameters for interface {iface}: {e}")
                 continue
 
-            # Anchored so the "RX negotiated:"/"TX negotiated:" lines cannot match.
-            rx_match = re.search(r"^RX:\s+(on|off)", params, re.MULTILINE)
-            tx_match = re.search(r"^TX:\s+(on|off)", params, re.MULTILINE)
-            if not rx_match or not tx_match:
-                logging.error(f"Could not parse pause parameters from `ethtool -a {iface}`.")
-                continue
-
-            if rx_match.group(1) == "off" and tx_match.group(1) == "off":
+            if rx == tx == "off":
                 logging.info(f"Interface {iface} has 802.3x pause disabled (RX: off, TX: off).")
                 continue
 
@@ -2184,7 +2182,7 @@ def check_pause_frames():
             # senses, so the advice is to disable both rather than reason about one.
             logging.warning(
                 f"Interface {iface} has 802.3x pause enabled "
-                f"(RX: {rx_match.group(1)}, TX: {tx_match.group(1)}). Link-level flow control "
+                f"(RX: {rx}, TX: {tx}). Link-level flow control "
                 f"can idle the link and prevent achieving higher rates, with no drop counter to "
                 f"reveal it. Disable both directions with `ethtool -A {iface} rx off tx off` "
                 f"if this link is meant to be lossy; keep it on lossless RoCE/PFC fabrics and "
@@ -2236,69 +2234,270 @@ def check_pause_frames():
         logging.error(f"An unexpected error occurred: {e}")
 
 
-def update_mrrs_for_nvidia_devices():
-    """
-    Updates the PCIe Maximum Read Request Size (MRRS) to 4096 for all Mellanox devices,
-    Reads back after the write so a silently-failing setpci (e.g. Secure Boot
-    lockdown) is reported as an error rather than misreported as a success.
-    """
+def tuning_command(*args):
+    return subprocess.run(args, check=True, capture_output=True, text=True).stdout
+
+
+def confirm_change(description):
+    print(description)
+    return input("Apply this runtime change? [y/N] ").strip().lower() in ("y", "yes")
+
+
+def prompt_integer(description, default, is_valid, requirements):
+    while True:
+        answer = input(f"{description} [{default}, or 'skip']: ").strip()
+        if answer.lower() == "skip":
+            return None
+        try:
+            value = int(answer) if answer else default
+        except ValueError:
+            value = None
+        if value is not None and is_valid(value):
+            return value
+        print(f"Enter {requirements}, or 'skip'.")
+
+
+def write_and_verify(label, read, write, before, target):
+    """Apply an approved change and report the observed state."""
+    observed = read()
+    if observed == target:
+        logging.info(f"{label}: already set to {target}.")
+        return True
+    if observed != before:
+        raise ValueError(f"{label} changed to {observed} during review. Rerun to review it again.")
+    write(target)
+    observed = read()
+    if observed != target:
+        raise ValueError(f"{label}: requested {target}, read back {observed}.")
+    logging.info(f"{label}: verified {observed}.")
+    return True
+
+
+def run_tuning_action(label, action, *args):
     try:
-        nic_info = get_nic_info()
-        for intf in nic_info:
-            pci_address = intf[1]
+        return action(*args)
+    except (OSError, ValueError, subprocess.CalledProcessError) as e:
+        detail = e.stderr.strip() if isinstance(e, subprocess.CalledProcessError) and e.stderr else ""
+        logging.error(f"{label}: {e}" + (f" ({detail})" if detail else ""))
+        return False
 
-            try:
-                # Update only the three-bit MRRS field in Device Control.  Use a
-                # capability-relative register because its absolute offset varies.
-                subprocess.run(
-                    [
-                        "setpci",
-                        "-s",
-                        pci_address,
-                        f"{PCIE_DEVICE_CONTROL_REGISTER}={PCIE_MRRS_4096:04x}:{PCIE_MRRS_MASK:04x}",
-                    ],
-                    check=True,
-                )
 
-                # Read back to verify the write actually landed.
-                verify_result = subprocess.run(
-                    ["setpci", "-s", pci_address, PCIE_DEVICE_CONTROL_REGISTER],
-                    capture_output=True,
-                    text=True,
-                    check=True,
-                )
-                verified_value = int(verify_result.stdout.strip(), 16)
-                if (verified_value & PCIE_MRRS_MASK) == PCIE_MRRS_4096:
-                    logging.info(
-                        f"Successfully updated MRRS to 4096 for device at PCIe address {pci_address}={hex(verified_value)}."
-                    )
-                else:
-                    logging.error(
-                        f"MRRS write to {pci_address} did not take effect (read back {hex(verified_value)}). "
-                        "Most common cause: kernel lockdown from Secure Boot blocks setpci writes "
-                        "silently. Disable Secure Boot in firmware and retry."
-                    )
-            except subprocess.CalledProcessError as e:
-                logging.error(
-                    f"Failed to update MRRS for device at PCIe address {pci_address}: {e}"
-                )
+def set_cpu_governor():
+    policies = {}
+    for cpu in get_online_cpus():
+        path = cpu_governor_path(cpu).resolve()
+        policies.setdefault(path, []).append(cpu)
 
-    except FileNotFoundError:
-        logging.error(
-            "The ibdev2netdev or setpci command is not found. ibdev2netdev ships in mlnx-tools "
-            "from the NVIDIA DOCA-Host APT repository; setpci ships in pciutils."
+    changes = {}
+    unavailable = []
+    for path, cpus in policies.items():
+        try:
+            current = path.read_text().strip()
+            available = path.with_name("scaling_available_governors").read_text().split()
+        except FileNotFoundError:
+            unavailable.extend(cpus)
+            continue
+        if current == "performance":
+            continue
+        if "performance" in available:
+            changes[path] = current
+        else:
+            unavailable.extend(cpus)
+
+    if unavailable:
+        logging.warning(f"CPU governor: performance unavailable on {len(unavailable)} online CPUs.")
+    if not changes:
+        logging.info("CPU governor: no supported policies need a change.")
+        return True
+
+    counts = Counter(changes.values())
+    governors = ", ".join(f"{count} {name}" for name, count in sorted(counts.items()))
+    affected = sum(len(policies[path]) for path in changes)
+    if not confirm_change(
+        f"Set the CPU governor to performance for {affected} online CPUs "
+        f"({len(changes)} policies currently using {governors}). This can increase power usage."
+    ):
+        return True
+
+    success = True
+    for path, current in changes.items():
+        cpu_list = ", ".join(str(cpu) for cpu in policies[path])
+        label = f"CPU governor (CPUs {cpu_list})"
+        success &= run_tuning_action(
+            label, write_and_verify, label, lambda: path.read_text().strip(),
+            lambda value: path.write_text(f"{value}\n"), current, "performance",
         )
-    except subprocess.CalledProcessError as e:
-        logging.error(f"Error while executing a command: {e}")
-    except Exception as e:
-        logging.error(f"An unexpected error occurred: {e}")
+    return success
+
+
+def set_hugepages(only_if_below_target=False):
+    pools = read_hugepage_pools()
+    if not pools:
+        raise ValueError("No hugepage pools found.")
+    if only_if_below_target and sum(size * count for size, count in pools.items()) >= MIN_HUGEPAGE_KIB:
+        logging.info("Hugepages: allocation meets the tuning target.")
+        return True
+
+    meminfo = dict(
+        re.findall(r"^(Hugepagesize|MemTotal):[ \t]+(\d+) kB$", MEMINFO.read_text(), re.MULTILINE)
+    )
+    default_size = int(meminfo.get("Hugepagesize", 0))
+    if default_size not in pools:
+        default_size = min(pools)
+
+    print("Supported hugepage sizes and current allocations:")
+    for size, count in sorted(pools.items()):
+        print(f"  {size} KiB: {count} pages")
+    size = prompt_integer("Hugepage size in KiB", default_size, lambda value: value in pools, "a listed size")
+    if size is None:
+        return True
+
+    current = pools[size]
+    maximum = int(meminfo.get("MemTotal", 0)) // size
+    if current >= maximum:
+        raise ValueError(f"Cannot increase the {size} KiB pool within the system's reported RAM.")
+    recommended = (MIN_HUGEPAGE_KIB + size - 1) // size
+    target = prompt_integer(
+        f"Total number of {size} KiB hugepages",
+        min(maximum, max(current + 1, recommended)),
+        lambda value: current < value <= maximum,
+        f"a total from {current + 1} to {maximum}",
+    )
+    if target is None:
+        return True
+
+    additional_mib = (target - current) * size / 1024
+    if not confirm_change(
+        f"Increase the {size} KiB hugepage pool from {current} to {target} pages "
+        f"({additional_mib:g} MiB of additional reserved RAM)."
+    ):
+        return True
+    path = hugepage_count_path(size)
+    return write_and_verify(
+        f"Hugepage count ({size} KiB)", lambda: int(path.read_text()),
+        lambda value: path.write_text(f"{value}\n"), current, target,
+    )
+
+
+def set_nic_mrrs(name, pci_address):
+    current = read_mrrs(pci_address)
+    label = f"MRRS for {name}/{pci_address}"
+    if current == 4096:
+        logging.info(f"{label}: already set to 4096 bytes.")
+        return True
+    if not confirm_change(f"Set {label} from {current} to 4096 bytes."):
+        return True
+    # Mask the write to preserve unrelated fields in the Device Control register.
+    register = f"{PCIE_DEVICE_CONTROL_REGISTER}={PCIE_MRRS_4096:04x}:{PCIE_MRRS_MASK:04x}"
+    return write_and_verify(
+        label, lambda: read_mrrs(pci_address),
+        lambda _: tuning_command("setpci", "-s", pci_address, register), current, 4096,
+    )
+
+
+def set_interface_mtu(iface, pci_address):
+    current = read_mtu(iface)
+    label = f"MTU for {iface}/{pci_address}"
+    if current > STANDARD_MTU_LIMIT:
+        logging.info(f"{label}: already set to {current} bytes.")
+        return True
+
+    (link,) = json.loads(tuning_command("ip", "-j", "-d", "link", "show", "dev", iface))
+    minimum = max(STANDARD_MTU_LIMIT + 1, link.get("min_mtu", 0))
+    # Older iproute2 versions may omit the reported limit. Use the documented
+    # jumbo-frame target in that case and let the kernel validate the write.
+    maximum = link.get("max_mtu") or 9000
+    if maximum < minimum:
+        logging.info(f"{label}: jumbo MTUs are unsupported (maximum {maximum} bytes).")
+        return True
+
+    target = prompt_integer(
+        f"{label} in bytes (currently {current}, choose {minimum}–{maximum})",
+        min(maximum, max(minimum, 9000)),
+        lambda value: minimum <= value <= maximum,
+        f"an MTU from {minimum} to {maximum} bytes",
+    )
+    if target is None or not confirm_change(
+        f"Set {label} from {current} to {target} bytes. "
+        f"Verify that the peer and network path support {target} bytes before proceeding."
+    ):
+        return True
+    return write_and_verify(
+        label, lambda: read_mtu(iface),
+        lambda value: tuning_command("ip", "link", "set", "dev", iface, "mtu", str(value)),
+        current, target,
+    )
+
+
+def set_interface_pause(iface, pci_address):
+    current = read_pause(iface)
+    autoneg, rx, tx = current
+    label = f"802.3x pause for {iface}/{pci_address}"
+    if rx == tx == "off":
+        logging.info(f"{label}: RX and TX are already off.")
+        return True
+    if not confirm_change(
+        f"Set {label} to off for RX, TX, and pause autonegotiation "
+        f"(currently RX {rx}, TX {tx}, pause autonegotiation {autoneg}). "
+        "Approve only for a dedicated lossy raw-Ethernet link whose peer can absorb line rate."
+    ):
+        return True
+    return write_and_verify(
+        label, lambda: read_pause(iface),
+        lambda _: tuning_command("ethtool", "-A", iface, "autoneg", "off", "rx", "off", "tx", "off"),
+        current, ("off", "off", "off"),
+    )
+
+
+def tune_nics(action, per_device=False):
+    seen = set()
+    success = True
+    for name, address in get_nic_info():
+        # setpci accepts partial addresses and wildcards, so only pass a full
+        # BDF. Interface names must be safe to use in sysfs paths and commands.
+        if (not PCI_BDF_RE.fullmatch(address) or "/" in name
+                or name in ("", ".", "..") or name.startswith("-")):
+            logging.error(f"Invalid NVIDIA NIC target {name!r}/{address!r}.")
+            success = False
+            continue
+        address = normalize_pci_address(address)
+        key = address if per_device else name
+        if key in seen:
+            continue
+        seen.add(key)
+        success &= run_tuning_action(f"{name}/{address}", action, name, address)
+    if not seen:
+        logging.info("No NVIDIA NIC targets detected.")
+    return success
+
+
+def tune_system(setting):
+    actions = {
+        "cpu-freq": set_cpu_governor,
+        "mrrs": functools.partial(tune_nics, set_nic_mrrs, per_device=True),
+        "hugepages": functools.partial(set_hugepages, setting == "all"),
+        "mtu": functools.partial(tune_nics, set_interface_mtu),
+        "pause": functools.partial(tune_nics, set_interface_pause),
+    }
+    success = True
+    for name in actions if setting == "all" else (setting,):
+        success &= run_tuning_action(name, actions[name])
+    return 0 if success else 1
 
 
 def main():
     setup_logging()
     args = parse_args()
-    if args.set is not None and os.geteuid() != 0:
-        sys.exit("Changing system settings requires root. Please use 'sudo'.")
+    if args.set is not None:
+        if os.geteuid() != 0:
+            sys.exit("Changing system settings requires root. Please use 'sudo'.")
+        if not sys.stdin.isatty():
+            sys.exit("Changing system settings requires an interactive terminal for confirmation.")
+        try:
+            return tune_system(args.set)
+        except (EOFError, KeyboardInterrupt):
+            logging.info("Tuning cancelled. Earlier approved changes may already be applied.")
+            return 130
 
     if args.check is not None:
         if args.check == "all" or args.check == "cpu-freq":
@@ -2329,10 +2528,8 @@ def main():
             check_gpudirect_support()
         if args.check == "all" or args.check == "peermem":
             check_peermem_kernel()
-    elif args.set is not None:
-        if args.set == "mrrs":
-            update_mrrs_for_nvidia_devices()
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
