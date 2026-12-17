@@ -54,6 +54,9 @@ namespace {
 struct DpdkRxDestination {
   explicit DpdkRxDestination(const FlowAction& action, uint32_t rss_level = 0)
       : queue_ids(flow_queue_ids(action)) {
+    if (queue_ids.empty()) {
+      return;
+    }
     queue.index = queue_ids.front();
     rss.func = RTE_ETH_HASH_FUNCTION_TOEPLITZ;
     rss.level = rss_level;
@@ -64,7 +67,14 @@ struct DpdkRxDestination {
     rss.queue = queue_ids.data();
   }
 
-  void append(struct rte_flow_action actions[], int* index) {
+  void append(struct rte_flow_action actions[], int* index, const rte_flow_action_mark* mark) {
+    if (queue_ids.empty()) {
+      actions[(*index)++] = {.type = RTE_FLOW_ACTION_TYPE_DROP, .conf = nullptr};
+      return;
+    }
+    if (mark != nullptr) {
+      actions[(*index)++] = {.type = RTE_FLOW_ACTION_TYPE_MARK, .conf = mark};
+    }
     if (queue_ids.size() > 1) {
       actions[(*index)++] = {.type = RTE_FLOW_ACTION_TYPE_RSS, .conf = &rss};
     } else {
@@ -532,8 +542,10 @@ bool DpdkEngine::init_reorder_queue_state(const InterfaceConfig& intf, const RxQ
       DAQIRI_LOG_ERROR("Duplicate flow ID {} in interface '{}'", flow.id_, intf.name_);
       return false;
     }
-    flow_id_to_queue[flow.id_] =
-        flow_queue_ids(flow_queue_action(flow_config_actions(flow))).front();
+    const auto ids = flow_queue_ids(flow_config_actions(flow).back());
+    if (!ids.empty()) {
+      flow_id_to_queue[flow.id_] = ids.front();
+    }
   }
 
     for (const auto& reorder_cfg : intf.rx_.reorder_configs_) {
@@ -2869,10 +2881,10 @@ void DpdkEngine::initialize() {
       for (const auto& flow : rx.flows_) {
         DAQIRI_LOG_INFO("Adding RX flow {}", flow.name_);
         struct rte_flow* created = nullptr;
-        const FlowAction queue_action = flow_queue_action(flow_config_actions(flow));
         if (flow.match_.type_ == FlowMatchType::FLEX_ITEM) {
           created = add_flex_item_flow(intf.port_id_, flow.match_.flex_item_match_,
-                                       flow.match_.ethernet_match_, queue_action, flow.id_);
+                                       flow.match_.ethernet_match_,
+                                       flow_config_actions(flow).back(), flow.id_);
           if (created != nullptr) {
             has_flex_item_flows = true;
           }
@@ -3302,16 +3314,14 @@ bool DpdkEngine::validate_dynamic_rx_flow(int port, const FlowRuleConfig& flow) 
     return false;
   }
   const auto actions = flow_rule_actions(flow);
-  if (actions.empty() || actions.back().type_ != FlowType::QUEUE) {
-    DAQIRI_LOG_ERROR("Dynamic RX flow must end with a queue action");
+  if (!validate_rx_flow_actions(actions, flow.match_, flow.name_)) {
     return false;
   }
   if (actions.size() > 7) {
     DAQIRI_LOG_ERROR("Dynamic RX flow '{}' has too many actions", flow.name_);
     return false;
   }
-  const FlowAction queue_action = flow_queue_action(actions);
-  const auto queue_ids = flow_queue_ids(queue_action);
+  const auto queue_ids = flow_queue_ids(actions.back());
   std::unordered_set<uint16_t> unique_queue_ids;
   for (const uint16_t queue_id : queue_ids) {
     if (!unique_queue_ids.insert(queue_id).second) {
@@ -3658,7 +3668,7 @@ Status DpdkEngine::create_dynamic_flow_legacy_locked(int port,
   cfg.name_ = flow.name_;
   cfg.id_ = flow_id;
   cfg.actions_ = flow_rule_actions(flow);
-  cfg.action_ = flow_queue_action(cfg.actions_);
+  cfg.action_ = cfg.actions_.back();
   cfg.match_ = flow.match_;
   cfg.backend_config_ = flow.backend_config_;
 
@@ -3680,7 +3690,9 @@ Status DpdkEngine::create_dynamic_flow_legacy_locked(int port,
   DynamicFlowEntry entry;
   entry.flow_id = flow_id;
   entry.port = static_cast<uint16_t>(port);
-  entry.queue = flow_queue_ids(cfg.action_).front();
+  if (cfg.action_.type_ == FlowType::QUEUE) {
+    entry.queue = flow_queue_ids(cfg.action_).front();
+  }
   entry.flow = rte_flow;
   entry.backend = DynamicFlowBackend::LEGACY;
   entry.state = DynamicFlowState::ACTIVE;
@@ -4276,9 +4288,9 @@ Status DpdkEngine::add_rx_flow_async(int port, const FlowRuleConfig& flow, FlowO
   const FlowOpId new_op_id = allocate_flow_op_id();
   *op_id = new_op_id;
 
-  const FlowAction queue_action = flow_queue_action(flow_rule_actions(flow));
-  if (is_ipv4_udp_flow_match(flow.match_) && !flow_rule_has_transform_actions(flow) &&
-      !flow_queue_action_uses_rss(queue_action)) {
+  const FlowAction queue_action = flow_rule_actions(flow).back();
+  if (queue_action.type_ == FlowType::QUEUE && is_ipv4_udp_flow_match(flow.match_) &&
+      !flow_rule_has_transform_actions(flow) && !flow_queue_action_uses_rss(queue_action)) {
     return add_rx_flow_template_locked(port, flow, flow_id, new_op_id);
   }
   return add_rx_flow_legacy_locked(port, flow, flow_id, new_op_id);
@@ -4324,13 +4336,14 @@ Status DpdkEngine::add_rx_flows_async(int port,
   const FlowOpId new_op_id = allocate_flow_op_id();
   *op_id = new_op_id;
 
-  const bool all_ipv4_udp =
+  const bool all_template_compatible =
       std::all_of(flows.begin(), flows.end(), [this](const FlowRuleConfig& flow) {
-        const FlowAction queue_action = flow_queue_action(flow_rule_actions(flow));
-        return is_ipv4_udp_flow_match(flow.match_) && !flow_rule_has_transform_actions(flow) &&
-               !flow_queue_action_uses_rss(queue_action);
+        const auto actions = flow_rule_actions(flow);
+        const auto& queue_action = actions.back();
+        return queue_action.type_ == FlowType::QUEUE && is_ipv4_udp_flow_match(flow.match_) &&
+               !flow_actions_have_transform(actions) && !flow_queue_action_uses_rss(queue_action);
       });
-  if (all_ipv4_udp) {
+  if (all_template_compatible) {
     return add_rx_flows_template_locked(port, flows, flow_ids, new_op_id);
   }
   return add_rx_flows_legacy_locked(port, flows, flow_ids, new_op_id);
@@ -4504,14 +4517,14 @@ void DpdkEngine::destroy_owned_flows() {
 
 struct rte_flow* DpdkEngine::add_flex_item_flow(int port, const FlexItemMatch& match_info,
                                                 const EthernetMatch& ethernet_match,
-                                                const FlowAction& queue_action, FlowId mark_id,
+                                                const FlowAction& terminal_action, FlowId mark_id,
                                                 bool track) {
   /* Declaring structs being used. 8< */
   struct rte_flow_attr attr;
   struct rte_flow_item pattern[MAX_PATTERN_NUM];
   struct rte_flow_action action[MAX_ACTION_NUM];
   struct rte_flow* flow = NULL;
-  DpdkRxDestination destination(queue_action);
+  DpdkRxDestination destination(terminal_action);
   struct rte_flow_action_mark mark = {.id = mark_id};
   struct rte_flow_error error;
   struct rte_flow_item_eth eth_spec;
@@ -4540,11 +4553,7 @@ struct rte_flow* DpdkEngine::add_flex_item_flow(int port, const FlexItemMatch& m
   memset(&udp_mask, 0, sizeof(struct rte_flow_item_udp));
 
   int action_index = 0;
-  if (mark_id != 0) {
-    action[action_index].type = RTE_FLOW_ACTION_TYPE_MARK;
-    action[action_index++].conf = &mark;
-  }
-  destination.append(action, &action_index);
+  destination.append(action, &action_index, mark_id != 0 ? &mark : nullptr);
   action[action_index].type = RTE_FLOW_ACTION_TYPE_END;
 
   pattern[0].type = RTE_FLOW_ITEM_TYPE_ETH;
@@ -4669,7 +4678,7 @@ struct rte_flow* DpdkEngine::add_flex_item_flow(int port, const FlexItemMatch& m
   pattern[3] = item;
 
   attr.ingress = 1;
-  attr.priority = 0;
+  attr.priority = terminal_action.type_ == FlowType::DROP ? 0 : 1;
   attr.group = kFlexItemRxFlowGroup;
 
   res = rte_flow_validate(port, &attr, pattern, action, &error);
@@ -4914,6 +4923,7 @@ int transform_action_item_count(const FlowAction& flow_action) {
     case FlowType::TUNNEL_DECAP:
       return 1;
     case FlowType::QUEUE:
+    case FlowType::DROP:
       return 0;
   }
   return 0;
@@ -5020,6 +5030,7 @@ bool append_transform_action(struct rte_flow_action* actions, int* idx,
       }
       break;
     case FlowType::QUEUE:
+    case FlowType::DROP:
       return false;
   }
   return false;
@@ -5039,7 +5050,8 @@ struct rte_flow* DpdkEngine::add_flow(int port,
   const bool hash_inner = std::any_of(
       flow_actions.begin(), flow_actions.end(),
       [](const FlowAction& flow_action) { return flow_action.type_ == FlowType::TUNNEL_DECAP; });
-  DpdkRxDestination destination(flow_queue_action(flow_actions), hash_inner ? 2 : 0);
+  const bool drop = flow_actions.back().type_ == FlowType::DROP;
+  DpdkRxDestination destination(flow_actions.back(), hash_inner ? 2 : 0);
   struct rte_flow_action_mark  mark = {.id = cfg.id_};
   struct rte_flow_error error {};
   struct rte_flow_item_eth eth_spec {};
@@ -5058,7 +5070,7 @@ struct rte_flow* DpdkEngine::add_flow(int port,
   const bool use_rss = destination.queue_ids.size() > 1;
   const bool force_ipv4_udp = use_rss && cfg.match_.type_ != FlowMatchType::ETHERNET;
   int required_pattern_items = 1 + normal_match_pattern_item_count(cfg.match_, force_ipv4_udp) + 1;
-  int required_action_items = 2 + 1;
+  int required_action_items = drop ? 2 : 3;
   for (const auto& flow_action : flow_actions) {
     required_pattern_items += transform_pattern_item_count(flow_action);
     required_action_items += transform_action_item_count(flow_action);
@@ -5110,7 +5122,7 @@ struct rte_flow* DpdkEngine::add_flow(int port,
 
   int ai = 0;
   for (const auto& flow_action : flow_actions) {
-    if (flow_action.type_ == FlowType::QUEUE) {
+    if (!flow_action_is_transform(flow_action)) {
       continue;
     }
     if (!append_transform_action(action, &ai, *resource, flow_action)) {
@@ -5119,12 +5131,11 @@ struct rte_flow* DpdkEngine::add_flow(int port,
       return nullptr;
     }
   }
-  action[ai++] = {.type = RTE_FLOW_ACTION_TYPE_MARK, .conf = &mark};
-  destination.append(action, &ai);
+  destination.append(action, &ai, &mark);
   action[ai].type = RTE_FLOW_ACTION_TYPE_END;
 
   attr.ingress = 1;
-  attr.priority = has_outer_transform ? 0 : 1;
+  attr.priority = drop || has_outer_transform ? 0 : 1;
   attr.group = kStandardRxFlowGroup;
 
   int res = rte_flow_validate(port, &attr, pattern, action, &error);
@@ -5230,7 +5241,8 @@ struct rte_flow* DpdkEngine::add_ecpri_flow(int port, const FlowConfig& cfg, boo
   struct rte_flow_item pattern[MAX_PATTERN_NUM];
   struct rte_flow_action action[MAX_ACTION_NUM];
   struct rte_flow* flow = NULL;
-  DpdkRxDestination destination(flow_queue_action(flow_config_actions(cfg)));
+  const auto terminal_action = flow_config_actions(cfg).back();
+  DpdkRxDestination destination(terminal_action);
   struct rte_flow_action_mark mark = {.id = cfg.id_};
   struct rte_flow_error error;
   struct rte_flow_item_eth eth_spec;
@@ -5251,10 +5263,8 @@ struct rte_flow* DpdkEngine::add_ecpri_flow(int port, const FlowConfig& cfg, boo
   memset(&ecpri_spec, 0, sizeof(struct rte_flow_item_ecpri));
   memset(&ecpri_mask, 0, sizeof(struct rte_flow_item_ecpri));
 
-  action[0].type = RTE_FLOW_ACTION_TYPE_MARK;
-  action[0].conf = &mark;
-  int action_index = 1;
-  destination.append(action, &action_index);
+  int action_index = 0;
+  destination.append(action, &action_index, &mark);
   action[action_index].type = RTE_FLOW_ACTION_TYPE_END;
 
   // Pin the eCPRI EtherType so the rule only fires on eCPRI-over-Ethernet frames.
@@ -5299,7 +5309,7 @@ struct rte_flow* DpdkEngine::add_ecpri_flow(int port, const FlowConfig& cfg, boo
   pattern[npat].type = RTE_FLOW_ITEM_TYPE_END;
 
   attr.ingress = 1;
-  attr.priority = 1;  // below the drop-all rule (priority 0)
+  attr.priority = terminal_action.type_ == FlowType::DROP ? 0 : 1;
   attr.group = 2;
 
   res = rte_flow_validate(port, &attr, pattern, action, &error);
@@ -5696,11 +5706,11 @@ bool DpdkEngine::validate_config() const {
     bool has_flex_item_flows = false;
     bool has_ecpri_flows = false;
     for (const auto& flow : intf.rx_.flows_) {
-      if (flow_to_queue.find(flow.id_) != flow_to_queue.end()) {
+      if (!flow_by_id.emplace(flow.id_, &flow).second) {
         DAQIRI_LOG_ERROR("Duplicate flow ID {} on interface '{}'", flow.id_, intf.name_);
         return false;
       }
-      const auto destination_ids = flow_queue_ids(flow_queue_action(flow_config_actions(flow)));
+      const auto destination_ids = flow_queue_ids(flow_config_actions(flow).back());
       for (const uint16_t destination_id : destination_ids) {
         if (rx_queue_ids.find(destination_id) == rx_queue_ids.end()) {
           DAQIRI_LOG_ERROR("Flow '{}' references unknown RX queue {} on interface '{}'", flow.name_,
@@ -5708,8 +5718,9 @@ bool DpdkEngine::validate_config() const {
           return false;
         }
       }
-      flow_to_queue.emplace(flow.id_, destination_ids.front());
-      flow_by_id.emplace(flow.id_, &flow);
+      if (!destination_ids.empty()) {
+        flow_to_queue.emplace(flow.id_, destination_ids.front());
+      }
       if (flow.match_.type_ == FlowMatchType::FLEX_ITEM) {
         has_flex_item_flows = true;
         const uint16_t flex_item_id = flow.match_.flex_item_match_.flex_item_id_;

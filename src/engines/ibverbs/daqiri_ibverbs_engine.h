@@ -814,7 +814,7 @@ class IbverbsEngine : public Engine {
   struct DynamicFlowEntry {
     FlowId flow_id = 0;
     int port = 0;
-    uint16_t queue = 0;
+    std::optional<uint16_t> queue;
     struct mlx5dv_dr_matcher* matcher = nullptr;
     struct mlx5dv_dr_rule* rule = nullptr;
     struct mlx5dv_dr_action* tag_action = nullptr;
@@ -899,6 +899,7 @@ class IbverbsEngine : public Engine {
   // queues on the port; one matcher+rule per flow (or a catch-all). Torn down
   // before the queues' TIRs in shutdown (rules reference the queue dr_actions).
   struct PortSteering {
+    struct ibv_context* ctx = nullptr;
     struct mlx5dv_dr_domain* domain = nullptr;
     struct mlx5dv_dr_table* table = nullptr;
     std::vector<struct mlx5dv_dr_matcher*> matchers;
@@ -910,12 +911,11 @@ class IbverbsEngine : public Engine {
     // vectors above so drop/allow and teardown preserve dependency ordering.
     std::vector<struct mlx5dv_dr_table*> child_tables;
     std::vector<struct mlx5dv_dr_action*> table_actions;
-    std::vector<struct mlx5dv_dr_action*> drop_actions;
+    struct mlx5dv_dr_action* drop_action = nullptr;
     // Enough to recreate each rule for allow_all_traffic after a drop_all.
     struct RuleSpec {
       struct mlx5dv_dr_matcher* matcher;
-      // Terminal action: a queue TIR for ordinary flows or a child-table jump
-      // for a hardware-reorder virtual queue.
+      // Terminal action for the root rule, including a TIR, drop, or table jump.
       struct mlx5dv_dr_action* action;
       struct mlx5dv_dr_action* tag = nullptr;  // optional MARK tag action
       std::vector<struct mlx5dv_dr_action*> reformats;
@@ -974,7 +974,7 @@ class IbverbsEngine : public Engine {
                                FlowId flow_id, const char* desc, DynamicFlowEntry* dynamic_entry,
                                const std::vector<FlowAction>& transforms = {},
                                struct mlx5dv_dr_action* terminal_action = nullptr);
-  Status resolve_rx_destination(int port, PortSteering& st, const FlowAction& queue_action,
+  Status resolve_rx_destination(int port, PortSteering& st, const FlowAction& terminal_action,
                                 bool inner, struct mlx5dv_dr_action** action,
                                 uint16_t* primary_queue, RssDestinationPtr* rss_destination);
   Status install_flow_rule_locked(int port, PortSteering& st, const InterfaceConfig& intf,

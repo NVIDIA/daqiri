@@ -1835,16 +1835,14 @@ bool IbverbsEngine::validate_dynamic_rx_flow_locked(int port, const FlowRuleConf
   }
 
   const auto actions = flow_rule_actions(flow);
-  if (actions.empty() || actions.back().type_ != FlowType::QUEUE) {
-    DAQIRI_LOG_ERROR("Dynamic RX flow must end with a queue action");
+  if (!validate_rx_flow_actions(actions, flow.match_, flow.name_)) {
     return false;
   }
   if (actions.size() > 7) {
     DAQIRI_LOG_ERROR("Dynamic RX flow '{}' has too many actions", flow.name_);
     return false;
   }
-  const FlowAction queue_action = flow_queue_action(actions);
-  const auto queue_ids = flow_queue_ids(queue_action);
+  const auto queue_ids = flow_queue_ids(actions.back());
   std::set<uint16_t> unique_queue_ids;
   for (const uint16_t queue_id : queue_ids) {
     if (!unique_queue_ids.insert(queue_id).second) {
@@ -1902,12 +1900,16 @@ bool IbverbsEngine::validate_dynamic_rx_flow_locked(int port, const FlowRuleConf
     return true;
   }
 
-  DAQIRI_LOG_ERROR("Dynamic RX flow must define an IPv4/UDP, flex-item or eCPRI match");
+  if (actions.back().type_ == FlowType::DROP && match.type_ == FlowMatchType::ETHERNET) {
+    return true;
+  }
+
+  DAQIRI_LOG_ERROR("Unsupported match for dynamic RX flow '{}'", flow.name_);
   return false;
 }
 
 Status IbverbsEngine::resolve_rx_destination(int port, PortSteering& st,
-                                             const FlowAction& queue_action, bool inner,
+                                             const FlowAction& terminal_action, bool inner,
                                              struct mlx5dv_dr_action** action,
                                              uint16_t* primary_queue,
                                              RssDestinationPtr* rss_destination) {
@@ -1918,7 +1920,22 @@ Status IbverbsEngine::resolve_rx_destination(int port, PortSteering& st,
   *primary_queue = 0;
   rss_destination->reset();
 
-  const auto queue_ids = flow_queue_ids(queue_action);
+  if (terminal_action.type_ == FlowType::DROP) {
+    if (st.drop_action == nullptr) {
+      st.drop_action = verbs_->dv_dr_action_create_drop();
+      if (st.drop_action == nullptr) {
+        DAQIRI_LOG_ERROR("Failed to create RX drop action on port {}: {}", port, strerror(errno));
+        return Status::GENERIC_FAILURE;
+      }
+    }
+    *action = st.drop_action;
+    return Status::SUCCESS;
+  }
+
+  const auto queue_ids = flow_queue_ids(terminal_action);
+  if (queue_ids.empty()) {
+    return Status::INVALID_PARAMETER;
+  }
   std::vector<IbvRxQueue*> queues;
   queues.reserve(queue_ids.size());
   for (const uint16_t queue_id : queue_ids) {
@@ -2195,7 +2212,8 @@ Status IbverbsEngine::create_dr_rule_locked(
 
   struct mlx5dv_dr_action* tag_action = nullptr;
   std::vector<struct mlx5dv_dr_action*> actions;
-  if (flow_id != 0 && !uses_child) {
+  const bool drop = terminal == st.drop_action;
+  if (flow_id != 0 && !uses_child && !drop) {
     tag_action = verbs_->dv_dr_action_create_tag(flow_id);
     if (tag_action == nullptr) {
       DAQIRI_LOG_CRITICAL("dr_action_create_tag({}) failed (port {} {}): {}", flow_id, port, desc,
@@ -2226,7 +2244,9 @@ Status IbverbsEngine::create_dr_rule_locked(
 
   if (dynamic_entry != nullptr) {
     dynamic_entry->port = port;
-    dynamic_entry->queue = primary_queue;
+    if (!drop) {
+      dynamic_entry->queue = primary_queue;
+    }
     dynamic_entry->matcher = matcher;
     dynamic_entry->rule = rule;
     dynamic_entry->tag_action = tag_action;
@@ -2268,7 +2288,7 @@ Status IbverbsEngine::install_flow_rule_locked(int port, PortSteering& st,
   }
 
   const auto actions = flow_rule_actions(flow);
-  const FlowAction queue_action = flow_queue_action(actions);
+  const auto& flow_destination = actions.back();
   const bool inner = std::any_of(actions.begin(), actions.end(), [](const FlowAction& action) {
     return action.type_ == FlowType::TUNNEL_DECAP;
   });
@@ -2276,7 +2296,7 @@ Status IbverbsEngine::install_flow_rule_locked(int port, PortSteering& st,
   uint16_t primary_queue = 0;
   RssDestinationPtr rss_destination;
   if (terminal_action != nullptr) {
-    const auto queue_ids = flow_queue_ids(queue_action);
+    const auto queue_ids = flow_queue_ids(flow_destination);
     if (queue_ids.size() != 1) {
       DAQIRI_LOG_ERROR("Hardware reorder flow '{}' requires one queue destination", flow.name_);
       return Status::INVALID_PARAMETER;
@@ -2285,18 +2305,11 @@ Status IbverbsEngine::install_flow_rule_locked(int port, PortSteering& st,
     destination_action = terminal_action;
   } else {
     const Status destination_status = resolve_rx_destination(
-        port, st, queue_action, inner, &destination_action, &primary_queue, &rss_destination);
+        port, st, flow_destination, inner, &destination_action, &primary_queue, &rss_destination);
     if (destination_status != Status::SUCCESS) {
       return destination_status;
     }
   }
-  IbvRxQueue* primary = find_rx_queue(port, primary_queue);
-  if (primary == nullptr) {
-    DAQIRI_LOG_ERROR("Flow '{}' targets unknown queue id {} on port {}", flow.name_, primary_queue,
-                     port);
-    return Status::INVALID_PARAMETER;
-  }
-
   const FlowMatch& mt = flow.match_;
   if (mt.type_ == FlowMatchType::FLEX_ITEM) {
     const uint16_t flex_item_id = mt.flex_item_match_.flex_item_id_;
@@ -2342,9 +2355,9 @@ Status IbverbsEngine::install_flow_rule_locked(int port, PortSteering& st,
     mask.match_sz = sizeof(mask.buf);
     value.match_sz = sizeof(value.buf);
     uint16_t criteria = 0;
-    if (build_ecpri_match_locked(
-            primary->ctx, st, mt.ecpri_match_, reinterpret_cast<uint8_t*>(mask.buf),
-            reinterpret_cast<uint8_t*>(value.buf), &criteria) != Status::SUCCESS) {
+    if (build_ecpri_match_locked(st.ctx, st, mt.ecpri_match_, reinterpret_cast<uint8_t*>(mask.buf),
+                                 reinterpret_cast<uint8_t*>(value.buf),
+                                 &criteria) != Status::SUCCESS) {
       return Status::GENERIC_FAILURE;
     }
     return create_dr_rule_locked(
@@ -2427,7 +2440,7 @@ Status IbverbsEngine::install_flow_rule_locked(int port, PortSteering& st,
   if (mt.ipv4_len_ > 0) {
     if (st.ipv4_len_node.obj == nullptr) {
       uint32_t sample_id = 0;
-      struct mlx5dv_devx_obj* node = create_flex_parser_node(primary->ctx, MLX5_GRAPH_ARC_NODE_MAC,
+      struct mlx5dv_devx_obj* node = create_flex_parser_node(st.ctx, MLX5_GRAPH_ARC_NODE_MAC,
                                                              MLX5_ETHERTYPE_IPV4, 0, &sample_id);
       if (node == nullptr) {
         DAQIRI_LOG_CRITICAL("ipv4_len: parse-graph node creation failed on port {}", port);
@@ -3009,7 +3022,7 @@ Status IbverbsEngine::install_direct_reorder_flows(IbvRxQueue& q, const Interfac
                         strerror(errno));
     return Status::GENERIC_FAILURE;
   }
-  st.drop_actions.push_back(drop);
+  st.drop_action = drop;
   struct mlx5dv_dr_action* drop_actions[] = {drop};
   struct mlx5dv_dr_rule* drop_rule = verbs_->dv_dr_rule_create(
       drop_matcher, reinterpret_cast<struct mlx5dv_flow_match_parameters*>(&drop_value), 1,
@@ -3064,6 +3077,7 @@ Status IbverbsEngine::initialize_port_steering_locked(int port, const InterfaceC
   }
 
   PortSteering& st = existing->second;
+  st.ctx = ctx;
   std::vector<uint16_t> added_flex_ids;
   if (initialize_flex) {
     for (const auto& fi : intf.rx_.flex_items_) {
@@ -3099,7 +3113,7 @@ Status IbverbsEngine::initialize_port_steering_locked(int port, const InterfaceC
 
 Status IbverbsEngine::install_port_flows() {
   for (const auto& intf : cfg_.ifs_) {
-    if (intf.rx_.queues_.empty()) {
+    if (intf.rx_.queues_.empty() && intf.rx_.flows_.empty()) {
       continue;
     }
     const int port = intf.port_id_;
@@ -3114,7 +3128,10 @@ Status IbverbsEngine::install_port_flows() {
       }
     }
     if (ctx == nullptr) {
-      continue;
+      ctx = open_device_for_interface(intf);
+      if (ctx == nullptr) {
+        return Status::GENERIC_FAILURE;
+      }
     }
 
     PortSteering* steering = nullptr;
@@ -3161,24 +3178,23 @@ Status IbverbsEngine::install_port_flows() {
                                    rss_destination, prio, tag, desc, nullptr, actions);
     };
 
-    int installed = 0;
+    bool has_queue_flow = false;
     int prio = 0;
     for (const auto& fl : intf.rx_.flows_) {
       const auto actions = flow_config_actions(fl);
-      const FlowAction queue_action = flow_queue_action(actions);
-      if (queue_action.type_ != FlowType::QUEUE) {
-        continue;
-      }
+      const auto& terminal_action = actions.back();
+      const bool drop = terminal_action.type_ == FlowType::DROP;
       const bool inner = std::any_of(actions.begin(), actions.end(), [](const FlowAction& action) {
         return action.type_ == FlowType::TUNNEL_DECAP;
       });
       struct mlx5dv_dr_action* destination_action = nullptr;
       uint16_t primary_queue = 0;
       RssDestinationPtr rss_destination;
-      if (resolve_rx_destination(port, st, queue_action, inner, &destination_action, &primary_queue,
-                                 &rss_destination) != Status::SUCCESS) {
+      if (resolve_rx_destination(port, st, terminal_action, inner, &destination_action,
+                                 &primary_queue, &rss_destination) != Status::SUCCESS) {
         return Status::GENERIC_FAILURE;
       }
+      const std::string destination = drop ? "drop" : fmt::format("queue {}", primary_queue);
       const FlowMatch& mt = fl.match_;
       // Flex-item match: combine the flex item's UDP destination port (outer)
       // with the parse-graph sample register (misc_parameters_4). Pinning the
@@ -3223,10 +3239,10 @@ Status IbverbsEngine::install_port_flows() {
           return status;
         }
         DAQIRI_LOG_INFO(
-            "Flow '{}' (flex item {}) -> queue {} (port {}): udp_dst={} sample==0x{:x}/0x{:x}",
-            fl.name_, fid, primary_queue, port, fcfg->udp_dst_port_, mt.flex_item_match_.val_,
+            "Flow '{}' (flex item {}) -> {} (port {}): udp_dst={} sample==0x{:x}/0x{:x}", fl.name_,
+            fid, destination, port, fcfg->udp_dst_port_, mt.flex_item_match_.val_,
             mt.flex_item_match_.mask_);
-        installed++;
+        has_queue_flow |= !drop;
         continue;
       }
 
@@ -3251,10 +3267,10 @@ Status IbverbsEngine::install_port_flows() {
           return status;
         }
         DAQIRI_LOG_INFO(
-            "Flow '{}' (eCPRI) -> queue {} (port {}): msg_type={}(matched={}) id={}(matched={})",
-            fl.name_, primary_queue, port, mt.ecpri_match_.msg_type_,
-            mt.ecpri_match_.match_msg_type_, mt.ecpri_match_.id_, mt.ecpri_match_.match_id_);
-        installed++;
+            "Flow '{}' (eCPRI) -> {} (port {}): msg_type={}(matched={}) id={}(matched={})",
+            fl.name_, destination, port, mt.ecpri_match_.msg_type_, mt.ecpri_match_.match_msg_type_,
+            mt.ecpri_match_.id_, mt.ecpri_match_.match_id_);
+        has_queue_flow |= !drop;
         continue;
       }
 
@@ -3366,18 +3382,18 @@ Status IbverbsEngine::install_port_flows() {
           status != Status::SUCCESS) {
         return status;
       }
-      DAQIRI_LOG_INFO("Flow '{}' -> queue {} (port {}): udp_src={} udp_dst={} ipv4_len={}",
-                      fl.name_, primary_queue, port, mt.udp_src_, mt.udp_dst_, mt.ipv4_len_);
-      installed++;
+      DAQIRI_LOG_INFO("Flow '{}' -> {} (port {}): udp_src={} udp_dst={} ipv4_len={}", fl.name_,
+                      destination, port, mt.udp_src_, mt.udp_dst_, mt.ipv4_len_);
+      has_queue_flow |= !drop;
     }
 
-    if (installed == 0 && intf.rx_.flow_isolation_) {
+    if (intf.rx_.flows_.empty() && intf.rx_.flow_isolation_) {
       DAQIRI_LOG_INFO(
           "No static RX flows on isolated ibverbs port {}; dynamic flows may be added "
           "after initialization",
           port);
-    } else if (installed == 0) {
-      // No per-flow rules: catch-all (criteria_enable = 0) -> first queue.
+    } else if (!has_queue_flow && !intf.rx_.flow_isolation_ && !by_id.empty()) {
+      // A drop-only ruleset still lets unmatched traffic reach the default queue.
       DrMatchBuf mask{}, val{};
       mask.match_sz = sizeof(mask.buf);
       val.match_sz = sizeof(val.buf);
@@ -4208,10 +4224,8 @@ Status IbverbsEngine::setup_rx_queue(IbvRxQueue& q, const InterfaceConfig& intf,
   // Per-queue flow id: if a configured flow steers to this queue, report its id
   // for packets received here (see get_packet_flow_id).
   for (const auto& fl : intf.rx_.flows_) {
-    const FlowAction queue_action = flow_queue_action(flow_config_actions(fl));
-    const auto queue_ids = flow_queue_ids(queue_action);
-    if (queue_action.type_ == FlowType::QUEUE &&
-        std::find(queue_ids.begin(), queue_ids.end(), q.queue_id) != queue_ids.end()) {
+    const auto queue_ids = flow_queue_ids(flow_config_actions(fl).back());
+    if (std::find(queue_ids.begin(), queue_ids.end(), q.queue_id) != queue_ids.end()) {
       q.flow_id = fl.id_;
       break;
     }
@@ -5261,7 +5275,10 @@ Status IbverbsEngine::init_reorder(IbvRxQueue& q, const InterfaceConfig& intf,
   // flow id -> queue, to find which reorder configs belong to this queue.
   std::unordered_map<FlowId, uint16_t> flow_to_queue;
   for (const auto& fl : intf.rx_.flows_) {
-    flow_to_queue[fl.id_] = flow_queue_ids(flow_queue_action(flow_config_actions(fl))).front();
+    const auto ids = flow_queue_ids(flow_config_actions(fl).back());
+    if (!ids.empty()) {
+      flow_to_queue[fl.id_] = ids.front();
+    }
   }
 
   auto st = std::make_unique<IbvReorderState>();
@@ -6676,7 +6693,7 @@ bool IbverbsEngine::rx_queue_has_flow_dependency(int port, int queue_id) const {
     return false;
   }
   for (const auto& flow : cfg_.ifs_[port].rx_.flows_) {
-    const auto ids = flow_queue_ids(flow_queue_action(flow_config_actions(flow)));
+    const auto ids = flow_queue_ids(flow_config_actions(flow).back());
     if (std::find(ids.begin(), ids.end(), static_cast<uint16_t>(queue_id)) != ids.end()) {
       return true;
     }
@@ -7497,21 +7514,10 @@ bool IbverbsEngine::validate_config() const {
                          intf.name_, flow.id_);
         return false;
       }
-      FlowAction queue_action = flow.action_;
-      if (!flow.actions_.empty()) {
-        auto action = std::find_if(
-            flow.actions_.begin(), flow.actions_.end(),
-            [](const FlowAction& candidate) { return candidate.type_ == FlowType::QUEUE; });
-        if (action != flow.actions_.end()) {
-          queue_action = *action;
-        }
+      const auto ids = flow_queue_ids(flow_config_actions(flow).back());
+      if (!ids.empty()) {
+        flow_queues.emplace(flow.id_, ids.front());
       }
-      if (queue_action.type_ != FlowType::QUEUE || queues.find(queue_action.id_) == queues.end()) {
-        DAQIRI_LOG_ERROR("RX flow '{}' targets unknown queue {} on interface '{}'", flow.name_,
-                         queue_action.id_, intf.name_);
-        return false;
-      }
-      flow_queues.emplace(flow.id_, queue_action.id_);
     }
 
     std::unordered_map<uint16_t, std::string> queue_reorder_engine;
@@ -8001,10 +8007,8 @@ void IbverbsEngine::shutdown() {
         verbs_->dv_dr_action_destroy(a);
       }
     }
-    for (auto* a : st.drop_actions) {
-      if (a) {
-        verbs_->dv_dr_action_destroy(a);
-      }
+    if (st.drop_action != nullptr) {
+      verbs_->dv_dr_action_destroy(st.drop_action);
     }
     for (auto* m : st.matchers) {
       if (m) {

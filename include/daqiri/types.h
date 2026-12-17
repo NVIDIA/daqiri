@@ -770,6 +770,7 @@ enum class FlowType {
   VLAN_POP,
   TUNNEL_ENCAP,
   TUNNEL_DECAP,
+  DROP,
 };
 
 inline FlowType flow_type_from_string(const std::string& str) {
@@ -778,6 +779,9 @@ inline FlowType flow_type_from_string(const std::string& str) {
   if (str == "vlan_pop") { return FlowType::VLAN_POP; }
   if (str == "tunnel_encap") { return FlowType::TUNNEL_ENCAP; }
   if (str == "tunnel_decap") { return FlowType::TUNNEL_DECAP; }
+  if (str == "drop") {
+    return FlowType::DROP;
+  }
   throw std::invalid_argument("Unknown flow action type '" + str + "'");
 }
 
@@ -793,6 +797,8 @@ inline std::string flow_type_to_string(FlowType type) {
       return "tunnel_encap";
     case FlowType::TUNNEL_DECAP:
       return "tunnel_decap";
+    case FlowType::DROP:
+      return "drop";
   }
   return "unknown";
 }
@@ -986,6 +992,9 @@ inline FlowAction flow_queue_action(const std::vector<FlowAction>& actions) {
 }
 
 inline std::vector<uint16_t> flow_queue_ids(const FlowAction& action) {
+  if (action.type_ != FlowType::QUEUE) {
+    return {};
+  }
   if (!action.ids_.empty()) {
     return action.ids_;
   }

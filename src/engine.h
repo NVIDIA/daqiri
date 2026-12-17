@@ -42,6 +42,8 @@ TxTimestampId next_tx_timestamp_id();
 // Apply the common semantic checks used before engine initialization. This path
 // does not allocate packet memory, initialize an engine, or access a NIC.
 bool validate_network_config(const NetworkConfig& config);
+bool validate_rx_flow_actions(const std::vector<FlowAction>& actions, const FlowMatch& match,
+                              const std::string& flow_name);
 bool validate_queue_memory_regions(const NetworkConfig& config, const CommonQueueConfig& queue,
                                    bool rx);
 
