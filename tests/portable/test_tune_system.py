@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import logging
 import subprocess
+from types import SimpleNamespace
 
 import pytest
 
@@ -126,8 +127,9 @@ def test_cmdline_compares_grub_defaults_and_dropins_with_running_kernel(
 
 
 def test_cpu_isolation_plan_preserves_saved_masks_and_ignores_unrelated_args(
-    cpu_tuning_files, tmp_path, capsys,
+    monkeypatch, cpu_tuning_files, tmp_path, capsys,
 ):
+    monkeypatch.setattr(tune_system.os, "uname", lambda: SimpleNamespace(release="5.18.0"))
     entry = tmp_path / "linux.conf"
     entry.write_text(
         "title Linux\nlinux /vmlinuz\n"
@@ -142,6 +144,40 @@ def test_cpu_isolation_plan_preserves_saved_masks_and_ignores_unrelated_args(
             "rcu_nocbs=4-5,7 irqaffinity=0-2") in output
     assert "iommu=pt" not in output
     assert entry.read_text() == original
+
+
+def test_cpu_isolation_plan_refuses_distinct_masks_on_linux_515(
+    monkeypatch, cpu_tuning_files, tmp_path, capsys,
+):
+    monkeypatch.setattr(tune_system.os, "uname", lambda: SimpleNamespace(release="5.15.0-ubuntu"))
+    saved = tmp_path / "kernel-cmdline"
+    saved.write_text("isolcpus=domain,6 nohz_full=6 irqaffinity=0-3,7\n")
+
+    with pytest.raises(ValueError, match="Cannot preserve distinct.*Linux 5.15"):
+        tune_system.plan_cpu_isolation("4-5")
+    assert "isolcpus=" not in capsys.readouterr().out
+
+    assert tune_system.plan_cpu_isolation("4-6")
+    assert "isolcpus=domain,managed_irq,4-6 nohz_full=4-6" in capsys.readouterr().out
+
+
+def test_cpu_isolation_plan_needs_resolved_boot_source(cpu_tuning_files, tmp_path, capsys):
+    grub = tmp_path / "grub"
+    grub.write_text('GRUB_CMDLINE_LINUX="isolcpus=domain,6 nohz_full=6 irqaffinity=0-3"\n')
+    dropins = grub.with_suffix(".d")
+    dropins.mkdir()
+    (dropins / "unresolved.cfg").write_text(
+        'GRUB_CMDLINE_LINUX="$GRUB_CMDLINE_LINUX $TUNING"\n'
+    )
+
+    with pytest.raises(ValueError, match="Select a resolved boot entry with --boot-config"):
+        tune_system.plan_cpu_isolation("4-5")
+    assert "isolcpus=" not in capsys.readouterr().out
+
+    entry = tmp_path / "literal.conf"
+    entry.write_text("options isolcpus=domain,6 nohz_full=6 irqaffinity=0-3\n")
+    assert tune_system.plan_cpu_isolation("4-6", entry)
+    assert "irqaffinity=0-3" in capsys.readouterr().out
 
 
 def test_cpu_isolation_plan_reports_when_saved_settings_only_need_activation(
@@ -160,7 +196,7 @@ def test_cpu_isolation_plan_reports_when_saved_settings_only_need_activation(
 
 @pytest.mark.parametrize(("answer", "expected"), [("", "2-5"), ("yes", "2-3")])
 def test_nic_irq_affinity_previews_and_verifies_an_approved_move(
-    monkeypatch, tmp_path, cpu_tuning_files, caplog, answer, expected,
+    monkeypatch, tmp_path, cpu_tuning_files, caplog, capsys, answer, expected,
 ):
     devices = tmp_path / "devices"
     monkeypatch.setattr(tune_system, "PCI_SYSFS_DEVICES", str(devices))
@@ -176,6 +212,12 @@ def test_nic_irq_affinity_previews_and_verifies_an_approved_move(
     path.parent.mkdir(parents=True)
     path.write_text("2-5\n")
     path.with_name("effective_affinity_list").symlink_to(path)
+    vector.with_name("61").touch()
+    managed = proc_irq / "61" / "smp_affinity_list"
+    managed.parent.mkdir()
+    managed.write_text("4\n")
+    managed.with_name("effective_affinity_list").symlink_to(managed)
+    managed.chmod(0o444)
 
     assert tune_system.check_irq_affinity()
     assert "IRQ 60: effective affinity includes polling CPUs 4-5" in caplog.text
@@ -183,6 +225,11 @@ def test_nic_irq_affinity_previews_and_verifies_an_approved_move(
     assert tune_system.set_irq_affinity([nic.name], "4-5")
     assert len(prompts) == 1
     assert path.read_text().strip() == expected
+    assert managed.read_text().strip() == "4"
+    assert "IRQ 61: affinity is read-only" in caplog.text
+    preview = capsys.readouterr().out
+    assert "IRQ 60" in preview
+    assert "IRQ 61" not in preview
 
 
 @pytest.mark.parametrize(("answer", "expected"), [("", "powersave"), ("yes", "performance")])
@@ -204,7 +251,7 @@ def test_set_cpu_governor_confirms_once_for_shared_policy(monkeypatch, tmp_path,
     assert len(prompts) == 1
 
 
-@pytest.mark.parametrize(("answer", "expected"), [("n", "1"), ("y", "256")])
+@pytest.mark.parametrize(("answer", "expected"), [("n", "1"), ("y", "256"), (None, "256")])
 def test_set_hugepages_prompts_for_size_count_and_confirmation(
     monkeypatch, tmp_path, answer, expected
 ):
@@ -218,15 +265,28 @@ def test_set_hugepages_prompts_for_size_count_and_confirmation(
         path.parent.mkdir()
         path.write_text(f"{count}\n")
 
-    prompts = answer_prompts(monkeypatch, "4096", "2048", "0", "256", answer)
-    assert tune_system.tune_system("hugepages") == 0
+    if answer is None:
+        monkeypatch.setattr(tune_system.os, "geteuid", lambda: 0)
+        monkeypatch.setattr(tune_system.sys.stdin, "isatty", lambda: False)
+        monkeypatch.setattr(tune_system.sys, "argv", [
+            "tune_system.py", "--set", "hugepages", "--yes",
+            "--hugepage-size-kib", "2048", "--hugepage-count", "256",
+        ])
+        prompts = answer_prompts(monkeypatch)
+        assert tune_system.main() == 0
+        assert tune_system.main() == 0
+        assert prompts == []
+    else:
+        prompts = answer_prompts(monkeypatch, "4096", "2048", "0", "256", answer)
+        assert tune_system.tune_system("hugepages") == 0
+        assert len(prompts) == 5
     assert small.read_text().strip() == expected
     assert large.read_text().strip() == "0"
-    assert len(prompts) == 5
-    assert tune_system.check_hugepages() is (answer == "y")
+    assert tune_system.check_hugepages() is (expected == "256")
 
 
-def test_set_mtu_configures_only_the_approved_interface(monkeypatch):
+@pytest.mark.parametrize("unattended", [False, True])
+def test_set_mtu_configures_only_the_approved_interface(monkeypatch, unattended):
     monkeypatch.setattr(tune_system, "get_nic_info", lambda: [
         ("eth0", "0000:01:00.0"),
         ("eth1", "0000:01:00.1"),
@@ -238,15 +298,23 @@ def test_set_mtu_configures_only_the_approved_interface(monkeypatch):
         if args[:3] == ("ip", "-j", "-d"):
             return '[{"min_mtu": 68, "max_mtu": 8000}]'
         assert args[:4] == ("ip", "link", "set", "dev")
-        assert args[4] == "eth1"
         mtus[args[4]] = int(args[-1])
 
     monkeypatch.setattr(tune_system, "tuning_command", command)
-    prompts = answer_prompts(monkeypatch, "", "n", "9000", "7500", "yes")
-    assert tune_system.tune_system("mtu") == 0
-    assert mtus == {"eth0": 1500, "eth1": 7500}
-    assert "8000" in prompts[0]
-    assert len(prompts) == 5
+    if unattended:
+        monkeypatch.setattr(tune_system.os, "geteuid", lambda: 0)
+        monkeypatch.setattr(tune_system.sys.stdin, "isatty", lambda: False)
+        monkeypatch.setattr(tune_system.sys, "argv", ["tune_system.py", "--set", "mtu", "--yes", "--mtu", "7500"])
+        prompts = answer_prompts(monkeypatch)
+        assert tune_system.main() == 0
+        assert prompts == []
+        assert mtus == {"eth0": 7500, "eth1": 7500}
+    else:
+        prompts = answer_prompts(monkeypatch, "", "n", "9000", "7500", "yes")
+        assert tune_system.tune_system("mtu") == 0
+        assert mtus == {"eth0": 1500, "eth1": 7500}
+        assert "8000" in prompts[0]
+        assert len(prompts) == 5
 
 
 def test_set_pause_checks_configured_values_and_verifies_after_write(monkeypatch, caplog):
@@ -482,6 +550,56 @@ def test_set_refuses_noninteractive_confirmation(monkeypatch):
     monkeypatch.setattr(tune_system, "tune_system", lambda _: pytest.fail("set called without a TTY"))
     with pytest.raises(SystemExit, match="interactive terminal"):
         tune_system.main()
+
+
+@pytest.mark.parametrize("discovery", ["nic", "empty", "missing", "error"])
+def test_unattended_mrrs_distinguishes_empty_and_failed_discovery(monkeypatch, discovery):
+    monkeypatch.setattr(tune_system.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(tune_system.sys.stdin, "isatty", lambda: False)
+    monkeypatch.setattr(tune_system.sys, "argv", ["tune_system.py", "--set", "mrrs", "--yes"])
+    monkeypatch.setattr(tune_system, "get_nic_info", tune_system.get_nic_info.__wrapped__)
+    answer_prompts(monkeypatch)
+
+    def discover(args, **kwargs):
+        assert args == ["ibdev2netdev", "-v"]
+        if discovery == "missing":
+            raise FileNotFoundError("ibdev2netdev")
+        if discovery == "error":
+            raise subprocess.CalledProcessError(1, args, stderr="discovery failed")
+        output = "0000:01:00.0 mlx5_0 port 1 ==> eth0 (Up)\n" if discovery == "nic" else ""
+        return subprocess.CompletedProcess(args, 0, stdout=output)
+
+    register = "2833"
+
+    def command(*args):
+        nonlocal register
+        assert args[:3] == ("setpci", "-s", "0000:01:00.0")
+        if args[-1] == "CAP_EXP+8.w":
+            return register
+        assert args[-1] == "CAP_EXP+8.w=5000:7000"
+        register = "5833"
+
+    monkeypatch.setattr(tune_system.subprocess, "run", discover)
+    monkeypatch.setattr(tune_system, "tuning_command", command)
+    assert tune_system.main() == (1 if discovery in ("error", "missing") else 0)
+    assert register == ("5833" if discovery == "nic" else "2833")
+
+
+@pytest.mark.parametrize(
+    ("setting", "error"),
+    [
+        ("hugepages", "--hugepage-size-kib and --hugepage-count"),
+        ("mtu", "requires --mtu"),
+        ("irq-affinity", "requires --cpus"),
+    ],
+)
+def test_unattended_set_requires_configuration(monkeypatch, capsys, setting, error):
+    monkeypatch.setattr(tune_system.sys, "argv", ["tune_system.py", "--set", setting, "--yes"])
+
+    with pytest.raises(SystemExit) as exc:
+        tune_system.main()
+    assert exc.value.code == 2
+    assert error in capsys.readouterr().err
 
 
 def test_set_stops_at_eof_during_confirmation(monkeypatch):

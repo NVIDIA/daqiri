@@ -25,6 +25,7 @@ import os
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import textwrap
@@ -189,7 +190,7 @@ def parse_args():
         choices=["all", "cpu-freq", "mrrs", "hugepages", "gpu-clocks", "mtu", "pause", "mlxconfig",
                  "irq-affinity"],
         help=(
-            "Apply fixes as root in an interactive terminal. Each change requires approval.\n"
+            "Apply fixes as root. Review changes interactively or approve them with --yes.\n"
             "  all        - Review runtime fixes\n"
             "  cpu-freq   - Set supported CPU policies to the performance governor\n"
             "  mrrs       - Set NVIDIA NIC MRRS to 4096 bytes\n"
@@ -204,6 +205,18 @@ def parse_args():
     group.add_argument(
         "--plan", choices=["cpu-isolation"], help="Print kernel boot arguments for the selected polling CPUs.",
     )
+    parser.add_argument(
+        "--yes", action="store_true", help="Approve all proposed changes for the selected --set operation.",
+    )
+    parser.add_argument(
+        "--hugepage-size-kib", type=int, metavar="KIB",
+        help="Hugepage size in KiB for --set hugepages or --set all.",
+    )
+    parser.add_argument(
+        "--hugepage-count", type=int, metavar="COUNT",
+        help="Minimum total pages to allocate for the selected hugepage size.",
+    )
+    parser.add_argument("--mtu", type=int, metavar="BYTES", help="Target MTU for --set mtu or --set all.")
     parser.add_argument(
         "--cpus", metavar="LIST",
         help="Polling CPU list (e.g. 8-11,16) for --plan cpu-isolation or IRQ affinity operations.",
@@ -231,6 +244,25 @@ def parse_args():
         sys.exit(1)
 
     args = parser.parse_args()
+    if args.yes and args.set is None:
+        parser.error("--yes requires --set")
+    if args.hugepage_size_kib is not None or args.hugepage_count is not None:
+        if args.set not in ("hugepages", "all"):
+            parser.error("--hugepage-size-kib and --hugepage-count require --set hugepages or --set all")
+        if any(value is not None and value <= 0 for value in (args.hugepage_size_kib, args.hugepage_count)):
+            parser.error("hugepage size and count must be positive")
+    if args.mtu is not None:
+        if args.set not in ("mtu", "all"):
+            parser.error("--mtu requires --set mtu or --set all")
+        if args.mtu <= STANDARD_MTU_LIMIT:
+            parser.error(f"--mtu must be greater than {STANDARD_MTU_LIMIT}")
+    if args.yes:
+        if args.set in ("hugepages", "all") and (args.hugepage_size_kib is None or args.hugepage_count is None):
+            parser.error("--yes with --set hugepages or --set all requires --hugepage-size-kib and --hugepage-count")
+        if args.set in ("mtu", "all") and args.mtu is None:
+            parser.error("--yes with --set mtu or --set all requires --mtu")
+        if args.set == "irq-affinity" and args.cpus is None:
+            parser.error("--yes with --set irq-affinity requires --cpus")
     if args.pci:
         if not {"mlxconfig", "irq-affinity"}.intersection((args.check, args.set)):
             parser.error("--pci requires an mlxconfig or IRQ affinity operation")
@@ -370,8 +402,7 @@ def get_nic_info():
     ibdev2netdev once and only emits the "ibdev2netdev not found" warning once
     per run.
 
-    Returns:
-        List[Tuple[str, str]]: A list of tuples containing the IF name and PCIe address
+    Returns a list of (interface name, PCI address) pairs, or None if discovery failed.
     """
     try:
         # Run ibdev2netdev -v to get detailed information about Mellanox devices
@@ -393,13 +424,13 @@ def get_nic_info():
             "The ibdev2netdev command is not found (ships in mlnx-tools, from the NVIDIA "
             "DOCA-Host APT repository). Skipping NIC-dependent checks (mrrs, mps, mtu, pause)."
         )
-        return []
+        return None
     except subprocess.CalledProcessError as e:
-        logging.error(f"Error while executing ibdev2netdev: {e}")
-        return []
-    except Exception as e:
-        logging.error(f"Unexpected error while running ibdev2netdev: {e}")
-        return []
+        logging.error(f"Error while executing ibdev2netdev: {(e.stderr or '').strip() or e}")
+        return None
+    except (OSError, ValueError) as e:
+        logging.error(f"Could not read NIC discovery results: {e}")
+        return None
 
 
 def parse_cpu_list(value, maximum=None):
@@ -505,6 +536,8 @@ def check_mrrs():
     """
     try:
         nic_info = get_nic_info()
+        if nic_info is None:
+            return
         for intf in nic_info:
             name = intf[0]
             pci_address = intf[1]
@@ -533,6 +566,8 @@ def check_max_payload_size():
     """
     try:
         nic_info = get_nic_info()
+        if nic_info is None:
+            return
         for intf in nic_info:
             name = intf[0]
             pci_address = intf[1]
@@ -2147,7 +2182,7 @@ def read_boot_config(path):
     return str(path), parse_boot_options(options)
 
 
-def saved_boot_options(path):
+def saved_boot_options(path, *, strict=False):
     if path is not None:
         label, options = read_boot_config(path)
         return {label: options}
@@ -2155,11 +2190,15 @@ def saved_boot_options(path):
     for candidate in (GRUB_DEFAULTS, KERNEL_INSTALL_CMDLINE):
         try:
             label, options = read_boot_config(candidate)
-        except FileNotFoundError as e:
-            if e.filename == os.fspath(candidate):
-                continue
-            logging.warning(f"Could not read saved boot settings: {e}")
         except (OSError, ValueError) as e:
+            if (isinstance(e, FileNotFoundError) and e.filename == os.fspath(candidate)
+                    and not candidate.is_symlink()):
+                continue
+            if strict:
+                raise ValueError(
+                    f"Could not read saved boot settings from {candidate}: {e}. "
+                    "Select a resolved boot entry with --boot-config."
+                ) from e
             logging.warning(f"Could not read saved boot settings: {e}")
         else:
             sources[label] = options
@@ -2304,7 +2343,7 @@ def cpu_isolation_masks(options, maximum):
 def plan_cpu_isolation(value, boot_config=None):
     online, maximum = cpu_limits()
     current = read_cpu_boot_options()
-    sources = saved_boot_options(boot_config)
+    sources = saved_boot_options(boot_config, strict=True)
     if len(sources) > 1:
         raise ValueError("Select the saved boot source to use with --boot-config.")
     source, options = next(iter(sources.items()), ("running kernel", current))
@@ -2316,27 +2355,41 @@ def plan_cpu_isolation(value, boot_config=None):
     if 0 in polling:
         raise ValueError("Keep CPU 0 on housekeeping duties for the proposed full-dynticks configuration.")
     protected = reserved | polling
+    planned_domain = domain | polling
+    planned_managed = managed | polling
+    planned_tickless = tickless | polling
+    release = os.uname().release
+    version = re.match(r"^(\d+)\.(\d+)", release)
+    # Linux 5.18 introduced per-type housekeeping masks. Older kernels require
+    # every isolcpus and nohz_full argument to use the same CPU mask.
+    split_masks = version is not None and tuple(map(int, version.groups())) >= (5, 18)
+    if not split_masks and not (planned_domain == planned_managed == planned_tickless):
+        raise ValueError(
+            f"Cannot preserve distinct scheduler, managed IRQ, and tickless CPUs on Linux {release}. "
+            "Choose a shared online CPU list that includes all the saved isolation CPUs "
+            "and leaves at least one housekeeping CPU."
+        )
     if sources and polling <= domain & managed & tickless and irq & online and not irq & protected:
         print(f"{source} already covers CPUs {format_cpu_list(polling)} with isolation, RCU offload, and IRQ separation.")
         active_domain, active_managed, active_tickless, _, active_irq = cpu_isolation_masks(current, maximum)
         if not (polling <= active_domain & active_managed & active_tickless
-                and active_irq & online and not active_irq & protected):
+                and active_irq & online and not active_irq & protected
+                and (split_masks or active_domain == active_managed == active_tickless)):
             print("The running kernel differs. Verify the boot entry, regenerate it if required, and reboot.")
         return True
 
     housekeeping = (irq or online) - protected
     if not housekeeping & online:
         raise ValueError("The selected polling CPUs and saved settings leave no online IRQ CPU. Review irqaffinity.")
-    domain |= polling
-    managed |= polling
-    if domain == managed:
-        isolate = f"isolcpus=domain,managed_irq,{format_cpu_list(domain)}"
+    if planned_domain == planned_managed:
+        isolate = f"isolcpus=domain,managed_irq,{format_cpu_list(planned_domain)}"
     else:
-        isolate = f"isolcpus=domain,{format_cpu_list(domain)} isolcpus=managed_irq,{format_cpu_list(managed)}"
+        isolate = (f"isolcpus=domain,{format_cpu_list(planned_domain)} "
+                   f"isolcpus=managed_irq,{format_cpu_list(planned_managed)}")
     print(
         f"Plan based on {source}. Polling CPUs {format_cpu_list(polling)}. "
         f"Default IRQ CPUs {format_cpu_list(housekeeping)}.\n"
-        f"{isolate} nohz_full={format_cpu_list(tickless | polling)} "
+        f"{isolate} nohz_full={format_cpu_list(planned_tickless)} "
         f"rcu_nocbs={format_cpu_list(rcu | polling)} irqaffinity={format_cpu_list(housekeeping)}\n"
         "Replace the corresponding arguments in your bootloader configuration, then reboot and run "
         f"--check cmdline and --check irq-affinity. See {SYSTEM_TUNING_GUIDE}#step-5-isolate-cpu-cores"
@@ -2354,6 +2407,8 @@ def check_mtu_size():
     """
     try:
         nic_info = get_nic_info()
+        if nic_info is None:
+            return
         for intf in nic_info:
             iface = intf[0]
 
@@ -2409,6 +2464,8 @@ def check_pause_frames():
     """
     try:
         nic_info = get_nic_info()
+        if nic_info is None:
+            return
         for intf in nic_info:
             iface = intf[0]
 
@@ -2488,6 +2545,11 @@ def confirm_change(description, prompt="Apply this runtime change?"):
     return input(f"{prompt} [y/N] ").strip().lower() in ("y", "yes")
 
 
+def approve_unattended(description, prompt=None):
+    logging.info(f"Approved with --yes. {description}")
+    return True
+
+
 def prompt_integer(description, default, is_valid, requirements):
     while True:
         answer = input(f"{description} [{default}, or 'skip']: ").strip()
@@ -2529,7 +2591,7 @@ def run_tuning_action(label, action, *args):
         return False
 
 
-def set_cpu_governor():
+def set_cpu_governor(confirm=confirm_change):
     policies = {}
     for cpu in get_online_cpus():
         path = cpu_governor_path(cpu).resolve()
@@ -2560,7 +2622,7 @@ def set_cpu_governor():
     counts = Counter(changes.values())
     governors = ", ".join(f"{count} {name}" for name, count in sorted(counts.items()))
     affected = sum(len(policies[path]) for path in changes)
-    if not confirm_change(
+    if not confirm(
         f"Set the CPU governor to performance for {affected} online CPUs "
         f"({len(changes)} policies currently using {governors}). This can increase power usage."
     ):
@@ -2577,11 +2639,12 @@ def set_cpu_governor():
     return success
 
 
-def set_hugepages(only_if_below_target=False):
+def set_hugepages(only_if_below_target=False, *, size=None, count=None, confirm=confirm_change):
     pools = read_hugepage_pools()
     if not pools:
         raise ValueError("No hugepage pools found.")
-    if only_if_below_target and sum(size * count for size, count in pools.items()) >= MIN_HUGEPAGE_KIB:
+    if (only_if_below_target and size is None and count is None
+            and sum(page_size * pages for page_size, pages in pools.items()) >= MIN_HUGEPAGE_KIB):
         logging.info("Hugepages: allocation meets the tuning target.")
         return True
 
@@ -2592,47 +2655,56 @@ def set_hugepages(only_if_below_target=False):
     if default_size not in pools:
         default_size = min(pools)
 
-    print("Supported hugepage sizes and current allocations:")
-    for size, count in sorted(pools.items()):
-        print(f"  {size} KiB: {count} pages")
-    size = prompt_integer("Hugepage size in KiB", default_size, lambda value: value in pools, "a listed size")
     if size is None:
-        return True
+        print("Supported hugepage sizes and current allocations:")
+        for page_size, pages in sorted(pools.items()):
+            print(f"  {page_size} KiB: {pages} pages")
+        size = prompt_integer("Hugepage size in KiB", default_size, lambda value: value in pools, "a listed size")
+        if size is None:
+            return True
+    elif size not in pools:
+        raise ValueError(f"No {size} KiB hugepage pool found.")
 
     current = pools[size]
     maximum = int(meminfo.get("MemTotal", 0)) // size
-    if current >= maximum:
-        raise ValueError(f"Cannot increase the {size} KiB pool within the system's reported RAM.")
-    recommended = (MIN_HUGEPAGE_KIB + size - 1) // size
-    target = prompt_integer(
-        f"Total number of {size} KiB hugepages",
-        min(maximum, max(current + 1, recommended)),
-        lambda value: current < value <= maximum,
-        f"a total from {current + 1} to {maximum}",
-    )
-    if target is None:
+    if count is None:
+        if current >= maximum:
+            raise ValueError(f"Cannot increase the {size} KiB pool within the system's reported RAM.")
+        recommended = (MIN_HUGEPAGE_KIB + size - 1) // size
+        count = prompt_integer(
+            f"Total number of {size} KiB hugepages",
+            min(maximum, max(current + 1, recommended)),
+            lambda value: current < value <= maximum,
+            f"a total from {current + 1} to {maximum}",
+        )
+        if count is None:
+            return True
+    elif count > maximum:
+        raise ValueError(f"{count} hugepages of {size} KiB exceed the system's reported RAM.")
+    elif current >= count:
+        logging.info(f"Hugepages: the {size} KiB pool already has {current} pages.")
         return True
 
-    additional_mib = (target - current) * size / 1024
-    if not confirm_change(
-        f"Increase the {size} KiB hugepage pool from {current} to {target} pages "
+    additional_mib = (count - current) * size / 1024
+    if not confirm(
+        f"Increase the {size} KiB hugepage pool from {current} to {count} pages "
         f"({additional_mib:g} MiB of additional reserved RAM)."
     ):
         return True
     path = hugepage_count_path(size)
     return write_and_verify(
         f"Hugepage count ({size} KiB)", lambda: int(path.read_text()),
-        lambda value: path.write_text(f"{value}\n"), current, target,
+        lambda value: path.write_text(f"{value}\n"), current, count,
     )
 
 
-def set_nic_mrrs(name, pci_address):
+def set_nic_mrrs(name, pci_address, *, confirm=confirm_change):
     current = read_mrrs(pci_address)
     label = f"MRRS for {name}/{pci_address}"
     if current == 4096:
         logging.info(f"{label}: already set to 4096 bytes.")
         return True
-    if not confirm_change(f"Set {label} from {current} to 4096 bytes."):
+    if not confirm(f"Set {label} from {current} to 4096 bytes."):
         return True
     # Mask the write to preserve unrelated fields in the Device Control register.
     register = f"{PCIE_DEVICE_CONTROL_REGISTER}={PCIE_MRRS_4096:04x}:{PCIE_MRRS_MASK:04x}"
@@ -2642,10 +2714,10 @@ def set_nic_mrrs(name, pci_address):
     )
 
 
-def set_interface_mtu(iface, pci_address):
+def set_interface_mtu(iface, pci_address, *, target=None, confirm=confirm_change):
     current = read_mtu(iface)
     label = f"MTU for {iface}/{pci_address}"
-    if current > STANDARD_MTU_LIMIT:
+    if current == target or (target is None and current > STANDARD_MTU_LIMIT):
         logging.info(f"{label}: already set to {current} bytes.")
         return True
 
@@ -2654,17 +2726,20 @@ def set_interface_mtu(iface, pci_address):
     # Older iproute2 versions may omit the reported limit. Use the documented
     # jumbo-frame target in that case and let the kernel validate the write.
     maximum = link.get("max_mtu") or 9000
-    if maximum < minimum:
+    if maximum < minimum and target is None:
         logging.info(f"{label}: jumbo MTUs are unsupported (maximum {maximum} bytes).")
         return True
 
-    target = prompt_integer(
-        f"{label} in bytes (currently {current}, choose {minimum}–{maximum})",
-        min(maximum, max(minimum, 9000)),
-        lambda value: minimum <= value <= maximum,
-        f"an MTU from {minimum} to {maximum} bytes",
-    )
-    if target is None or not confirm_change(
+    if target is None:
+        target = prompt_integer(
+            f"{label} in bytes (currently {current}, choose {minimum}–{maximum})",
+            min(maximum, max(minimum, 9000)),
+            lambda value: minimum <= value <= maximum,
+            f"an MTU from {minimum} to {maximum} bytes",
+        )
+    elif not minimum <= target <= maximum:
+        raise ValueError(f"{label}: cannot set {target} bytes (jumbo MTU range {minimum}–{maximum}).")
+    if target is None or not confirm(
         f"Set {label} from {current} to {target} bytes. "
         f"Verify that the peer and network path support {target} bytes before proceeding."
     ):
@@ -2676,14 +2751,14 @@ def set_interface_mtu(iface, pci_address):
     )
 
 
-def set_interface_pause(iface, pci_address):
+def set_interface_pause(iface, pci_address, *, confirm=confirm_change):
     current = read_pause(iface)
     autoneg, rx, tx = current
     label = f"802.3x pause for {iface}/{pci_address}"
     if rx == tx == "off":
         logging.info(f"{label}: RX and TX are already off.")
         return True
-    if not confirm_change(
+    if not confirm(
         f"Set {label} to off for RX, TX, and pause autonegotiation "
         f"(currently RX {rx}, TX {tx}, pause autonegotiation {autoneg}). "
         "Approve only for a dedicated lossy raw-Ethernet link whose peer can absorb line rate."
@@ -2764,7 +2839,7 @@ def lock_gpu_clock(gpu, label, option, field, target):
     return True
 
 
-def set_gpu_clocks(gpu, label, persistence, sm_max, memory_max):
+def set_gpu_clocks(gpu, label, persistence, sm_max, memory_max, confirm=confirm_change):
     clocks = []
     if sm_max is not None:
         clocks.append(("SM", "lock-gpu-clocks", "gpuClk", sm_max))
@@ -2780,7 +2855,7 @@ def set_gpu_clocks(gpu, label, persistence, sm_max, memory_max):
         " Also enable persistence mode for the current boot to keep the GPU initialized."
         if enable_persistence else ""
     )
-    if not confirm_change(
+    if not confirm(
         f"Request clock locks for {label} ({targets}). This can increase power usage."
         f"{persistence_message}"
     ):
@@ -2799,7 +2874,7 @@ def set_gpu_clocks(gpu, label, persistence, sm_max, memory_max):
     return success
 
 
-def tune_gpu_clocks(optional=False):
+def tune_gpu_clocks(optional=False, *, confirm=confirm_change):
     try:
         rows = query_gpu_fields("uuid,name,persistence_mode,clocks.max.sm,clocks.max.mem")
     except FileNotFoundError:
@@ -2821,15 +2896,18 @@ def tune_gpu_clocks(optional=False):
             continue
         label = f"{name} ({gpu})"
         success &= run_tuning_action(
-            label, set_gpu_clocks, gpu, label, persistence.strip(), gpu_clock_mhz(sm), gpu_clock_mhz(memory)
+            label, set_gpu_clocks, gpu, label, persistence.strip(), gpu_clock_mhz(sm), gpu_clock_mhz(memory), confirm
         )
     return success
 
 
 def tune_nics(action, per_device=False):
+    nic_info = get_nic_info()
+    if nic_info is None:
+        return False
     seen = set()
     success = True
-    for name, address in get_nic_info():
+    for name, address in nic_info:
         # setpci accepts partial addresses and wildcards, so only pass a full
         # BDF. Interface names must be safe to use in sysfs paths and commands.
         if (not PCI_BDF_RE.fullmatch(address) or "/" in name
@@ -2930,7 +3008,7 @@ def move_nic_irq(address, irq, before, target, polling):
     return True
 
 
-def set_irq_affinity(addresses, value):
+def set_irq_affinity(addresses, value, confirm=confirm_change):
     devices = select_nic_devices(addresses)
     if not devices:
         logging.info("No NVIDIA NIC physical functions detected.")
@@ -2956,14 +3034,26 @@ def set_irq_affinity(addresses, value):
                 success = False
                 continue
             if current & polling:
+                path = IRQ_PROCFS / str(irq) / "smp_affinity_list"
+                try:
+                    mode = path.stat().st_mode
+                except OSError as e:
+                    logging.error(f"{address} IRQ {irq}: could not inspect affinity permissions: {e}")
+                    success = False
+                    continue
+                # procfs exposes the owner write bit only on user-settable vectors.
+                # Root can bypass mode checks, so use the bit directly.
+                if not mode & stat.S_IWUSR:
+                    logging.warning(f"{address} IRQ {irq}: affinity is read-only. Use kernel or driver policy.")
+                    continue
                 target = current & housekeeping or housekeeping
                 changes.append((address, irq, current, target))
                 preview.append(f"  {address} IRQ {irq}: {format_cpu_list(current)} to {format_cpu_list(target)}")
 
     if not changes:
-        logging.info("No NVIDIA NIC IRQ affinity masks include the polling CPUs.")
+        logging.info("No writable NVIDIA NIC IRQ affinity masks include the polling CPUs.")
         return success
-    if not confirm_change("\n".join((f"Move NIC IRQs off polling CPUs {format_cpu_list(polling)}.", *preview))):
+    if not confirm("\n".join((f"Move NIC IRQs off polling CPUs {format_cpu_list(polling)}.", *preview))):
         return success
     logging.info(
         "IRQ affinity writes apply at runtime. For persistence, configure boot IRQ isolation and "
@@ -3022,7 +3112,7 @@ def show_mlxconfig(address, settings):
         logging.info(f"{address} {name}: current {current}, next boot {next_boot}{status}.")
 
 
-def stage_mlxconfig(devices):
+def stage_mlxconfig(devices, confirm=confirm_change):
     profiles = (
         ("Real-time NIC clock and TX WAIT WQE", {MLXCONFIG_CLOCK: 1},
          "Use for real-time timestamps or accurate TX scheduling. TX WAIT WQE requires "
@@ -3056,7 +3146,7 @@ def stage_mlxconfig(devices):
             if changes:
                 planned[address] = targets
                 preview.append(f"  {address}: {', '.join(changes)}")
-        if planned and confirm_change(
+        if planned and confirm(
             "\n".join((title, context, "Proposed next-boot settings:", *preview,
                       "Activation requires a firmware reload.")),
             prompt="Stage these persistent firmware changes?",
@@ -3100,7 +3190,7 @@ def inspect_mlxconfig_device(address):
     return settings
 
 
-def review_mlxconfig(addresses=(), apply=False, optional=False):
+def review_mlxconfig(addresses=(), apply=False, optional=False, confirm=confirm_change):
     devices = select_nic_devices(addresses)
     if not devices:
         logging.info("mlxconfig: no NVIDIA NIC physical functions detected.")
@@ -3120,22 +3210,24 @@ def review_mlxconfig(addresses=(), apply=False, optional=False):
         else:
             settings_by_device[address] = settings
     if apply:
-        success &= stage_mlxconfig(settings_by_device)
+        success &= stage_mlxconfig(settings_by_device, confirm)
     return success
 
 
-def tune_system(setting):
+def tune_system(setting, *, hugepage_size=None, hugepage_count=None, mtu=None, confirm=confirm_change):
     logging.info(
         "Runtime tuning changes must be reapplied after reboot. "
         f"See the persistent options in {SYSTEM_TUNING_GUIDE}"
     )
     actions = {
-        "cpu-freq": set_cpu_governor,
-        "mrrs": functools.partial(tune_nics, set_nic_mrrs, per_device=True),
-        "hugepages": functools.partial(set_hugepages, setting == "all"),
-        "gpu-clocks": functools.partial(tune_gpu_clocks, setting == "all"),
-        "mtu": functools.partial(tune_nics, set_interface_mtu),
-        "pause": functools.partial(tune_nics, set_interface_pause),
+        "cpu-freq": functools.partial(set_cpu_governor, confirm),
+        "mrrs": functools.partial(tune_nics, functools.partial(set_nic_mrrs, confirm=confirm), per_device=True),
+        "hugepages": functools.partial(
+            set_hugepages, setting == "all", size=hugepage_size, count=hugepage_count, confirm=confirm,
+        ),
+        "gpu-clocks": functools.partial(tune_gpu_clocks, setting == "all", confirm=confirm),
+        "mtu": functools.partial(tune_nics, functools.partial(set_interface_mtu, target=mtu, confirm=confirm)),
+        "pause": functools.partial(tune_nics, functools.partial(set_interface_pause, confirm=confirm)),
     }
     success = True
     for name in actions if setting == "all" else (setting,):
@@ -3154,14 +3246,18 @@ def main():
     if args.set is not None:
         if os.geteuid() != 0:
             sys.exit("Changing system settings requires root. Please use 'sudo'.")
-        if not sys.stdin.isatty():
-            sys.exit("Changing system settings requires an interactive terminal for confirmation.")
+        if not args.yes and not sys.stdin.isatty():
+            sys.exit("Use an interactive terminal for confirmation or pass --yes to approve unattended changes.")
+        confirm = approve_unattended if args.yes else confirm_change
         try:
             if args.set == "mlxconfig":
-                return 0 if run_tuning_action("mlxconfig", review_mlxconfig, args.pci, True) else 1
+                return 0 if run_tuning_action("mlxconfig", review_mlxconfig, args.pci, True, False, confirm) else 1
             if args.set == "irq-affinity":
-                return 0 if run_tuning_action("IRQ affinity", set_irq_affinity, args.pci, args.cpus) else 1
-            return tune_system(args.set)
+                return 0 if run_tuning_action("IRQ affinity", set_irq_affinity, args.pci, args.cpus, confirm) else 1
+            return tune_system(
+                args.set, hugepage_size=args.hugepage_size_kib, hugepage_count=args.hugepage_count,
+                mtu=args.mtu, confirm=confirm,
+            )
         except (EOFError, KeyboardInterrupt):
             logging.info("Tuning cancelled. Earlier approved changes may already be applied.")
             return 130
