@@ -1,3 +1,8 @@
+---
+hide:
+  - navigation
+---
+
 # Migrate from DPDK to ibverbs
 
 DAQIRI has removed the DPDK engine. The raw Ethernet stream remains available
