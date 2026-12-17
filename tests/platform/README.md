@@ -6,6 +6,66 @@ test logic capability-oriented; dedicated CI/CD jobs select it according to each
 runner's declared platform profile. See the parent [testing guide](../README.md) for
 the marker, preflight, and local-reproduction policy.
 
+## TCP device-memory GPU placement proof
+
+Use a physical cable between the sender and receiver ports. For a same-host
+loopback test, put the sender port in a separate network namespace so TCP uses
+the wire. Use a receiver with Linux Device Memory TCP and ConnectX-7 or newer
+with mlx5. For device-memory placement, use Linux 6.18 and a discrete NVIDIA
+GPU with CUDA device DMA-BUF export. The `receive-host-pinned` mode uses
+CUDA pinned host memory and requires CUDA host-allocation DMA-BUF export.
+Run receiver setup and DMA-BUF binding with `CAP_NET_ADMIN`.
+Use a dedicated test port on the receiver. Record `uname -r`, `nvidia-smi`,
+and the receiver's `ethtool -i`, `-g`, `-k`, `-x`, `-n`, and `-S` output.
+
+1. Enable mlx5 hardware GRO, RX checksum offload, and n-tuple steering on the
+   receiver port. Follow the [kernel Device Memory TCP self-test instructions][devmem-linux]
+   using the `ncdevmem` and `netcat` validation commands from
+   that kernel tree. Require successful validation with the host-backed
+   `udmabuf` before proceeding to CUDA memory. Stop `ncdevmem` to release its
+   binding and restore its steering configuration.
+2. Enable TCP header splitting and keep the chosen RX queue out of RSS.
+   For example, on a test port with eight RX queues, use queue 7 for the probe
+   and program a rule for this run's IPv4 TCP tuple. Here `rx_dev` identifies
+   the receiver netdev, and `rx_ip` and `tx_ip` are the two cabled IPv4 addresses.
+
+   ```bash
+   sudo ethtool -G "$rx_dev" tcp-data-split on
+   sudo ethtool -X "$rx_dev" equal 7
+   sudo ethtool -N "$rx_dev" flow-type tcp4 src-ip "$tx_ip" dst-ip "$rx_ip" \
+     src-port 5202 dst-port 5201 action 7
+   ```
+
+3. Build `daqiri_tcp_devmem_probe` with `BUILD_TESTING=ON` and a CUDA architecture
+   matching the receiver GPU. This target builds both executables independently of
+   the DAQIRI library. Copy `daqiri_tcp_devmem_send` to a peer of the same CPU
+   architecture, or build it there with `c++ -O2 -std=c++17
+   tests/platform/tcp_devmem_send.cpp -o daqiri_tcp_devmem_send`. The sender runs
+   without CUDA. Confirm it routes `rx_ip` through the cabled interface using
+   `tx_ip` as the source. Start it after the receiver prints `READY`. The example
+   transfers 1 GiB through a 64 MiB DMA-BUF on GPU 0.
+
+   ```bash
+   cmake --build build --target daqiri_tcp_devmem_probe
+   # Receiver
+   sudo build/tests/cpp/daqiri_tcp_devmem_probe receive "$rx_dev" 7 "$rx_ip" \
+     5201 0 64 1073741824
+   # Sender
+   ./daqiri_tcp_devmem_send "$rx_ip" 5201 1073741824 5202
+   ```
+
+   Replace `receive` with `receive-host-pinned` to test direct NIC placement
+   into a CUDA-mapped pinned host allocation. The verifier reads that allocation
+   directly on the GPU.
+
+4. Save both exit statuses and the receiver counters. Require clean EOF, exact
+   `received_bytes` and `verified_dma_bytes`, zero `host_linear_bytes`, and
+   equality of `tokens` and `released_tokens`. Use the change in receiver queue
+   counters to confirm steering. Remove the test flow rule and restore the
+   original receiver NIC settings after the run.
+
+[devmem-linux]: https://raw.githubusercontent.com/torvalds/linux/v6.18/Documentation/networking/devmem.rst
+
 ## RX pause/resume
 
 `test_rx_pause.py` checks shared/separate RX workers and direct polling over a

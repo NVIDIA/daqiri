@@ -53,6 +53,20 @@ endif()
 
 add_test(NAME daqiri_socket_rx_queue_test COMMAND daqiri_socket_rx_queue_test)
 
+add_executable(daqiri_tcp_devmem_parser_test tcp_devmem_parser_test.cpp)
+target_compile_features(daqiri_tcp_devmem_parser_test PRIVATE cxx_std_17)
+add_test(NAME daqiri_tcp_devmem_parser_test COMMAND daqiri_tcp_devmem_parser_test)
+
+add_executable(daqiri_tcp_devmem_probe EXCLUDE_FROM_ALL
+  ../platform/tcp_devmem_probe.cu)
+target_compile_features(daqiri_tcp_devmem_probe PRIVATE cuda_std_17)
+target_link_libraries(daqiri_tcp_devmem_probe PRIVATE CUDA::cudart CUDA::cuda_driver)
+
+add_executable(daqiri_tcp_devmem_send EXCLUDE_FROM_ALL
+  ../platform/tcp_devmem_send.cpp)
+target_compile_features(daqiri_tcp_devmem_send PRIVATE cxx_std_17)
+add_dependencies(daqiri_tcp_devmem_probe daqiri_tcp_devmem_send)
+
 if(DAQIRI_BUILD_EXAMPLES)
   add_executable(daqiri_perftest_tcp_record_test perftest_tcp_record_test.cpp)
   target_compile_features(daqiri_perftest_tcp_record_test PRIVATE cxx_std_17)
