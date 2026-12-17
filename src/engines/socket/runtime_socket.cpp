@@ -8,6 +8,7 @@
 #endif
 
 #include "daqiri_socket_engine.h"
+#include "tcp_devmem_pool.h"
 
 #include <arpa/inet.h>
 #include <netinet/tcp.h>
@@ -143,6 +144,14 @@ Status SocketEngine::open_runtime_socket(const std::string& local_addr, uint16_t
   if (!udp && !apply_socket_int_option(socket->fd, SOL_SOCKET, SO_REUSEADDR, 1,
                                        "runtime TCP socket", true)) {
     return Status::GENERIC_FAILURE;
+  }
+  if (profile->tcp_device_pool) {
+    try {
+      profile->tcp_device_pool->bind_socket(socket->fd);
+    } catch (const std::exception& error) {
+      DAQIRI_LOG_ERROR("Runtime TCP device RX: {}", error.what());
+      return Status::GENERIC_FAILURE;
+    }
   }
   if (::bind(socket->fd, reinterpret_cast<sockaddr*>(&local), sizeof(local)) != 0) {
     const int error = errno;

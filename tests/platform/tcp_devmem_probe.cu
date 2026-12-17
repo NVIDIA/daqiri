@@ -2,13 +2,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "tcp_devmem_probe_common.h"
-#include "tcp_devmem_rx.h"
+#include "../../src/engines/socket/tcp_devmem_netlink.h"
+#include "../../src/engines/socket/tcp_devmem_rx.h"
 
 #include <cuda.h>
 #include <cuda_runtime.h>
 #include <fcntl.h>
-#include <linux/genetlink.h>
-#include <linux/netlink.h>
 #include <net/if.h>
 #include <poll.h>
 #include <sys/socket.h>
@@ -16,12 +15,14 @@
 #include <unistd.h>
 
 #include <array>
+#include <chrono>
 #include <cerrno>
 #include <cstdint>
 #include <cstring>
 #include <iostream>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <system_error>
@@ -29,16 +30,7 @@
 namespace {
 
 using namespace daqiri::test::tcp_devmem;
-
-// Netdev generic netlink RX binding UAPI from Linux 6.18.
-constexpr uint8_t kNetdevBindRx = 13;
-constexpr uint16_t kDmabufIfindex = 1;
-constexpr uint16_t kDmabufQueues = 2;
-constexpr uint16_t kDmabufFd = 3;
-constexpr uint16_t kDmabufId = 4;
-constexpr uint16_t kQueueId = 1;
-constexpr uint16_t kQueueType = 3;
-constexpr uint32_t kQueueTypeRx = 0;
+using namespace daqiri::tcp_devmem;
 
 constexpr uint64_t kMiB = 1024 * 1024;
 constexpr unsigned long long kNoMismatch = std::numeric_limits<unsigned long long>::max();
@@ -78,24 +70,6 @@ class DeviceBuffer {
   T* data_ = nullptr;
 };
 
-template <typename T>
-struct alignas(NLA_ALIGNTO) Attribute {
-  Attribute(uint16_t type, T value) : header{NLA_HDRLEN + sizeof(T), type}, value(value) {}
-  nlattr header;
-  T value;
-};
-
-struct QueueAttributes {
-  Attribute<uint32_t> id;
-  Attribute<uint32_t> type;
-};
-
-struct BindAttributes {
-  Attribute<uint32_t> ifindex;
-  Attribute<uint32_t> fd;
-  Attribute<QueueAttributes> queues;
-};
-
 void wait_readable(int fd, const char* operation) {
   pollfd descriptor{fd, POLLIN, 0};
   int ready;
@@ -108,112 +82,6 @@ void wait_readable(int fd, const char* operation) {
   if (ready == 0) {
     throw std::runtime_error(std::string(operation) + ": timed out");
   }
-}
-
-template <typename T>
-T read_attribute(const nlmsghdr& header, size_t offset, uint16_t type) {
-  const auto* data = reinterpret_cast<const uint8_t*>(&header);
-  while (offset + NLA_HDRLEN <= header.nlmsg_len) {
-    nlattr attr{};
-    std::memcpy(&attr, data + offset, sizeof(attr));
-    if (attr.nla_len < NLA_HDRLEN || attr.nla_len > header.nlmsg_len - offset) {
-      break;
-    }
-    if ((attr.nla_type & NLA_TYPE_MASK) == type && attr.nla_len == NLA_HDRLEN + sizeof(T)) {
-      T value{};
-      std::memcpy(&value, data + offset + NLA_HDRLEN, sizeof(value));
-      return value;
-    }
-    offset += NLA_ALIGN(attr.nla_len);
-  }
-  throw std::runtime_error("generic netlink reply is missing the expected attribute");
-}
-
-template <typename Reply, typename Request>
-Reply netlink_request(int fd, uint16_t family, uint8_t command, uint8_t version, uint32_t sequence,
-                      const Request& attributes, uint16_t reply_attribute, const char* operation) {
-  struct Message {
-    nlmsghdr header;
-    genlmsghdr generic;
-    Request attributes;
-  };
-  static_assert(offsetof(Message, attributes) == NLMSG_HDRLEN + GENL_HDRLEN);
-  const Message request{
-      {sizeof(Message), family, NLM_F_REQUEST, sequence, 0}, {command, version, 0}, attributes};
-  if (send(fd, &request, sizeof(request), 0) != sizeof(request)) {
-    system_error(operation);
-  }
-
-  wait_readable(fd, operation);
-  alignas(nlmsghdr) std::array<uint8_t, 8192> response{};
-  sockaddr_nl source{};
-  iovec iov{response.data(), response.size()};
-  msghdr msg{};
-  msg.msg_name = &source;
-  msg.msg_namelen = sizeof(source);
-  msg.msg_iov = &iov;
-  msg.msg_iovlen = 1;
-  const ssize_t received = recvmsg(fd, &msg, 0);
-  if (received < 0) {
-    system_error(operation);
-  }
-  int available = static_cast<int>(received);
-  const auto* header = reinterpret_cast<const nlmsghdr*>(response.data());
-  if (source.nl_pid != 0 || (msg.msg_flags & MSG_TRUNC) || !NLMSG_OK(header, available) ||
-      header->nlmsg_seq != sequence) {
-    throw std::runtime_error(std::string(operation) + ": invalid generic netlink reply");
-  }
-  if (header->nlmsg_type == NLMSG_ERROR && header->nlmsg_len >= NLMSG_LENGTH(sizeof(nlmsgerr))) {
-    const auto* error = static_cast<const nlmsgerr*>(NLMSG_DATA(header));
-    if (error->error < 0) {
-      std::string context = operation;
-      if ((header->nlmsg_flags & (NLM_F_CAPPED | NLM_F_ACK_TLVS)) ==
-          (NLM_F_CAPPED | NLM_F_ACK_TLVS)) {
-        size_t offset = NLMSG_ALIGN(NLMSG_LENGTH(sizeof(nlmsgerr)));
-        while (offset + NLA_HDRLEN <= header->nlmsg_len) {
-          const auto* attr = reinterpret_cast<const nlattr*>(response.data() + offset);
-          if (attr->nla_len < NLA_HDRLEN || attr->nla_len > header->nlmsg_len - offset) {
-            break;
-          }
-          if (attr->nla_type == NLMSGERR_ATTR_MSG) {
-            const auto* message = reinterpret_cast<const char*>(attr) + NLA_HDRLEN;
-            context += ": " + std::string(message, strnlen(message, attr->nla_len - NLA_HDRLEN));
-            break;
-          }
-          offset += NLA_ALIGN(attr->nla_len);
-        }
-      }
-      throw std::system_error(-error->error, std::generic_category(), context);
-    }
-  }
-  if (header->nlmsg_type != family) {
-    throw std::runtime_error(std::string(operation) + ": unexpected generic netlink reply type");
-  }
-  return read_attribute<Reply>(*header, NLMSG_HDRLEN + GENL_HDRLEN, reply_attribute);
-}
-
-uint32_t bind_rx_queue(int netlink_fd, uint32_t ifindex, uint32_t queue, int dmabuf_fd) {
-  sockaddr_nl kernel{};
-  kernel.nl_family = AF_NETLINK;
-  if (connect(netlink_fd, reinterpret_cast<sockaddr*>(&kernel), sizeof(kernel)) != 0) {
-    system_error("connect generic netlink");
-  }
-  int enable = 1;
-  if (setsockopt(netlink_fd, SOL_NETLINK, NETLINK_EXT_ACK, &enable, sizeof(enable)) != 0 ||
-      setsockopt(netlink_fd, SOL_NETLINK, NETLINK_CAP_ACK, &enable, sizeof(enable)) != 0) {
-    system_error("configure generic netlink acknowledgements");
-  }
-  constexpr std::array<char, 7> netdev_name{'n', 'e', 't', 'd', 'e', 'v', '\0'};
-  const uint16_t family = netlink_request<uint16_t>(
-      netlink_fd, GENL_ID_CTRL, CTRL_CMD_GETFAMILY, 1, 1,
-      Attribute(CTRL_ATTR_FAMILY_NAME, netdev_name), CTRL_ATTR_FAMILY_ID, "resolve netdev family");
-
-  const BindAttributes attrs{
-      {kDmabufIfindex, ifindex},
-      {kDmabufFd, static_cast<uint32_t>(dmabuf_fd)},
-      {kDmabufQueues | NLA_F_NESTED, {{kQueueId, queue}, {kQueueType, kQueueTypeRx}}}};
-  return netlink_request<uint32_t>(netlink_fd, family, kNetdevBindRx, 1, 2, attrs, kDmabufId,
-                                   "netdev bind-rx");
 }
 
 __global__ void verify_fragments(const uint8_t* pool, const Fragment* fragments,
@@ -242,23 +110,60 @@ int release_fragments(int fd, const Batch& batch) {
 struct StreamStats {
   uint64_t bytes = 0;
   uint64_t host_bytes = 0;
+  uint64_t device_bytes = 0;
   uint64_t verified = 0;
   uint64_t tokens = 0;
   uint64_t released = 0;
 
-  void print() const {
+  void print(double seconds) const {
     std::cout << "received_bytes=" << bytes << " host_linear_bytes=" << host_bytes
-              << " verified_dma_bytes=" << verified << " tokens=" << tokens
-              << " released_tokens=" << released << std::endl;
+              << " dma_bytes=" << device_bytes << " verified_dma_bytes=" << verified
+              << " tokens=" << tokens << " released_tokens=" << released
+              << " seconds=" << seconds << " gbps=" << (seconds > 0 ? bytes * 8e-9 / seconds : 0)
+              << std::endl;
   }
 };
 
-void receive_stream(int fd, const uint8_t* pool, size_t pool_size, uint32_t dmabuf_id,
-                    uint64_t expected_bytes, bool needs_flush, StreamStats& stats) {
-  DeviceBuffer<Fragment> fragments(kBatch);
-  DeviceBuffer<unsigned long long> mismatch(1);
-  check_cuda(cudaMemset(mismatch.get(), 0xff, sizeof(kNoMismatch)), "initialize GPU verifier");
+using Clock = std::chrono::steady_clock;
 
+class GpuVerifier {
+ public:
+  explicit GpuVerifier(bool needs_flush) : needs_flush_(needs_flush) {
+    check_cuda(cudaMemset(mismatch_.get(), 0xff, sizeof(kNoMismatch)), "initialize GPU verifier");
+  }
+
+  unsigned long long verify(const uint8_t* pool, const Batch& batch) {
+    if (needs_flush_) {
+      check_driver(cuFlushGPUDirectRDMAWrites(CU_FLUSH_GPU_DIRECT_RDMA_WRITES_TARGET_CURRENT_CTX,
+                                            CU_FLUSH_GPU_DIRECT_RDMA_WRITES_TO_OWNER),
+                   "flush GPUDirect writes");
+    }
+    check_cuda(cudaMemcpy(fragments_.get(), batch.fragments.data(), batch.count * sizeof(Fragment),
+                          cudaMemcpyHostToDevice),
+               "copy fragment descriptors to GPU");
+    verify_fragments<<<batch.count, 256>>>(pool, fragments_.get(), mismatch_.get());
+    check_cuda(cudaGetLastError(), "launch GPU verifier");
+    unsigned long long first_mismatch = kNoMismatch;
+    check_cuda(cudaMemcpy(&first_mismatch, mismatch_.get(), sizeof(first_mismatch),
+                          cudaMemcpyDeviceToHost),
+               "read GPU verification result");
+    return first_mismatch;
+  }
+
+ private:
+  bool needs_flush_;
+  DeviceBuffer<Fragment> fragments_{kBatch};
+  DeviceBuffer<unsigned long long> mismatch_{1};
+};
+
+void check_stream_size(const StreamStats& stats, uint64_t expected_bytes) {
+  if (stats.bytes != expected_bytes) {
+    throw std::runtime_error("peer closed before delivering the configured byte count");
+  }
+}
+
+void receive_stream(int fd, const uint8_t* pool, size_t pool_size, uint32_t dmabuf_id,
+                    uint64_t expected_bytes, GpuVerifier* verifier, StreamStats& stats) {
   std::array<uint8_t, kReadBytes> scratch;
   alignas(cmsghdr) std::array<uint8_t, kBatch * CMSG_SPACE(sizeof(DmabufCmsg))> control;
   while (true) {
@@ -277,9 +182,7 @@ void receive_stream(int fd, const uint8_t* pool, size_t pool_size, uint32_t dmab
       system_error("recvmsg(MSG_SOCK_DEVMEM)");
     }
     if (received == 0) {
-      if (stats.bytes != expected_bytes) {
-        throw std::runtime_error("peer closed before delivering the configured byte count");
-      }
+      check_stream_size(stats, expected_bytes);
       return;
     }
 
@@ -288,22 +191,11 @@ void receive_stream(int fd, const uint8_t* pool, size_t pool_size, uint32_t dmab
     stats.host_bytes += batch.host_bytes;
     stats.tokens += batch.count;
 
-    const bool verify = !batch.invalid && batch.host_bytes == 0 && stats.bytes <= expected_bytes;
+    const bool verify = verifier && !batch.invalid && batch.host_bytes == 0 &&
+                        stats.bytes <= expected_bytes;
     unsigned long long first_mismatch = kNoMismatch;
     if (verify) {
-      if (needs_flush) {
-        check_driver(cuFlushGPUDirectRDMAWrites(CU_FLUSH_GPU_DIRECT_RDMA_WRITES_TARGET_CURRENT_CTX,
-                                                CU_FLUSH_GPU_DIRECT_RDMA_WRITES_TO_OWNER),
-                     "flush GPUDirect writes");
-      }
-      check_cuda(cudaMemcpy(fragments.get(), batch.fragments.data(), batch.count * sizeof(Fragment),
-                            cudaMemcpyHostToDevice),
-                 "copy fragment descriptors to GPU");
-      verify_fragments<<<batch.count, 256>>>(pool, fragments.get(), mismatch.get());
-      check_cuda(cudaGetLastError(), "launch GPU verifier");
-      check_cuda(cudaMemcpy(&first_mismatch, mismatch.get(), sizeof(first_mismatch),
-                            cudaMemcpyDeviceToHost),
-                 "read GPU verification result");
+      first_mismatch = verifier->verify(pool, batch);
     }
 
     const size_t released = release_fragments(fd, batch);
@@ -323,8 +215,67 @@ void receive_stream(int fd, const uint8_t* pool, size_t pool_size, uint32_t dmab
     if (first_mismatch != kNoMismatch) {
       throw std::runtime_error("GPU payload mismatch at byte " + std::to_string(first_mismatch));
     }
-    stats.verified += batch.device_bytes;
+    stats.device_bytes += batch.device_bytes;
+    if (verify) {
+      stats.verified += batch.device_bytes;
+    }
   }
+}
+
+void receive_host_stream(int fd, uint64_t expected_bytes, StreamStats& stats) {
+  std::array<uint8_t, kReadBytes> scratch;
+  while (true) {
+    wait_readable(fd, "TCP receive");
+    iovec iov{scratch.data(), scratch.size()};
+    msghdr msg{};
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    const ssize_t received = recvmsg(fd, &msg, MSG_DONTWAIT);
+    if (received < 0) {
+      if (errno == EINTR || errno == EAGAIN) {
+        continue;
+      }
+      system_error("recvmsg");
+    }
+    if (received == 0) {
+      check_stream_size(stats, expected_bytes);
+      return;
+    }
+    stats.bytes += received;
+    stats.host_bytes += received;
+    if (stats.bytes > expected_bytes) {
+      throw std::runtime_error("peer sent more than the configured byte count");
+    }
+  }
+}
+
+void listen_on(int fd, const char* netdev, const sockaddr_in& address) {
+  constexpr int reuse = 1;
+  if (setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse)) != 0) {
+    system_error("receiver SO_REUSEADDR");
+  }
+  if (setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, netdev, std::strlen(netdev) + 1) != 0) {
+    system_error("receiver SO_BINDTODEVICE");
+  }
+  if (bind(fd, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) != 0 ||
+      listen(fd, 1) != 0) {
+    system_error("listen on configured receiver address");
+  }
+}
+
+template <typename Receive>
+void measure_receive(int listener, Receive receive) {
+  wait_readable(listener, "accept TCP sender");
+  const Fd peer(accept4(listener, nullptr, nullptr, SOCK_CLOEXEC), "accept");
+  StreamStats stats;
+  const auto start = Clock::now();
+  try {
+    receive(peer.get(), stats);
+  } catch (...) {
+    stats.print(std::chrono::duration<double>(Clock::now() - start).count());
+    throw;
+  }
+  stats.print(std::chrono::duration<double>(Clock::now() - start).count());
 }
 
 bool device_memory_needs_flush(int gpu) {
@@ -356,7 +307,7 @@ bool device_memory_needs_flush(int gpu) {
 }
 
 void run_receiver(const char* netdev, uint32_t queue, const sockaddr_in& address, int gpu,
-                  size_t pool_size, uint64_t bytes, bool host_pinned) {
+                  size_t pool_size, uint64_t bytes, bool host_pinned, bool bandwidth) {
   const unsigned int ifindex = if_nametoindex(netdev);
   if (ifindex == 0) {
     system_error("resolve receiver network interface");
@@ -420,37 +371,25 @@ void run_receiver(const char* netdev, uint32_t queue, const sockaddr_in& address
   const auto dmabuf_id = bind_rx_queue(netlink.get(), ifindex, queue, dmabuf.get());
 
   const Fd listener(socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0), "listener socket");
-  constexpr int reuse = 1;
-  if (setsockopt(listener.get(), SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse)) != 0) {
-    system_error("receiver SO_REUSEADDR");
-  }
-  if (setsockopt(listener.get(), SOL_SOCKET, SO_BINDTODEVICE, netdev, std::strlen(netdev) + 1) !=
-      0) {
-    system_error("receiver SO_BINDTODEVICE");
-  }
-  if (bind(listener.get(), reinterpret_cast<const sockaddr*>(&address), sizeof(address)) != 0 ||
-      listen(listener.get(), 1) != 0) {
-    system_error("listen on configured receiver address");
+  listen_on(listener.get(), netdev, address);
+  std::optional<GpuVerifier> verifier;
+  if (!bandwidth) {
+    verifier.emplace(needs_flush);
   }
   std::cout << "READY gpu=\"" << properties.name << "\" dmabuf_id=" << dmabuf_id
-            << " gpudirect_host_flush=" << needs_flush << std::endl;
-  wait_readable(listener.get(), "accept TCP sender");
-  const Fd peer(accept4(listener.get(), nullptr, nullptr, SOCK_CLOEXEC), "accept");
-  StreamStats stats;
-  try {
-    receive_stream(peer.get(), static_cast<const uint8_t*>(gpu_view), pool_size, dmabuf_id, bytes,
-                   needs_flush, stats);
-  } catch (...) {
-    stats.print();
-    throw;
-  }
-  stats.print();
+            << " gpudirect_host_flush=" << needs_flush << " verify_payload=" << !bandwidth
+            << std::endl;
+  measure_receive(listener.get(), [&](int fd, StreamStats& stats) {
+    receive_stream(fd, static_cast<const uint8_t*>(gpu_view), pool_size, dmabuf_id, bytes,
+                   verifier ? &*verifier : nullptr, stats);
+  });
 }
 
 void usage(const char* name) {
-  std::cerr
-      << "Usage: " << name
-      << " {receive|receive-host-pinned} NETDEV RX_QUEUE LOCAL_IPV4 PORT GPU POOL_MIB BYTES\n";
+  std::cerr << "Usage: " << name
+            << " {receive|receive-host-pinned|receive-bandwidth} NETDEV RX_QUEUE LOCAL_IPV4 PORT"
+               " GPU POOL_MIB BYTES\n"
+            << "       " << name << " receive-socket NETDEV LOCAL_IPV4 PORT BYTES\n";
 }
 
 }  // namespace
@@ -459,12 +398,23 @@ int main(int argc, char** argv) {
   try {
     const std::string mode = argc > 1 ? argv[1] : "";
     const bool host_pinned = mode == "receive-host-pinned";
-    if ((mode == "receive" || host_pinned) && argc == 9) {
+    const bool bandwidth = mode == "receive-bandwidth";
+    if (mode == "receive-socket" && argc == 6) {
+      const auto bytes = number(argv[5], 1, UINT64_MAX - kReadBytes, "receive byte count");
+      const Fd listener(socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0), "listener socket");
+      listen_on(listener.get(), argv[2], endpoint(argv[3], argv[4]));
+      std::cout << "READY memory=host_socket expected_bytes=" << bytes << std::endl;
+      measure_receive(listener.get(),
+                      [&](int fd, StreamStats& stats) { receive_host_stream(fd, bytes, stats); });
+      return 0;
+    }
+    if ((mode == "receive" || host_pinned || bandwidth) && argc == 9) {
       const auto queue = number(argv[3], 0, UINT32_MAX, "RX queue");
       const auto gpu = number(argv[6], 0, std::numeric_limits<int>::max(), "GPU index");
       const auto pool = number(argv[7], 1, SIZE_MAX / kMiB / 4, "pool MiB") * kMiB;
       const auto bytes = number(argv[8], 4 * pool, UINT64_MAX - kReadBytes, "receive byte count");
-      run_receiver(argv[2], queue, endpoint(argv[4], argv[5]), gpu, pool, bytes, host_pinned);
+      run_receiver(argv[2], queue, endpoint(argv[4], argv[5]), gpu, pool, bytes, host_pinned,
+                   bandwidth);
       return 0;
     }
     usage(argv[0]);

@@ -9,7 +9,7 @@
 #include <cstring>
 #include <sys/socket.h>
 
-namespace daqiri::test::tcp_devmem {
+namespace daqiri::tcp_devmem {
 
 // Device Memory TCP UAPI from Linux 6.18. Keep this local so the probe also
 // builds against older distribution headers.
@@ -97,4 +97,4 @@ inline Batch parse_batch(msghdr& msg, uint64_t received, uint32_t dmabuf_id, uin
   return batch;
 }
 
-}  // namespace daqiri::test::tcp_devmem
+}  // namespace daqiri::tcp_devmem

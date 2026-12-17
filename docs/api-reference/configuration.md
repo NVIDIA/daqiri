@@ -356,6 +356,49 @@ an interface uses position 0, and later connections through the same interface u
 the lowest unused position. A connection fails with `NO_SPACE_AVAILABLE` when all
 TX queues on that interface are already in use.
 
+#### TCP receive into GPU memory
+
+For `tcp://`, give the interface a single RX queue referencing one
+DAQIRI-owned `kind: device` region. Set the interface `address` to its ConnectX
+netdev name, and use the hardware RX queue number as the queue `id`.
+The region's `affinity` selects the CUDA device. Its buffer size times buffer
+count sizes the DMA-BUF pool, rounded up to a host page.
+
+```yaml
+daqiri:
+  cfg:
+    version: 1
+    stream_type: socket
+    engine: socket
+    master_core: -1
+    memory_regions:
+      - {name: TCP_GPU_RX, kind: device, affinity: 0, num_bufs: 1024, buf_size: 65536}
+    interfaces:
+      - name: tcp_rx
+        address: eth1
+        socket_config:
+          mode: server
+          local_addr: tcp://192.0.2.10:5201
+        rx:
+          queues:
+            - {name: RX, id: 7, cpu_core: -1, batch_size: 1, memory_regions: [TCP_GPU_RX]}
+```
+
+The deployment needs Linux 6.12 or later with Device Memory TCP, CUDA DMA-BUF
+export, and a ConnectX port using the `mlx5_core` driver that supports TCP
+header splitting. Enable header splitting and steer the socket's TCP traffic
+to the chosen RX queue. Keep unrelated traffic off that queue through RSS and
+flow steering. DAQIRI opens and binds the DMA-BUF and uses the normal socket
+API. The process needs `CAP_NET_ADMIN` for the queue binding.
+
+`get_rx_burst()` presents the payload as ordered GPU chunks. Use
+`get_packet_ptr()` and `get_packet_length()` to access a chunk and
+`free_all_packets_and_burst_rx()` after the GPU finishes using the burst.
+The chunks represent TCP stream bytes. Their boundaries depend on the receive
+path. Device RX errors are reported through DAQIRI, including unexpected
+host-backed payload from a missteered connection. TCP TX continues to use
+host memory.
+
 ## Receive Configuration (rx)
 
 ### Queues

@@ -1,14 +1,14 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-#include "../platform/tcp_devmem_rx.h"
+#include "../../src/engines/socket/tcp_devmem_rx.h"
 
 #include <cstdlib>
 #include <iostream>
 
 namespace {
 
-using namespace daqiri::test::tcp_devmem;
+using namespace daqiri::tcp_devmem;
 
 void require(bool condition, const char* message) {
   if (!condition) {

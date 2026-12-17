@@ -36,6 +36,9 @@ namespace daqiri {
 
 class RdmaEngine;
 class SocketEngineQueueTestPeer;
+namespace tcp_devmem {
+class Pool;
+}
 
 class SocketEngine : public Engine {
  public:
@@ -144,13 +147,14 @@ class SocketEngine : public Engine {
     size_t reserved_packets = 0;
     std::mutex mutex;
     bool end_of_stream = false;  // Runtime TCP only, guarded by mutex.
+    bool device_rx_failed = false;
     std::condition_variable capacity_cv;
     std::queue<BurstParams*> bursts;
   };
 
   struct ConnectionState {
     uintptr_t conn_id = 0;
-    int fd = -1;
+    std::atomic<int> fd{-1};
     uint16_t port = 0;
     uint16_t queue = 0;
     int if_index = -1;
@@ -218,6 +222,7 @@ class SocketEngine : public Engine {
     std::shared_ptr<RxQueueState> rx_queue_state;
     std::shared_ptr<metrics::CounterSet> rx_metrics;
     std::shared_ptr<metrics::CounterSet> tx_metrics;
+    std::shared_ptr<tcp_devmem::Pool> tcp_device_pool;
     sockaddr_in udp_peer_addr{};
     bool udp_peer_valid = false;
     bool udp_peer_configured = false;
@@ -237,6 +242,8 @@ class SocketEngine : public Engine {
   void setup_udp_endpoint(EndpointState& ep);
   void tcp_accept_loop(int if_index);
   void tcp_rx_loop(std::shared_ptr<ConnectionState> conn);
+  void tcp_device_rx_loop(ConnectionState& conn, const EndpointState& endpoint, bool pinned);
+  bool free_device_packets(BurstParams* burst, size_t first, size_t count);
   void udp_rx_loop(int if_index);
   void receive_udp(EndpointState& endpoint, const std::atomic<bool>* socket_open, int wake_fd);
 
@@ -273,6 +280,7 @@ class SocketEngine : public Engine {
 
   void free_packet_arrays(BurstParams* burst);
   void close_fd(int& fd);
+  void close_fd(std::atomic<int>& fd);
   void close_all_connections();
   void clear_rx_queues();
   void clear_rx_queue(RxQueueState& queue);

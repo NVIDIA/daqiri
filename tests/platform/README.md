@@ -64,7 +64,43 @@ and the receiver's `ethtool -i`, `-g`, `-k`, `-x`, `-n`, and `-S` output.
    counters to confirm steering. Remove the test flow rule and restore the
    original receiver NIC settings after the run.
 
+### Single-flow bandwidth
+
+After the placement proof passes, use `receive-bandwidth` with the same arguments
+as `receive`, and pass `--bandwidth` before the sender's positional arguments.
+This mode reuses a prefilled send buffer and measures receive throughput without
+running the GPU verifier for every batch. It requires device-memory descriptors
+and releases their tokens as it receives them.
+
+For an uncabled PHY loopback, run both paths with the same MTU and isolated
+routing that sends TCP traffic through the NIC. Verify the packet counters on
+the port and the selected RX queue before using the throughput results.
+
+For the regular TCP baseline, run `daqiri_tcp_devmem_probe receive-socket NETDEV
+LOCAL_IPV4 PORT BYTES` and use the same sender options. Steer the same TCP tuple
+to the same RX queue with the DMA-BUF unbound. For both modes, report the
+receiver's `gbps` over the interval from accept to EOF. Require clean exit and
+matching byte counts. Check that `dma_bytes` matches the total and
+`host_linear_bytes` is zero in the GPU run.
+
 [devmem-linux]: https://raw.githubusercontent.com/torvalds/linux/v6.18/Documentation/networking/devmem.rst
+
+### Socket engine integration test
+
+Build `daqiri_tcp_devmem_api_test` and `daqiri_tcp_devmem_send` with
+`BUILD_TESTING=ON`. Configure a TCP interface with `kind: device` on the steered
+RX queue as shown in the [configuration reference](../../docs/api-reference/configuration.md#tcp-receive-into-gpu-memory).
+DAQIRI binds the CUDA allocation, so the standalone probe should be stopped.
+
+```bash
+build/tests/cpp/daqiri_tcp_devmem_api_test config.yaml 192.0.2.10 5201 134217728 configured
+# After READY, on the sender:
+build/tests/cpp/daqiri_tcp_devmem_send 192.0.2.10 5201 134217728 5202
+```
+
+Use `deferred` with a deferred TCP profile to exercise runtime listen, accept,
+and close. The receiver checks CUDA pointer types and verifies stream bytes
+through DAQIRI's normal burst API.
 
 ## RX pause/resume
 

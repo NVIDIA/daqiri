@@ -358,6 +358,54 @@ EngineType get_engine_type(const Config& config) {
 
 namespace detail {
 
+bool validate_socket_memory(const NetworkConfig& config) {
+  const auto protocol = config.common_.protocol;
+  if (protocol != SocketProtocol::TCP && protocol != SocketProtocol::UDP) {
+    return true;
+  }
+
+  const auto device_region = [&](const std::string& name) -> const MemoryRegionConfig* {
+    const auto it = config.mrs_.find(name);
+    return it != config.mrs_.end() && it->second.kind_ == MemoryKind::DEVICE
+               ? &it->second
+               : nullptr;
+  };
+
+  for (const auto& intf : config.ifs_) {
+    for (const auto& tx : intf.tx_.queues_) {
+      for (const auto& name : tx.common_.mrs_) {
+        if (device_region(name)) {
+          DAQIRI_LOG_ERROR("Socket TX memory region '{}' must be host memory", name);
+          return false;
+        }
+      }
+    }
+    for (const auto& rx : intf.rx_.queues_) {
+      for (const auto& name : rx.common_.mrs_) {
+        const auto* mr = device_region(name);
+        if (!mr) {
+          continue;
+        }
+        if (protocol != SocketProtocol::TCP || intf.rx_.queues_.size() != 1 ||
+            rx.common_.mrs_.size() != 1 || !mr->owned_ || mr->buf_size_ == 0 ||
+            mr->num_bufs_ == 0 || intf.address_.empty() ||
+            rx.common_.id_ < 0 || rx.common_.id_ > std::numeric_limits<uint16_t>::max()) {
+          DAQIRI_LOG_ERROR(
+              "Device socket RX region '{}' requires TCP, one RX queue with a valid queue ID, "
+              "one DAQIRI-owned region with positive dimensions, and the NIC netdev name in address",
+              name);
+          return false;
+        }
+        if (rx.poll_mode_ != QueuePollMode::INDIRECT) {
+          DAQIRI_LOG_ERROR("Device socket RX region '{}' requires indirect polling", name);
+          return false;
+        }
+      }
+    }
+  }
+  return true;
+}
+
 bool validate_pcie_config(const NetworkConfig& config) {
   if (config.common_.stream_type != StreamType::PCIE) {
     return true;
@@ -1036,37 +1084,7 @@ static Status daqiri_init_impl(NetworkConfig& config, const MemoryRegionBindings
           "sockets");
       return Status::NOT_SUPPORTED;
     }
-    std::unordered_set<std::string> gpu_mrs;
-    for (const auto& intf : config.ifs_) {
-      for (const auto& q : intf.rx_.queues_) {
-        for (const auto& mr_name : q.common_.mrs_) {
-          const auto it = config.mrs_.find(mr_name);
-          if (it != config.mrs_.end() && it->second.kind_ == MemoryKind::DEVICE) {
-            gpu_mrs.emplace(mr_name);
-          }
-        }
-      }
-      for (const auto& q : intf.tx_.queues_) {
-        for (const auto& mr_name : q.common_.mrs_) {
-          const auto it = config.mrs_.find(mr_name);
-          if (it != config.mrs_.end() && it->second.kind_ == MemoryKind::DEVICE) {
-            gpu_mrs.emplace(mr_name);
-          }
-        }
-      }
-    }
-
-    if (!gpu_mrs.empty()) {
-      std::string joined;
-      for (const auto& mr_name : gpu_mrs) {
-        if (!joined.empty()) { joined += ", "; }
-        joined += mr_name;
-      }
-      DAQIRI_LOG_ERROR(
-          "GPU memory regions are not supported for protocol '{}'. Offending "
-          "memory_regions: {}",
-          socket_protocol_to_string(config.common_.protocol),
-          joined);
+    if (!detail::validate_socket_memory(config)) {
       return Status::INVALID_PARAMETER;
     }
   }
