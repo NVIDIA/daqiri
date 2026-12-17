@@ -1,0 +1,40 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
+# SPDX-License-Identifier: Apache-2.0
+daqiri:
+  cfg:
+    version: 1
+    stream_type: raw
+    engine: ibverbs
+    master_core: 5
+    log_level: info
+    memory_regions:
+      - name: rx_frames
+        kind: device
+        affinity: 0
+        buf_size: 8192
+        num_bufs: 16384
+        access: [local]
+    interfaces:
+      - name: wire_rx
+        address: "<RX_PCI>"
+        rx:
+          hardware_timestamps: true
+          flow_isolation: true
+          queues:
+            - name: data
+              id: 0
+              poll_mode: direct
+              memory_regions: [rx_frames]
+          flows:
+            - name: data_udp
+              id: 1
+              match: {udp_dst: 18515}
+              action: {type: queue, id: 0}
+            - name: filler_udp
+              id: 2
+              match: {udp_dst: 18541}
+              action: {type: drop}
+filler_pacing:
+  app_cpu: 8
+  data_udp_port: 18515
+  filler_udp_port: 18541

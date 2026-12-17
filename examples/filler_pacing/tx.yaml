@@ -1,0 +1,35 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
+# SPDX-License-Identifier: Apache-2.0
+daqiri:
+  cfg:
+    version: 1
+    stream_type: raw
+    engine: ibverbs
+    master_core: 5
+    log_level: info
+    memory_regions:
+      - name: tx_frames
+        kind: device
+        owned: false
+        affinity: 0
+        buf_size: 8192
+        num_bufs: 4096
+        access: [local]
+    interfaces:
+      - name: wire_tx
+        address: "<TX_PCI>"
+        tx:
+          queues:
+            - name: tx
+              id: 0
+              cpu_core: 11
+              batch_size: 128
+              memory_regions: [tx_frames]
+filler_pacing:
+  app_cpu: 9
+  source_mac: "<TX_MAC>"
+  destination_mac: "<RX_MAC>"
+  source_ip: 192.0.2.1
+  destination_ip: 192.0.2.2
+  data_udp_port: 18515
+  filler_udp_port: 18541

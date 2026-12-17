@@ -133,6 +133,10 @@ add_daqiri_raw_bench(daqiri_example_named_endpoints named_endpoints_example.cpp)
 add_daqiri_raw_bench(daqiri_example_gds_write gds_write_example.cpp)
 add_daqiri_raw_bench(daqiri_example_pcap_writer pcap_writer_example.cpp)
 
+if(TARGET daqiri_ibverbs)
+  add_subdirectory(filler_pacing)
+endif()
+
 add_executable(daqiri_bench_rdma rdma_bench.cpp raw_bench_common.cpp
                bench_workload.cu bench_pipeline.cu)
 link_daqiri_bench(daqiri_bench_rdma)

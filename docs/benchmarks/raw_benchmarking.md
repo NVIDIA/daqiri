@@ -178,6 +178,14 @@ Physical-port counters include traffic later discarded by the NIC. Check receive
 counters alongside application throughput before treating a wire-rate measurement as loss-free
 delivery.
 
+### Evenly spaced data frames with filler
+
+The `daqiri_example_filler_pacing` example alternates 8192-byte data frames and
+2000-byte filler frames from one GPU-backed raw ibverbs TX queue. The receiver
+drops the filler UDP port in hardware and records data-frame RX timestamps.
+This provides an 80 Gb/s data stream on a dedicated 100 GbE link.
+See the [standalone build and run instructions](https://github.com/NVIDIA/daqiri/tree/main/examples/filler_pacing).
+
 ### Runtime named endpoints example
 
 The raw-ibverbs-only `daqiri_example_named_endpoints` application demonstrates
