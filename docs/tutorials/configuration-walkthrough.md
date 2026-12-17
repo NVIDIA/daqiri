@@ -49,9 +49,8 @@ those variants the primary teaching examples.
 
     **Raw Ethernet hardware tunnel transforms** run on `daqiri_bench_raw_gpudirect`. Start with the generic raw example above to understand the queues and flow steering, then use the raw profile with `--transform vlan`, `vxlan`, `gre`, or `nvgre` to generate the complete encap/decap pair; see [configuration generation](../config-generation.md#generate-a-raw-ethernet-pair).
 
-    To watch the same raw loopback benchmark with live Prometheus and Grafana
-    counters, use the Grafana compose stack described in
-    [Watch live OpenTelemetry metrics in Grafana](../benchmarks/raw_benchmarking.md#watch-live-opentelemetry-metrics-in-grafana).
+    To measure throughput during the raw loopback benchmark, see
+    [NIC counter sampling](../benchmarks/raw_benchmarking.md#inspect-live-nic-counters).
 
     **PCIe programmable device (experimental)** (`stream_type: "pcie"`) runs on
     `daqiri_bench_pcie` and requires `DAQIRI_ENABLE_PCIE=ON`.

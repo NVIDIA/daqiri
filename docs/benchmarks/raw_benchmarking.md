@@ -522,34 +522,11 @@ Larger values reduce SEND completion traffic, but completions also drive
 application credits and buffer recycling in the benchmark. Keep the variable
 unset, or set it to `1`, for baseline measurements.
 
-## Watch live OpenTelemetry metrics in Grafana
+## Inspect live NIC counters
 
-DAQIRI can expose the raw benchmark counters through OpenTelemetry when metrics
-support is enabled at build time. The Grafana example uses the same benchmark
-binary and YAML files as the loopback test above, then starts Prometheus and
-Grafana beside the benchmark process.
-
-Build the container with metrics enabled:
-
-```bash
-DAQIRI_ENABLE_OTEL_METRICS=ON DAQIRI_ENGINE="ibverbs" scripts/build-container.sh
-```
-
-Before starting the stack, fill in the required `<placeholders>` in the benchmark
-YAML you plan to run. You can also pass a machine-local copy through
-`DAQIRI_CONFIG` so the tracked example YAML keeps its placeholder syntax.
-
-```bash
-cd examples/grafana
-DAQIRI_CONFIG=/workspace/daqiri/examples/daqiri_bench_raw_tx_rx.yaml \
-DAQIRI_SECONDS=60 \
-docker compose up
-```
-
-Prometheus scrapes `http://localhost:9464/metrics`, and Grafana serves the
-`DAQIRI OpenTelemetry Metrics` dashboard at `http://localhost:3000`. The
-throughput panel reports payload counter rates in `Gb/s` for each active
-interface and queue.
+Raw ibverbs reports queue diagnostics through `print_stats()`. For historical
+DPDK OpenTelemetry users, see the
+[migration guide](../tutorials/migrate-from-dpdk.md#observability-and-hardware-free-tests).
 
 To inspect the speed the data is moving through the NIC, run `mlnx_perf` on one of the interfaces in a separate terminal, concurrently with the application running:
 

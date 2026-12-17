@@ -1,8 +1,11 @@
 # DAQIRI Grafana Metrics Example
 
-This example runs `daqiri_bench_raw_gpudirect` for 60 seconds with DAQIRI's
-OpenTelemetry metrics exposed through a Prometheus pull endpoint, scraped by
-Prometheus, and visualized in a local Grafana dashboard.
+The compose stack runs `daqiri_bench_raw_gpudirect` for 60 seconds with a
+Prometheus pull endpoint and a local Grafana dashboard. The dashboard was
+written for the DPDK engine's raw Ethernet counters. Raw ibverbs does not emit
+those counters, so the dashboard's raw traffic panels remain empty. For raw
+ibverbs diagnostics and throughput, see the
+[DPDK migration guide](../../docs/tutorials/migrate-from-dpdk.md#observability-and-hardware-free-tests).
 
 ## Ports
 

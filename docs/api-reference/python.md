@@ -273,14 +273,18 @@ When you are done with a burst, free it:
 daqiri.free_all_packets_and_burst_rx(burst)
 ```
 
-Or free incrementally:
+For incremental release, free each packet once and release the burst metadata
+after all packets are freed:
 
 ```python
 daqiri.free_packet(burst, idx)               # one packet (all segments)
-daqiri.free_packet_segment(burst, seg, idx)  # one segment of one packet
-daqiri.free_all_segment_packets(burst, seg)  # one segment across the burst
-daqiri.free_rx_burst(burst)                  # metadata only
+daqiri.free_rx_burst(burst)                  # after freeing all packets
 ```
+
+On raw ibverbs RX, freeing segment 0 releases the entire packet for NIC reuse.
+Higher segment indices leave the packet allocated. With header-data split,
+finish all CPU and GPU access to the payload before freeing the packet or burst.
+[RX buffer ownership](cpp.md#rx-step-3-free-buffers).
 
 ### Pointer and Buffer Semantics
 
@@ -737,11 +741,13 @@ num_queues      = daqiri.get_num_rx_queues(port_id)
 
 daqiri.drop_all_traffic(port_id)
 daqiri.allow_all_traffic(port_id)
-daqiri.flush_port_queue(port_id, queue_id)
-
 daqiri.print_stats()
 daqiri.shutdown()
 ```
+
+`flush_port_queue()` logs an unsupported-operation error on raw ibverbs and
+leaves queued packets in place. The call returns no status.
+[Receive-session boundaries](cpp.md#pausing-and-resuming-rx-workers).
 
 DAQIRI starts with RX polling enabled; pausing requires an explicit `pause_rx()`
 call. No initial `resume_rx()` call is needed.
@@ -883,9 +889,9 @@ The workflow sections above show the common call order and ownership rules.
 | Function | Purpose |
 | --- | --- |
 | `free_packet(burst, idx)` | Free all segments for one packet. |
-| `free_packet_segment(burst, seg, idx)` | Free one segment for one packet. |
-| `free_all_segment_packets(burst, seg)` | Free one segment across all packets. |
-| `free_segment_packets_and_burst(burst, seg)` | Free one segment across all packets and free burst metadata. |
+| `free_packet_segment(burst, seg, idx)` | Release a segment of one packet. [Raw ibverbs RX lifetime](#rx-step-3-free-buffers). |
+| `free_all_segment_packets(burst, seg)` | Release a segment across the burst. [Raw ibverbs RX lifetime](#rx-step-3-free-buffers). |
+| `free_segment_packets_and_burst(burst, seg)` | Release a segment across the burst, then free its metadata. Use `free_all_packets_and_burst_rx()` on raw ibverbs. |
 | `free_all_packets_and_burst_rx(burst)` | Free all RX packets and RX burst metadata. |
 | `free_all_packets_and_burst_tx(burst)` | Free all TX packets and TX burst metadata. |
 | `free_rx_burst(burst)` / `free_tx_burst(burst)` | Free burst metadata. For RDMA request completions, `free_tx_burst` also returns the packet buffers. |
@@ -920,7 +926,7 @@ A TX-only interface with no `rx.queues` needs no `rx` section. See
 | `get_num_rx_queues(port_id)` | Return configured RX queue count for a port. |
 | `drop_all_traffic(port)` | Install a high-priority drop rule on a port. |
 | `allow_all_traffic(port)` | Remove a drop rule installed by `drop_all_traffic`. |
-| `flush_port_queue(port, queue)` | Drain stale packets from a port queue. |
+| `flush_port_queue(port, queue)` | Legacy API. Raw ibverbs logs an error and leaves queued packets in place. |
 | `add_rx_flow_async(port, flow)` | Return `(Status, op_id)` after enqueueing one dynamic RX flow create. |
 | `add_rx_flows_async(port, flows)` | Return `(Status, op_id)` after enqueueing a dynamic RX flow batch create. One completion returns `flow_ids` in input order. |
 | `delete_flow_async(flow_id)` | Return `(Status, op_id)` after enqueueing deletion of one dynamic flow. |

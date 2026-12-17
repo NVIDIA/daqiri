@@ -255,20 +255,22 @@ When you are done processing, free the burst to return buffers to the pool:
 daqiri::free_all_packets_and_burst_rx(burst);
 ```
 
-You can also free individual packets or segments if your pipeline releases buffers
-incrementally:
+For incremental release, free each packet once and release the burst metadata
+after all packets are freed:
 
 ```cpp
 // Free a single packet (all segments)
 daqiri::free_packet(burst, idx);
 
-// Free one segment of a packet
-daqiri::free_packet_segment(burst, seg, idx);
-
-// Free all packets for one segment, then the burst
-daqiri::free_all_segment_packets(burst, seg);
+// After freeing every packet in the burst
 daqiri::free_rx_burst(burst);
 ```
+
+Raw ibverbs RX segments share a packet lifetime. Freeing segment 0 with
+`free_packet_segment()` or `free_all_segment_packets()` releases the entire
+packet for NIC reuse. Higher segment indices leave the packet allocated. For
+header-data split, finish all CPU and GPU access to the payload before freeing
+the packet or burst. See the [DPDK migration guide](../tutorials/migrate-from-dpdk.md#rx-segments-share-a-packet-lifetime).
 
 ## Pausing and resuming RX workers
 
@@ -1118,15 +1120,17 @@ int port = daqiri::get_port_id("rx_port");
 daqiri::drop_all_traffic(port_id);    // drop all incoming packets
 daqiri::allow_all_traffic(port_id);   // restore normal traffic
 
-// Drain stale packets from a queue
-daqiri::flush_port_queue(port_id, queue_id);
-
 // Print NIC statistics
 daqiri::print_stats();
 
 // Shutdown and cleanup
 daqiri::shutdown();
 ```
+
+`flush_port_queue()` logs an unsupported-operation error on raw ibverbs and
+leaves queued packets in place. The void API provides no status. See
+[receive-session boundaries](#pausing-and-resuming-rx-workers) for ways to
+discard published bursts and identify stale traffic.
 
 ## OpenTelemetry Metrics
 
@@ -1144,6 +1148,10 @@ observable counters through the OpenTelemetry C++ API:
 
 All metrics include `daqiri.engine`, `daqiri.interface.name`, `daqiri.port.id`, and
 `daqiri.queue.id`. Drop metrics also include `daqiri.drop.reason`.
+
+Socket and RoCE engines populate these counters. For raw ibverbs, use
+`print_stats()` for per-queue diagnostics and NIC counters for wire throughput.
+[Raw Ethernet benchmark statistics](../benchmarks/raw_benchmarking.md#inspect-live-nic-counters).
 
 DAQIRI only owns library instrumentation. Applications remain responsible for
 configuring the OpenTelemetry C++ SDK, metric readers, and exporters.
@@ -1428,9 +1436,9 @@ example is documented in [RDMA READ/WRITE example](../benchmarks/socket_benchmar
 | Function | Purpose |
 | --- | --- |
 | `free_packet(burst, idx)` | Free all segments for one packet. |
-| `free_packet_segment(burst, seg, idx)` | Free one segment for one packet. |
-| `free_all_segment_packets(burst, seg)` | Free one segment across all packets in a burst. |
-| `free_segment_packets_and_burst(burst, seg)` | Free one segment across all packets and free burst metadata. |
+| `free_packet_segment(burst, seg, idx)` | Release a segment of one packet. [Raw ibverbs RX lifetime](#rx-step-3-free-buffers). |
+| `free_all_segment_packets(burst, seg)` | Release a segment across the burst. [Raw ibverbs RX lifetime](#rx-step-3-free-buffers). |
+| `free_segment_packets_and_burst(burst, seg)` | Release a segment across the burst, then free its metadata. Use `free_all_packets_and_burst_rx()` on raw ibverbs. |
 | `free_all_packets_and_burst_rx(burst)` | Free all RX packet buffers and RX burst metadata. |
 | `free_all_packets_and_burst_tx(burst)` | Free all TX packet buffers and TX burst metadata. |
 | `free_rx_burst(burst)` / `free_tx_burst(burst)` | Free burst metadata. For RDMA request completions, `free_tx_burst` also returns the packet buffers. |
@@ -1541,7 +1549,7 @@ full ownership model.
 | `get_num_rx_queues(port_id)` | Return the configured or engine-reported RX queue count. |
 | `drop_all_traffic(port)` | Install a high-priority drop rule on a port. |
 | `allow_all_traffic(port)` | Remove a drop rule installed by `drop_all_traffic()`. |
-| `flush_port_queue(port, queue)` | Drain stale packets from a port queue. |
+| `flush_port_queue(port, queue)` | Legacy API. Raw ibverbs logs an error and leaves queued packets in place. |
 | `socket_connect_to_server(server_addr, server_port, &conn_id)` | Connect a socket client to a server. |
 | `socket_connect_to_server(server_addr, server_port, src_addr, &conn_id)` | Connect a socket client using an explicit source address. |
 | `socket_get_port_queue(conn_id, &port, &queue)` | Return port and queue IDs. For runtime handles, these are profile IDs and receive polling uses `conn_id`. |

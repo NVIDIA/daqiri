@@ -10,6 +10,11 @@ for maximum performance, then **run a benchmark**. This page covers the basic
 startup steps and links to long-form guides when you need platform-specific
 setup, bare-metal packaging, or the full API reference.
 
+!!! warning "DPDK engine removed"
+    Existing DPDK users should switch their build and raw Ethernet configuration
+    to ibverbs. Review the RX buffer lifetime changes before running an existing
+    application. [DPDK migration guide](tutorials/migrate-from-dpdk.md).
+
 ## System Requirements
 
 DAQIRI can run a plain Linux socket path on modest hardware, but the common

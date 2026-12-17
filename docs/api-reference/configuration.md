@@ -484,7 +484,7 @@ in the test container.
     - type: `integer` or `string`
   - **`udp_dst`**: UDP destination port or port range.
     - type: `integer` or `string`
-  - **`ipv4_len`**: IPv4 payload length.
+  - **`ipv4_len`**: IPv4 total length in bytes, including the IPv4 header.
     - type: `integer`
   - **`flex_item_id`**: Flex item ID (the `id` field from an entry under `rx.flex_items` on
     the same interface). Cannot be combined with UDP/IP matching.
@@ -800,8 +800,9 @@ the pre-encap packet.
     - **VXLAN fields**: `vni`, optional `outer_udp_src`, `outer_udp_dst` default `4789`.
     - **GRE fields**: optional `gre_protocol` default `0x0800`.
     - **NVGRE fields**: `tni`, optional `flow_id`.
-- **`match`**: Same standard UDP/IP match keys as RX flows. Omit `match` for a
-  catch-all TX transform.
+- **`match`**: Standard UDP/IP match keys from RX flows, excluding
+  `ipv4_len`. An `ipv4_len` match causes raw ibverbs initialization to fail.
+  Omit `match` for a catch-all TX transform.
 
 DAQIRI validates transform overhead against the configured packet buffer size and
 the supported jumbo-frame bound. For RX decap/pop and TX encap/push, MTU sizing
