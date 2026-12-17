@@ -3178,23 +3178,37 @@ Status IbverbsEngine::install_port_flows() {
                                    rss_destination, prio, tag, desc, nullptr, actions);
     };
 
-    bool has_queue_flow = false;
+    int installed = 0;
     int prio = 0;
     for (const auto& fl : intf.rx_.flows_) {
       const auto actions = flow_config_actions(fl);
-      const auto& terminal_action = actions.back();
-      const bool drop = terminal_action.type_ == FlowType::DROP;
+      if (actions.back().type_ == FlowType::DROP) {
+        FlowRuleConfig rule{};
+        rule.name_ = fl.name_;
+        rule.action_ = actions.back();
+        rule.match_ = fl.match_;
+        if (const Status status =
+                install_flow_rule_locked(port, st, intf, rule, fl.id_, prio++, nullptr);
+            status != Status::SUCCESS) {
+          return status;
+        }
+        DAQIRI_LOG_INFO("Flow '{}' -> drop (port {})", fl.name_, port);
+        continue;
+      }
+      const FlowAction queue_action = flow_queue_action(actions);
+      if (queue_action.type_ != FlowType::QUEUE) {
+        continue;
+      }
       const bool inner = std::any_of(actions.begin(), actions.end(), [](const FlowAction& action) {
         return action.type_ == FlowType::TUNNEL_DECAP;
       });
       struct mlx5dv_dr_action* destination_action = nullptr;
       uint16_t primary_queue = 0;
       RssDestinationPtr rss_destination;
-      if (resolve_rx_destination(port, st, terminal_action, inner, &destination_action,
-                                 &primary_queue, &rss_destination) != Status::SUCCESS) {
+      if (resolve_rx_destination(port, st, queue_action, inner, &destination_action, &primary_queue,
+                                 &rss_destination) != Status::SUCCESS) {
         return Status::GENERIC_FAILURE;
       }
-      const std::string destination = drop ? "drop" : fmt::format("queue {}", primary_queue);
       const FlowMatch& mt = fl.match_;
       // Flex-item match: combine the flex item's UDP destination port (outer)
       // with the parse-graph sample register (misc_parameters_4). Pinning the
@@ -3239,10 +3253,10 @@ Status IbverbsEngine::install_port_flows() {
           return status;
         }
         DAQIRI_LOG_INFO(
-            "Flow '{}' (flex item {}) -> {} (port {}): udp_dst={} sample==0x{:x}/0x{:x}", fl.name_,
-            fid, destination, port, fcfg->udp_dst_port_, mt.flex_item_match_.val_,
+            "Flow '{}' (flex item {}) -> queue {} (port {}): udp_dst={} sample==0x{:x}/0x{:x}",
+            fl.name_, fid, primary_queue, port, fcfg->udp_dst_port_, mt.flex_item_match_.val_,
             mt.flex_item_match_.mask_);
-        has_queue_flow |= !drop;
+        installed++;
         continue;
       }
 
@@ -3267,10 +3281,10 @@ Status IbverbsEngine::install_port_flows() {
           return status;
         }
         DAQIRI_LOG_INFO(
-            "Flow '{}' (eCPRI) -> {} (port {}): msg_type={}(matched={}) id={}(matched={})",
-            fl.name_, destination, port, mt.ecpri_match_.msg_type_, mt.ecpri_match_.match_msg_type_,
-            mt.ecpri_match_.id_, mt.ecpri_match_.match_id_);
-        has_queue_flow |= !drop;
+            "Flow '{}' (eCPRI) -> queue {} (port {}): msg_type={}(matched={}) id={}(matched={})",
+            fl.name_, primary_queue, port, mt.ecpri_match_.msg_type_,
+            mt.ecpri_match_.match_msg_type_, mt.ecpri_match_.id_, mt.ecpri_match_.match_id_);
+        installed++;
         continue;
       }
 
@@ -3382,18 +3396,18 @@ Status IbverbsEngine::install_port_flows() {
           status != Status::SUCCESS) {
         return status;
       }
-      DAQIRI_LOG_INFO("Flow '{}' -> {} (port {}): udp_src={} udp_dst={} ipv4_len={}", fl.name_,
-                      destination, port, mt.udp_src_, mt.udp_dst_, mt.ipv4_len_);
-      has_queue_flow |= !drop;
+      DAQIRI_LOG_INFO("Flow '{}' -> queue {} (port {}): udp_src={} udp_dst={} ipv4_len={}",
+                      fl.name_, primary_queue, port, mt.udp_src_, mt.udp_dst_, mt.ipv4_len_);
+      installed++;
     }
 
-    if (intf.rx_.flows_.empty() && intf.rx_.flow_isolation_) {
+    if (prio == 0 && intf.rx_.flow_isolation_) {
       DAQIRI_LOG_INFO(
           "No static RX flows on isolated ibverbs port {}; dynamic flows may be added "
           "after initialization",
           port);
-    } else if (!has_queue_flow && !intf.rx_.flow_isolation_ && !by_id.empty()) {
-      // A drop-only ruleset still lets unmatched traffic reach the default queue.
+    } else if (installed == 0 && !intf.rx_.flow_isolation_ && !by_id.empty()) {
+      // Keep the default queue when there are only drop rules.
       DrMatchBuf mask{}, val{};
       mask.match_sz = sizeof(mask.buf);
       val.match_sz = sizeof(val.buf);

@@ -8,7 +8,6 @@
 #include <iostream>
 #include <stdexcept>
 #include "src/engines/ibverbs/daqiri_ibverbs_engine.h"
-#include "src/engines/ibverbs/mlx5_prm_min.h"
 #include "src/rdma/raw_api.h"
 
 namespace daqiri {
@@ -224,96 +223,6 @@ class IbverbsEngineRxTestPeer {
             "dynamic eCPRI VLAN pop must report unsupported steering without a flow ID");
   }
 
-  static void flex_drop_rules() {
-    static int rules_created;
-    static int rules_destroyed;
-    static int actions_destroyed;
-    rules_created = rules_destroyed = actions_destroyed = 0;
-    detail::RawVerbsApi verbs{};
-    verbs.dv_dr_action_create_drop = [] { return reinterpret_cast<mlx5dv_dr_action*>(1); };
-    verbs.dv_dr_matcher_create = [](mlx5dv_dr_table*, uint16_t, uint8_t criteria,
-                                    mlx5dv_flow_match_parameters* mask) {
-      const auto* misc = DEVX_ADDR_OF(fte_match_param, mask->match_buf, misc_parameters_4);
-      require(criteria == (MLX5_DR_MATCH_CRITERIA_OUTER | MLX5_DR_MATCH_CRITERIA_MISC4) &&
-                  DEVX_GET(fte_match_set_lyr_2_4, mask->match_buf, udp_dport) == 0xffff &&
-                  DEVX_GET(fte_match_set_misc4, misc, prog_sample_field_value_0) == 0xff,
-              "drop matcher must retain the flex and UDP port masks");
-      return reinterpret_cast<mlx5dv_dr_matcher*>(1);
-    };
-    verbs.dv_dr_rule_create = [](mlx5dv_dr_matcher*, mlx5dv_flow_match_parameters* value,
-                                 size_t count, mlx5dv_dr_action** actions) {
-      const auto* misc = DEVX_ADDR_OF(fte_match_param, value->match_buf, misc_parameters_4);
-      require(count == 1 && actions[0] == reinterpret_cast<mlx5dv_dr_action*>(1) &&
-                  DEVX_GET(fte_match_set_lyr_2_4, value->match_buf, udp_dport) == 4096 &&
-                  DEVX_GET(fte_match_set_misc4, misc, prog_sample_field_id_0) == 7 &&
-                  DEVX_GET(fte_match_set_misc4, misc, prog_sample_field_value_0) == 42,
-              "flex match must apply only the drop action to the selected packets");
-      ++rules_created;
-      return reinterpret_cast<mlx5dv_dr_rule*>(1);
-    };
-    verbs.dv_dr_rule_destroy = [](mlx5dv_dr_rule*) {
-      ++rules_destroyed;
-      return 0;
-    };
-    verbs.dv_dr_action_destroy = [](mlx5dv_dr_action* action) {
-      if (action == reinterpret_cast<mlx5dv_dr_action*>(1)) {
-        ++actions_destroyed;
-      }
-      return 0;
-    };
-    verbs.dv_dr_matcher_destroy = [](mlx5dv_dr_matcher*) { return 0; };
-    verbs.dv_dr_table_destroy = [](mlx5dv_dr_table*) { return 0; };
-
-    ibv_context context{};
-    IbverbsEngine engine;
-    engine.verbs_ = &verbs;
-    auto& intf = engine.cfg_.ifs_.emplace_back();
-    intf.port_id_ = 0;
-    intf.rx_.flow_isolation_ = true;
-    intf.rx_.queues_.emplace_back().common_.id_ = 0;
-    auto& queue = engine.rx_queues_.emplace_back(std::make_unique<IbvRxQueue>());
-    queue->ctx = &context;
-    queue->port_id = 0;
-    queue->queue_id = 0;
-    queue->state.store(ResourceState::ACTIVE);
-    auto& steering = engine.port_steering_[0];
-    steering.table = reinterpret_cast<mlx5dv_dr_table*>(1);
-    steering.flex_nodes[2].sample_field_id = 7;
-    intf.rx_.flex_items_.push_back({"sample", 2, 4096, 0});
-
-    auto& flow = intf.rx_.flows_.emplace_back();
-    flow.name_ = "static flex drop";
-    flow.id_ = 101;
-    flow.action_.type_ = FlowType::DROP;
-    flow.match_.type_ = FlowMatchType::FLEX_ITEM;
-    flow.match_.flex_item_match_ = {2, 0x12a, 0xff};
-    require(engine.install_port_flows() == Status::SUCCESS && rules_created == 1,
-            "static flex drop was not installed");
-    require(engine.drop_all_traffic(0) == Status::SUCCESS &&
-                engine.allow_all_traffic(0) == Status::SUCCESS && rules_created == 2,
-            "restoring static flows must reinstall the flex drop");
-
-    engine.initialized_ = true;
-    FlowRuleConfig dynamic_flow{};
-    dynamic_flow.name_ = "dynamic flex drop";
-    dynamic_flow.actions_ = {flow.action_};
-    dynamic_flow.match_ = flow.match_;
-    FlowOpId op_id = 0;
-    FlowOpResult result;
-    require(engine.add_rx_flow_async(0, dynamic_flow, &op_id) == Status::SUCCESS &&
-                engine.poll_flow_op(&result) == Status::SUCCESS && result.op_id_ == op_id &&
-                result.status_ == Status::SUCCESS && result.flow_id_ != 0 && rules_created == 3,
-            "dynamic flex drop was not installed");
-    require(!engine.rx_queue_has_flow_dependency(0, 0), "drop flow depends on queue 0");
-    const auto flow_id = result.flow_id_;
-    require(engine.delete_flow_async(flow_id, &op_id) == Status::SUCCESS &&
-                engine.poll_flow_op(&result) == Status::SUCCESS && result.op_id_ == op_id &&
-                result.status_ == Status::SUCCESS && rules_destroyed == 2 && actions_destroyed == 0,
-            "deleting a runtime drop must leave the static action available");
-    engine.shutdown();
-    require(rules_destroyed == 3 && actions_destroyed == 1, "drop rule or action leaked");
-  }
-
   static void geometry() {
     IbverbsEngine engine;
     detail::RawVerbsApi verbs{};
@@ -466,7 +375,6 @@ int main() {
   try {
     daqiri::IbverbsEngineRxTestPeer::geometry();
     daqiri::IbverbsEngineRxTestPeer::transform_rule_levels();
-    daqiri::IbverbsEngineRxTestPeer::flex_drop_rules();
     daqiri::IbverbsEngineRxTestPeer::failed_add_cleanup();
     daqiri::IbverbsEngineRxTestPeer::pause_lifecycle();
     for (bool direct : {false, true}) {

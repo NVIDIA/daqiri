@@ -231,7 +231,6 @@ class DpdkEngine : public Engine {
   struct DynamicFlowEntry {
     FlowId flow_id = 0;
     uint16_t port = 0;
-    uint16_t queue = 0;
     struct rte_flow* flow = nullptr;
     DynamicFlowBackend backend = DynamicFlowBackend::LEGACY;
     DynamicFlowState state = DynamicFlowState::ADDING;

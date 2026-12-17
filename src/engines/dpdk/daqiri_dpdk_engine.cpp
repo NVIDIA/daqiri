@@ -3690,9 +3690,6 @@ Status DpdkEngine::create_dynamic_flow_legacy_locked(int port,
   DynamicFlowEntry entry;
   entry.flow_id = flow_id;
   entry.port = static_cast<uint16_t>(port);
-  if (cfg.action_.type_ == FlowType::QUEUE) {
-    entry.queue = flow_queue_ids(cfg.action_).front();
-  }
   entry.flow = rte_flow;
   entry.backend = DynamicFlowBackend::LEGACY;
   entry.state = DynamicFlowState::ACTIVE;
@@ -3785,7 +3782,6 @@ Status DpdkEngine::enqueue_rx_flow_template_create_locked(int port,
   DynamicFlowEntry entry;
   entry.flow_id = flow_id;
   entry.port = static_cast<uint16_t>(port);
-  entry.queue = queue_id;
   entry.flow = rte_flow;
   entry.backend = DynamicFlowBackend::TEMPLATE;
   entry.state = DynamicFlowState::ADDING;
@@ -4288,9 +4284,10 @@ Status DpdkEngine::add_rx_flow_async(int port, const FlowRuleConfig& flow, FlowO
   const FlowOpId new_op_id = allocate_flow_op_id();
   *op_id = new_op_id;
 
-  const FlowAction queue_action = flow_rule_actions(flow).back();
+  const auto actions = flow_rule_actions(flow);
+  const auto& queue_action = actions.back();
   if (queue_action.type_ == FlowType::QUEUE && is_ipv4_udp_flow_match(flow.match_) &&
-      !flow_rule_has_transform_actions(flow) && !flow_queue_action_uses_rss(queue_action)) {
+      !flow_actions_have_transform(actions) && !flow_queue_action_uses_rss(queue_action)) {
     return add_rx_flow_template_locked(port, flow, flow_id, new_op_id);
   }
   return add_rx_flow_legacy_locked(port, flow, flow_id, new_op_id);
@@ -5070,7 +5067,7 @@ struct rte_flow* DpdkEngine::add_flow(int port,
   const bool use_rss = destination.queue_ids.size() > 1;
   const bool force_ipv4_udp = use_rss && cfg.match_.type_ != FlowMatchType::ETHERNET;
   int required_pattern_items = 1 + normal_match_pattern_item_count(cfg.match_, force_ipv4_udp) + 1;
-  int required_action_items = drop ? 2 : 3;
+  int required_action_items = 2 + 1;
   for (const auto& flow_action : flow_actions) {
     required_pattern_items += transform_pattern_item_count(flow_action);
     required_action_items += transform_action_item_count(flow_action);

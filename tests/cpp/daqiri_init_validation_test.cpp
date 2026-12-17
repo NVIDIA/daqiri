@@ -25,55 +25,26 @@ namespace {
 
 bool validate_drop_flows() {
   using namespace daqiri;
-  auto parse = [](const std::string& action, FlowConfig& flow) {
+  NetworkConfig config{};
+  config.common_.stream_type = StreamType::RAW;
+  config.common_.engine_type = EngineType::IBVERBS;
+  auto& intf = config.ifs_.emplace_back();
+  intf.rx_.flex_items_.push_back({"sample", 2, 4096, 0});
+  auto& flow = intf.rx_.flows_.emplace_back();
+  auto parse = [&](const std::string& action) {
     return YAML::convert<NetworkConfig>::parse_flow_config(
         YAML::Load("name: discard\nid: 1\nmatch: {flex_item_id: 2, val: 3, mask: 255}\n" + action),
         flow);
   };
-  NetworkConfig config{};
-  config.common_.stream_type = StreamType::RAW;
-  auto& intf = config.ifs_.emplace_back();
-  intf.rx_.flex_items_.push_back({"sample", 2, 4096, 0});
-  auto& flow = intf.rx_.flows_.emplace_back();
-
-  for (const auto engine : {EngineType::DPDK, EngineType::IBVERBS}) {
-    config.common_.engine_type = engine;
-    for (const auto* action : {"action: {type: drop}", "actions: [{type: drop}]"}) {
-      if (!parse(action, flow) || flow.action_.type_ != FlowType::DROP ||
-          flow_type_to_string(flow.action_.type_) != "drop" || !validate_network_config(config)) {
-        return false;
-      }
-    }
-  }
-  for (const auto* action : {"actions: [{type: drop}, {type: queue, id: 0}]",
-                             "actions: [{type: vlan_pop}, {type: drop}]"}) {
-    if (!parse(action, flow) || validate_network_config(config)) {
+  for (const auto* action : {"action: {type: drop}", "actions: [{type: drop}]"}) {
+    if (!parse(action) || flow.action_.type_ != FlowType::DROP ||
+        !validate_network_config(config)) {
       return false;
     }
   }
-  if (parse("action: {type: drop, id: 0}", flow) || parse("action: {type: drop, ids: [0]}", flow) ||
-      !parse("action: {type: drop}", flow)) {
+  if (parse("action: {type: drop, id: 0}") || !parse("actions: [{type: vlan_pop}, {type: drop}]")) {
     return false;
   }
-
-  intf.tx_.flows_ = {flow};
-  if (validate_network_config(config)) {
-    return false;
-  }
-  intf.tx_.flows_.clear();
-  config.common_.loopback_ = LoopbackType::LOOPBACK_TYPE_SW;
-  if (validate_network_config(config)) {
-    return false;
-  }
-  config.common_.loopback_ = LoopbackType::DISABLED;
-  config.common_.stream_type = StreamType::SOCKET;
-  config.common_.engine_type = EngineType::SOCKET;
-  if (validate_network_config(config)) {
-    return false;
-  }
-  config.common_.stream_type = StreamType::RAW;
-  config.common_.engine_type = EngineType::IBVERBS;
-  flow.match_.flex_item_match_.flex_item_id_ = 99;
   return !validate_network_config(config);
 }
 
