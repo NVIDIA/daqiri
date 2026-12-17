@@ -955,9 +955,8 @@ class IbverbsEngine : public Engine {
     };
     EcpriNode ecpri_node;
     bool dropped = false;
-    // All dynamic matchers share one level directly after static rules. Their
-    // relative order is intentionally undefined until the public API exposes
-    // explicit flow priorities.
+    // Dynamic queue rules share one priority after the static queue rules.
+    // Drop rules use the highest priority.
     int dynamic_priority = 0;
   };
   std::map<int, PortSteering> port_steering_;  // port_id -> steering

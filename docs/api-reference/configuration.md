@@ -468,7 +468,8 @@ in the test container.
   - **`type: drop`**: Discard packets that meet the flow's `match` criteria in
     hardware on raw DPDK or ibverbs. Use `action: {type: drop}` or
     `actions: [{type: drop}]`. A drop rule uses a single action and takes no
-    queue IDs.
+    queue IDs. On raw ibverbs, drop rules take precedence over overlapping
+    queue rules.
   - **`type: queue`**: Steer matched packets to an RX queue.
     - **`id`**: Queue ID under `rx.queues` on the same interface.
     - **`ids`**: Non-empty list of unique queue IDs under `rx.queues` on the same
