@@ -428,6 +428,16 @@ DAQIRI requires an [**NVIDIA SmartNIC**](https://www.nvidia.com/en-us/networking
 
     The script shows the proposed changes, defaults each confirmation to No, and reads back each approved setting. For hugepages, choose a supported page size and the desired total page count. `--set all` offers an increase when the host has less than 500 MiB allocated. Use `--set hugepages` to expand a pool for a specific workload at any allocation level. For MTU, enter the size supported by the entire network path. Approve pause changes only on dedicated lossy raw-Ethernet links whose peers can absorb line rate.
 
+    For startup scripts and other unattended runs, `--yes` approves all changes proposed by the selected `--set` command. The script still logs the proposed settings and checks the values after writing them.
+
+    ```bash
+    sudo ./python/tune_system.py --set mrrs --yes
+    sudo ./python/tune_system.py --set hugepages --yes --hugepage-size-kib 1048576 --hugepage-count 4
+    sudo ./python/tune_system.py --set mtu --yes --mtu 9000
+    ```
+
+    Supply the hugepage size and count for unattended hugepage tuning, the target MTU for unattended MTU tuning, and `--cpus` for unattended IRQ affinity. An unattended `--set all` requires both the hugepage and MTU values. With `--set mlxconfig --yes`, approval covers every applicable firmware change for the selected adapters.
+
     Use the persistent configuration steps below when a runtime setting needs to survive a reboot. Review optional firmware changes separately with `--set mlxconfig`.
 
     ??? abstract "See an example output"
@@ -916,8 +926,13 @@ DAQIRI requires an [**NVIDIA SmartNIC**](https://www.nvidia.com/en-us/networking
     default IRQs off them, it reports whether those settings are active. If
     the saved configuration needs changes, the planner keeps its existing
     isolation masks and IRQ CPU restrictions while adding the requested
-    polling CPUs. For a 12-CPU host with no existing reservations and polling
-    CPUs 8–11, it prints:
+    polling CPUs. An unreadable or unresolved saved source requires a resolved
+    boot entry passed with `--boot-config`. Kernels before Linux 5.18 require a
+    shared isolation mask for `isolcpus` and `nohz_full`. If preserving the saved
+    masks would produce different lists on those kernels, choose a shared
+    polling CPU list that includes the saved isolation CPUs.
+
+    For a 12-CPU host with no existing reservations and polling CPUs 8–11, it prints:
 
     ```bash
     isolcpus=domain,managed_irq,8-11 nohz_full=8-11 rcu_nocbs=8-11 irqaffinity=0-7
@@ -952,7 +967,8 @@ DAQIRI requires an [**NVIDIA SmartNIC**](https://www.nvidia.com/en-us/networking
 
     The script asks for the list if you omit `--cpus`, and offers the current boot
     isolation list as a default. Use `--pci <BDF>` to select a NIC physical function.
-    The script previews the moves and verifies the new affinity after approval.
+    The script previews the writable moves and verifies the new affinity after approval.
+    It reports vectors whose affinity is read-only and skips their writes.
     If `irqbalance` is active, configure it to exclude your polling CPUs so it
     does not undo the changes. Kernel-managed IRQs use the driver's assigned mask
     and the kernel's best-effort `managed_irq` rule. To reapply exact writable IRQ
