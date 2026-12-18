@@ -93,7 +93,6 @@ def test_invalid_resolved_interface_pairs(frontend, raw_ports, pair, match):
     (["--interface", "p0"], "legacy interface flags"),
     (["--role", "client"], "requires local"),
     (["--topology", "hw-loopback"], "requires local"),
-    (["--engine", "dpdk"], "requires local"),
     (["--transport", "roce"], "--engine applies to raw"),
     (["--interface-pair", "p0,p1"] * 7, "at most 8"),
     (["--server-port", "65529", "--queues", "2"], "port range exceeds"),
@@ -404,7 +403,6 @@ def test_invalid_pacing_rate(frontend, capsys, value):
 
 @pytest.mark.parametrize("command", [
     ["lat", *RAW_IBVERBS],
-    ["bw", "--transport", "raw", "--engine", "dpdk", "--topology", "sw-loopback"],
     *(["bw", "--transport", transport, *LOCAL_STREAM] for transport in ("roce", "tcp", "udp")),
 ])
 def test_nonzero_pacing_requires_raw_ibverbs_bandwidth(frontend, capsys, command):
@@ -457,7 +455,6 @@ def test_pacing_configures_transmitting_queues(frontend, raw_ports, topology, ro
     (["bw", *RAW_IBVERBS], False, False),
     (["lat", "--transport", "roce", "--topology", "same-host", "--client-address", "192.0.2.1",
       "--server-address", "192.0.2.2"], True, True),
-    (["lat", "--transport", "raw", "--engine", "dpdk", "--topology", "sw-loopback"], False, False),
     (["lat", *LOCAL_UDP], False, False),
 ])
 def test_polling_defaults_and_overrides(frontend, monkeypatch, command, tx_direct, rx_direct):
@@ -738,20 +735,6 @@ def test_raw_device_bandwidth_prepares_complete_frames_when_eligible(
         assert client["tx"][0]["zero_init"]
 
 
-def test_raw_dpdk_device_payload_requires_host_header(frontend, monkeypatch):
-    topology = importlib.import_module("daqiri_config.perftest")
-    monkeypatch.setattr(topology, "resolve_interface",
-                        lambda name, **_: topology.Interface(name, "0000:03:00.0", "02:00:00:00:00:01"))
-    command = ["bw", "--transport", "raw", "--engine", "dpdk", "--topology", "two-host",
-               "--interface", "p0", "--role", "client", "--peer-mac", "02:00:00:00:00:02",
-               "--control", "127.0.0.1:18500", "--packet-size", "64"]
-    with pytest.raises(frontend.ConfigError, match="CPU-accessible bytes"):
-        frontend.resolve(frontend.parse_args([*command, "--tx-mr", "device:64:4096"]))
-    args = frontend.parse_args([*command, "--tx-mr", "huge:42:4096", "--tx-mr", "device:22:4096"])
-    frontend.resolve(args)
-    assert args.opaque_payload and not args.named_sender
-
-
 def test_named_sender_rx_storage_covers_ethernet_padding(frontend, monkeypatch):
     topology = importlib.import_module("daqiri_config.perftest")
     monkeypatch.setattr(topology, "resolve_interface",
@@ -764,7 +747,7 @@ def test_named_sender_rx_storage_covers_ethernet_padding(frontend, monkeypatch):
         frontend.resolve(args)
 
 
-def test_explicit_size_flags_follow_transport(frontend):
+def test_explicit_size_flags_follow_transport(frontend, raw_ports):
     message = frontend.parse_args(["bw", *LOCAL_UDP, "--message-size", "1400"])
     legacy = frontend.parse_args(["bw", *LOCAL_UDP, "--size", "1400"])
     for args in (message, legacy):
@@ -774,14 +757,15 @@ def test_explicit_size_flags_follow_transport(frontend):
 
     with pytest.raises(frontend.ConfigError, match="require raw Ethernet"):
         frontend.resolve(frontend.parse_args(["bw", *LOCAL_UDP, "--packet-size", "1400"]))
-    dpdk = frontend.parse_args([
-        "bw", "--transport", "raw", "--engine", "dpdk", "--topology", "sw-loopback",
+    raw = frontend.parse_args([
+        "bw", *RAW_IBVERBS,
         "--message-size", "1400",
     ])
-    frontend.resolve(dpdk)
-    config = frontend.build_config(dpdk, 0, hardware=False, rtt=False)["perftest"]
-    assert (config["size"], config["message_size"], config["named_sender"]) == (1442, 1400, False)
-    assert dpdk.tx_mr[0].buf_size == dpdk.rx_mr[0].buf_size == 1442
+    frontend.resolve(raw)
+    config = frontend.build_config(raw, 0, hardware=False, rtt=False)["perftest"]
+    assert (config["size"], config["message_size"], config["named_sender"]) == (1442, 1400, True)
+    assert raw.tx_mr[0].buf_size == 1400
+    assert raw.rx_mr[0].buf_size == 1442
     with pytest.raises(SystemExit):
         frontend.parse_args(["bw", *LOCAL_UDP, "--packet-size", "128", "--message-size", "64"])
 
@@ -844,9 +828,9 @@ def test_roce_large_message_buffer_defaults(frontend, size, extra, expected):
 @pytest.mark.parametrize(("transport_args", "size_args", "match"), [
     (LOCAL_UDP, ["--message-size", "65508"], "between 1 and 65507 bytes"),
     (LOCAL_UDP, ["--rx-mr", "host:65536:32"], "UDP buffer size must not exceed 65535"),
-    (["--transport", "raw", "--engine", "dpdk", "--topology", "sw-loopback"],
+    (RAW_IBVERBS,
      ["--packet-size", "9101"], "between 64 and 9100 bytes"),
-    (["--transport", "raw", "--engine", "dpdk", "--topology", "sw-loopback"],
+    (RAW_IBVERBS,
      ["--message-size", "9059"], "between 1 and 9058 bytes"),
 ])
 def test_datagram_and_raw_size_limits(frontend, transport_args, size_args, match):

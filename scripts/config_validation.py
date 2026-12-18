@@ -11,7 +11,7 @@ from typing import Any
 import yaml
 
 
-KNOWN_ENGINES = frozenset(("socket", "dpdk", "ibverbs"))
+KNOWN_ENGINES = frozenset(("socket", "ibverbs"))
 ENGINE_QUERY_ERROR = "Cannot determine the validator's compiled engines."
 NO_SUPPORTED_CONFIGURATIONS = "No configurations are supported by this validator."
 
@@ -59,8 +59,8 @@ def required_engines(document: Any) -> frozenset[str] | None:
     explicit_engine = config.get("engine")
     if stream_type == "raw":
         if explicit_engine in (None, "", "default"):
-            return frozenset(("dpdk", "ibverbs"))
-        if explicit_engine in ("dpdk", "ibverbs"):
+            return frozenset(("ibverbs",))
+        if explicit_engine == "ibverbs":
             return frozenset((explicit_engine,))
         return None
 

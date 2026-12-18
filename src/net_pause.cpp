@@ -129,8 +129,7 @@ void read_pause_counters_into(const IoctlSocket& sock, const std::string& netdev
 }
 
 /// Per-port counter baseline taken at init. Process-global because there is only
-/// ever one active Engine, and because the DPDK stats dump is static and cannot
-/// reach engine state. Guarded since init and teardown may run on other threads.
+/// ever one active Engine. Init and teardown may run on different threads.
 std::mutex g_baseline_mutex;
 std::map<int, PauseState> g_baseline;
 

@@ -1226,8 +1226,7 @@ Status rdma_repost_receive_batch(uintptr_t conn_id, BurstParams* const* bursts, 
  * @param interface_name Interface name from config
  * @param reorder_name Reorder config name from
  * interfaces[].rx.reorder_configs[]
- * @param stream CUDA stream used for this plan. CPU reorder plans do not
- * require a stream.
+ * @param stream CUDA stream used for the software GPU reorder plan.
  * @return Status indicating success or failure
  */
 Status set_reorder_cuda_stream(const std::string &interface_name,
@@ -1855,8 +1854,8 @@ template <> struct YAML::convert<daqiri::NetworkConfig> {
             const auto& rx = intf["rx"];
             if (!daqiri::detail::validate_yaml_mapping_keys(
                     rx,
-                    {"flow_isolation", "dynamic_flow_capacity", "hardware_timestamps", "queues",
-                     "flows", "flex_items", "reorder_configs"},
+                    {"flow_isolation", "hardware_timestamps", "queues", "flows", "flex_items",
+                     "reorder_configs"},
                     "daqiri.cfg.interfaces[].rx")) {
               return false;
             }
@@ -1877,12 +1876,6 @@ template <> struct YAML::convert<daqiri::NetworkConfig> {
             if (!daqiri::detail::parse_optional_yaml_scalar(rx, "hardware_timestamps", false,
                                                             rx_cfg.hardware_timestamps_,
                                                             "daqiri.cfg.interfaces[].rx")) {
-              return false;
-            }
-
-            if (!daqiri::detail::parse_optional_yaml_integer(
-                    rx, "dynamic_flow_capacity", daqiri::DEFAULT_DYNAMIC_FLOW_CAPACITY,
-                    rx_cfg.dynamic_flow_capacity_, "daqiri.cfg.interfaces[].rx")) {
               return false;
             }
 

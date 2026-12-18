@@ -17,21 +17,10 @@
 
 #pragma once
 
-// A bounded, lock-free ring buffer of void* pointers. This is a direct,
-// dependency-free reimplementation of the classic DPDK rte_ring algorithm
-// (four monotonic head/tail cursors: prod_head/prod_tail/cons_head/cons_tail)
-// so that daqiri_common and the non-DPDK engines (rdma, ibverbs, socket) no
-// longer need libdpdk just for a fast pointer ring.
-//
-// Semantics mirror rte_ring exactly:
-//   * capacity is a power of two; the usable count is capacity-1 (one slot is
-//     reserved to disambiguate full from empty), so a ring sized
-//     round_up_pow2(n+1) holds n items -- the same sizing rule callers used
-//     with rte_align32pow2(n+1).
-//   * bulk enqueue/dequeue are all-or-nothing: they move exactly n items or 0.
-//   * MPMC (multi-producer/multi-consumer) and SPSC (single on both ends)
-//     modes are selected at creation, matching rte_ring's
-//     RING_F_SP_ENQ | RING_F_SC_DEQ flags.
+// A bounded, lock-free ring of pointers using the four-cursor DPDK rte_ring
+// algorithm. Capacity is rounded up to a power of two and one slot is reserved
+// to distinguish full from empty. Bulk operations transfer all requested items
+// or none. Select MPMC or SPSC when creating the ring.
 
 #include <atomic>
 #include <cstddef>
@@ -52,8 +41,7 @@ enum class RingMode { MPMC, SPSC };
 namespace detail {
 
 // Bind [p, p+bytes) to NUMA node `node` and fault the pages in there now, so the
-// allocation lands on the same node DPDK's socket-aware allocators (rte_ring /
-// rte_mempool with rte_socket_id()) used. No-op when libnuma was not compiled in
+// allocation lands on the configured node. No-op when libnuma was not compiled in
 // (DAQIRI_HAVE_NUMA=0) or `node` < 0 -- the pages then follow the kernel's
 // default first-touch policy, which may place them off-node and cost bandwidth
 // on multi-socket / GPU-host-NUMA systems.
@@ -79,8 +67,6 @@ inline void numa_bind(void* p, size_t bytes, int node) {
 }
 
 // Resolve the NUMA node a CPU core belongs to, or -1 if unknown / libnuma absent.
-// Used to mirror DPDK's rte_socket_id() (the master lcore's node) for the pools
-// and rings.
 inline int numa_node_for_cpu(int cpu) {
 #if DAQIRI_HAVE_NUMA
   if (cpu >= 0 && numa_available() != -1) {
@@ -95,7 +81,7 @@ inline int numa_node_for_cpu(int cpu) {
 }
 
 // Spin-wait hint while another producer/consumer finishes publishing its
-// reserved slots. Matches rte_pause().
+// reserved slots.
 inline void ring_cpu_pause() {
 #if defined(__x86_64__) || defined(__i386__)
   __builtin_ia32_pause();

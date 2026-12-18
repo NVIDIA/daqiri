@@ -83,26 +83,24 @@ def generated_matrix() -> dict[str, dict[str, Any]]:
         for role, document in generate_socket_pair(_socket_spec(transport)).items():
             documents[f"socket-{transport}-{role}"] = document
 
-    for engine in ("dpdk", "ibverbs"):
-        for transform in ("none", "vlan", "vxlan", "gre", "nvgre"):
-            documents[f"raw-{engine}-{transform}"] = generate_raw_pair(
-                _raw_spec(engine=engine, transform=transform)
-            )
+    for transform in ("none", "vlan", "vxlan", "gre", "nvgre"):
+        documents[f"raw-ibverbs-{transform}"] = generate_raw_pair(
+            _raw_spec(engine="ibverbs", transform=transform)
+        )
 
-    for engine in ("dpdk", "ibverbs"):
-        for include_benchmark in (True, False):
-            documents[f"raw-{engine}-two-pairs-{include_benchmark}"] = generate_raw_pairs([
-                _raw_spec(engine=engine, include_benchmark=include_benchmark),
-                _raw_spec(engine=engine, include_benchmark=include_benchmark,
-                          tx_address="0002:01:00.0", rx_address="0002:01:00.1",
-                          tx_queue_cores=(10,), rx_queue_cores=(11,),
-                          tx_worker_cores=(12,), rx_worker_cores=(13,)),
-            ])
+    for include_benchmark in (True, False):
+        documents[f"raw-ibverbs-two-pairs-{include_benchmark}"] = generate_raw_pairs([
+            _raw_spec(engine="ibverbs", include_benchmark=include_benchmark),
+            _raw_spec(engine="ibverbs", include_benchmark=include_benchmark,
+                      tx_address="0002:01:00.0", rx_address="0002:01:00.1",
+                      tx_queue_cores=(10,), rx_queue_cores=(11,),
+                      tx_worker_cores=(12,), rx_worker_cores=(13,)),
+        ])
 
     for tx_count, rx_count in ((1, 1), (1, 2), (2, 1), (2, 2)):
         documents[f"raw-mq-{tx_count}x{rx_count}"] = generate_raw_pair(
             _raw_spec(
-                engine="dpdk",
+                engine="ibverbs",
                 memory_kind="host_pinned",
                 tx_queue_cores=tuple(range(10, 10 + tx_count)),
                 rx_queue_cores=tuple(range(20, 20 + rx_count)),
@@ -117,10 +115,6 @@ def generated_matrix() -> dict[str, dict[str, Any]]:
         _raw_spec(include_benchmark=False, tx_eth_src=False, buffer_size=8064)
     )
     return documents
-
-
-def _explicit_engine(document: dict[str, Any]) -> str | None:
-    return document.get("daqiri", {}).get("cfg", {}).get("engine")
 
 
 def _rendered_matrix() -> bytes:
@@ -153,11 +147,6 @@ def main() -> int:
             "acceptance checks"
         ),
     )
-    parser.add_argument(
-        "--exclude-dpdk",
-        action="store_true",
-        help="skip profiles that explicitly require DPDK",
-    )
     parser.add_argument("--emit-matrix", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
 
@@ -184,8 +173,7 @@ def main() -> int:
     documents = {
         name: document
         for name, document in generated_matrix().items()
-        if (not args.exclude_dpdk or _explicit_engine(document) != "dpdk")
-        and supports_engines(document, available_engines)
+        if supports_engines(document, available_engines)
     }
     if not documents:
         print(NO_SUPPORTED_CONFIGURATIONS, file=sys.stderr)

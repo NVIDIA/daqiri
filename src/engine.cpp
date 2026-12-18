@@ -17,9 +17,6 @@
 
 #include "src/engine.h"
 // Include the appropriate headers based on which DAQIRI_ENGINE types are defined
-#if DAQIRI_ENGINE_DPDK
-#include "src/engines/dpdk/daqiri_dpdk_engine.h"
-#endif
 #if DAQIRI_ENGINE_SOCKET
 #include "src/engines/socket/daqiri_socket_engine.h"
 #endif
@@ -44,7 +41,6 @@
 #include <exception>
 #include <fstream>
 #include <limits>
-#include <random>
 #include <regex>
 #include <sstream>
 #include <string>
@@ -281,19 +277,6 @@ Engine::~Engine() {
 }
 
 void Engine::free_memory_regions() noexcept {
-  // DPDK's external-memory descriptors must be released before their backing
-  // allocations. EAL-backed HUGE allocations themselves are released by
-  // rte_eal_cleanup(), which runs in DpdkEngine before this base destructor.
-  ext_pktmbufs_.clear();
-  // Safety net for partial teardown. Normal DPDK shutdown closes these after
-  // rte_eal_cleanup(), then clears the vector before reaching this destructor.
-  for (const int fd : ext_dmabuf_fds_) {
-    if (fd >= 0) {
-      close(fd);
-    }
-  }
-  ext_dmabuf_fds_.clear();
-
   for (auto& [name, region] : ar_) {
     (void)name;
     if (region.ptr_ == nullptr) {
@@ -337,7 +320,6 @@ void Engine::free_memory_regions() noexcept {
                            name, std::strerror(errno));
         }
         break;
-      case AllocRegion::Deallocator::EAL:
       case AllocRegion::Deallocator::NONE:
         break;
     }
@@ -361,35 +343,9 @@ void Engine::free_memory_regions() noexcept {
   hugepage_arenas_.clear();
 }
 
-std::string Engine::generate_random_string(int len) {
-  constexpr char tokens[] = "abcdefghijklmnopqrstuvwxyz";
-  if (len <= 0) { return {}; }
-
-  std::random_device random_device;
-  const auto timestamp = static_cast<uint64_t>(
-      std::chrono::steady_clock::now().time_since_epoch().count());
-  std::seed_seq seed{
-      random_device(),
-      random_device(),
-      static_cast<uint32_t>(timestamp),
-      static_cast<uint32_t>(timestamp >> 32U),
-      static_cast<uint32_t>(getpid()),
-  };
-  std::mt19937 rng(seed);
-  std::uniform_int_distribution<size_t> dist(0, sizeof(tokens) - 2);
-
-  std::string tmp;
-  tmp.reserve(static_cast<size_t>(len));
-  for (int i = 0; i < len; i++) { tmp += tokens[dist(rng)]; }
-
-  return tmp;
-}
-
 EngineType EngineFactory::get_default_engine_type() {
 #if DAQIRI_ENGINE_IBVERBS
   return EngineType::IBVERBS;
-#elif DAQIRI_ENGINE_DPDK
-  return EngineType::DPDK;
 #elif DAQIRI_ENGINE_SOCKET
   return EngineType::SOCKET;
 #elif DAQIRI_ENGINE_RDMA
@@ -402,11 +358,6 @@ EngineType EngineFactory::get_default_engine_type() {
 std::unique_ptr<Engine> EngineFactory::create_instance(EngineType type) {
   std::unique_ptr<Engine> _engine;
   switch (type) {
-#if DAQIRI_ENGINE_DPDK
-    case EngineType::DPDK:
-      _engine = std::make_unique<DpdkEngine>();
-      break;
-#endif
 #if DAQIRI_ENGINE_SOCKET
     case EngineType::SOCKET:
       _engine = std::make_unique<SocketEngine>();
@@ -672,14 +623,11 @@ Status Engine::populate_pool(daqiri::Ring* ring, const std::string& mr_name) {
 }
 
 // Round `value` up to the next multiple of `align`, which must be a power of two.
-// Replaces DPDK's RTE_ALIGN_CEIL so engine.cpp carries no libdpdk dependency.
 static inline size_t align_ceil(size_t value, size_t align) {
   return (value + (align - 1)) & ~(align - 1);
 }
 
-// Bind [p, p+bytes) to NUMA node `numa` (>=0) when libnuma is available, so a
-// kind: HUGE region lands on the same node DPDK's rte_malloc_socket(mr.affinity_)
-// used. The caller populates the mapping only after this policy is installed.
+// Bind a hugepage mapping to its configured NUMA node before populating it.
 // No-op without libnuma or for numa < 0.
 static bool bind_region_numa(void* p, size_t bytes, int numa) {
 #if DAQIRI_HAVE_NUMA
@@ -901,10 +849,6 @@ static HugepageAllocation allocate_hugetlb_arena(size_t bytes, int numa) {
 
 void* Engine::alloc_huge(size_t bytes, int numa, AllocRegion::Deallocator* deallocator,
                          size_t* mapped_size) {
-  // Base (non-DPDK) implementation: kind: HUGE means explicit hugetlb memory.
-  // It never silently degrades to regular or transparent-hugepage memory.
-  // The DPDK engine overrides this to use rte_malloc_socket (EAL hugepages,
-  // IOVA-contiguous for the NIC) -- see DpdkEngine::alloc_huge.
   if (deallocator == nullptr || mapped_size == nullptr) {
     return nullptr;
   }
@@ -1033,10 +977,8 @@ Status Engine::allocate_memory_regions() {
         return Status::INVALID_PARAMETER;
       }
       size_t alignment = get_alignment(mr.second.kind_);
-      if (cfg_.common_.engine_type == EngineType::DPDK) {
-        alignment = GPU_PAGE_SIZE;
-      } else if (cfg_.common_.engine_type == EngineType::IBVERBS &&
-                 mr.second.kind_ == MemoryKind::DEVICE) {
+      if (cfg_.common_.engine_type == EngineType::IBVERBS &&
+          mr.second.kind_ == MemoryKind::DEVICE) {
         alignment = static_cast<size_t>(sysconf(_SC_PAGESIZE));
       }
       if ((reinterpret_cast<uintptr_t>(external->second.data) % alignment) != 0) {
@@ -1257,20 +1199,6 @@ Status Engine::allocate_memory_regions() {
   return Status::SUCCESS;
 }
 
-int Engine::numa_from_mem(const MemoryRegionConfig& mr) const {
-  if (mr.kind_ == MemoryKind::DEVICE) {
-    int val;
-    if (cudaDeviceGetAttribute(&val, cudaDevAttrHostNumaId, mr.affinity_) != cudaSuccess) {
-      DAQIRI_LOG_ERROR("Failed to get NUMA node from device {}", mr.affinity_);
-      return -1;
-    }
-
-    return val;
-  } else {
-    return mr.affinity_;
-  }
-}
-
 /**
  * @brief Generic implementation of get_port_id that looks up port in config
  * This is a final method that cannot be overridden by subclasses.
@@ -1314,8 +1242,7 @@ bool validate_network_config(const NetworkConfig& config) {
   std::set<std::string> mr_names;
   std::set<std::string> q_mr_names;
   std::unordered_set<FlowId> static_rx_flow_ids;
-  const bool tunnel_supported_engine = config.common_.engine_type == EngineType::DPDK ||
-                                       config.common_.engine_type == EngineType::IBVERBS;
+  const bool tunnel_supported_engine = config.common_.engine_type == EngineType::IBVERBS;
 
   if (config.common_.stream_type == StreamType::RAW && config.ifs_.size() > MAX_INTERFACES) {
     DAQIRI_LOG_ERROR("Raw Ethernet supports at most {} interfaces", MAX_INTERFACES);
@@ -1327,6 +1254,12 @@ bool validate_network_config(const NetworkConfig& config) {
        config.common_.engine_type != EngineType::IBVERBS)) {
     DAQIRI_LOG_ERROR(
         "Hardware loopback is supported only for stream_type 'raw' with engine 'ibverbs'");
+    pass = false;
+  }
+
+  if (config.common_.loopback_ == LoopbackType::LOOPBACK_TYPE_SW &&
+      config.common_.stream_type != StreamType::PCIE) {
+    DAQIRI_LOG_ERROR("Software loopback is supported only for stream_type 'pcie'");
     pass = false;
   }
 
@@ -1572,9 +1505,10 @@ bool validate_network_config(const NetworkConfig& config) {
       }
       if (has_transform &&
           (config.common_.stream_type != StreamType::RAW || !tunnel_supported_engine)) {
-        DAQIRI_LOG_ERROR("RX flow '{}' uses tunnel/VLAN actions, which are supported only for raw "
-                         "DPDK or raw ibverbs engines",
-                         flow.name_);
+        DAQIRI_LOG_ERROR(
+            "RX flow '{}' uses tunnel/VLAN actions, which are supported only for "
+            "raw ibverbs",
+            flow.name_);
         pass = false;
       }
       size_t rx_overhead = 0;
@@ -1596,6 +1530,10 @@ bool validate_network_config(const NetworkConfig& config) {
     }
 
     for (const auto& reorder : intf.rx_.reorder_configs_) {
+      if (reorder.reorder_engine_ == "sw" && reorder.reorder_type_ != "gpu") {
+        DAQIRI_LOG_ERROR("Software reorder '{}' requires reorder_type: gpu", reorder.name_);
+        pass = false;
+      }
       for (const FlowId flow_id : reorder.flow_ids_) {
         if (rss_flow_ids.find(flow_id) != rss_flow_ids.end()) {
           DAQIRI_LOG_ERROR(
@@ -1671,9 +1609,10 @@ bool validate_network_config(const NetworkConfig& config) {
       }
       if (has_transform &&
           (config.common_.stream_type != StreamType::RAW || !tunnel_supported_engine)) {
-        DAQIRI_LOG_ERROR("TX flow '{}' uses tunnel/VLAN actions, which are supported only for raw "
-                         "DPDK or raw ibverbs engines",
-                         flow.name_);
+        DAQIRI_LOG_ERROR(
+            "TX flow '{}' uses tunnel/VLAN actions, which are supported only for "
+            "raw ibverbs",
+            flow.name_);
         pass = false;
       }
       if (max_tx_payload_frame + tx_overhead > kTunnelMaxFrameSize) {

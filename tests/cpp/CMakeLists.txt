@@ -14,7 +14,7 @@ target_include_directories(daqiri_init_validation_test PRIVATE ${PROJECT_SOURCE_
 
 if(NOT BUILD_SHARED_LIBS AND UNIX AND NOT APPLE)
   set(DAQIRI_TEST_STATIC_LIBS daqiri::daqiri)
-  foreach(engine IN ITEMS dpdk socket rdma ibverbs pcie)
+  foreach(engine IN ITEMS socket rdma ibverbs pcie)
     if(TARGET daqiri_${engine})
       list(APPEND DAQIRI_TEST_STATIC_LIBS daqiri_${engine})
     endif()
@@ -236,8 +236,7 @@ if(DAQIRI_IBVERBS_DLOPEN AND TARGET daqiri_raw_verbs_glue)
     ENVIRONMENT "DAQIRI_RDMA_GLUE_DIR=${CMAKE_CURRENT_BINARY_DIR}/missing-glue")
 endif()
 
-if(DAQIRI_IBVERBS_DLOPEN AND TARGET daqiri_raw_verbs_glue AND NOT BUILD_SHARED_LIBS
-   AND NOT TARGET daqiri_dpdk)
+if(DAQIRI_IBVERBS_DLOPEN AND TARGET daqiri_raw_verbs_glue AND NOT BUILD_SHARED_LIBS)
   find_program(DAQIRI_TEST_PKG_CONFIG pkg-config REQUIRED)
   find_program(DAQIRI_TEST_READELF readelf REQUIRED)
   add_test(NAME daqiri_rdma_static_install

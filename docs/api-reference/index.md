@@ -28,7 +28,7 @@ the language API operates on that topology and, where supported, can extend it e
 The APIs do **not** discover queues, memory, or flow steering rules on their
 own. The startup configuration remains the source of truth for stream-type,
 engine, endpoint selection, and immutable static flows. Applications may then
-add and delete RX flow rules on raw DPDK or raw ibverbs. The raw ibverbs engine
+add and delete RX flow rules on raw ibverbs. The raw ibverbs engine
 also accepts explicit runtime memory-region and RX/TX queue creation and
 drain-based deletion through the C++ and Python APIs. A newly added RX queue
 does not receive traffic until a dynamic flow targets it, and that flow must be

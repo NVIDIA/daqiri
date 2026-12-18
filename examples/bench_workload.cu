@@ -356,7 +356,7 @@ void* GpuWorkload::record_event() {
   if (!enabled()) {
     return nullptr;
   }
-  // Lazily create the pool on first use so the run()+sync() callers (DPDK/socket)
+  // Lazily create the pool on first use so the run()+sync() callers (socket)
   // that never record events pay nothing.
   if (event_pool_.empty()) {
     event_pool_.reserve(kEventPoolSize);

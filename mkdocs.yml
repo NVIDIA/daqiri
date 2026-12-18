@@ -73,6 +73,7 @@ nav:
   - Tutorials:
     - System Configuration: tutorials/system_configuration.md
     - Bare-Metal CMake Build: tutorials/bare-metal-cmake-build.md
+    - Migrate from DPDK: tutorials/migrate-from-dpdk.md
     - Configuration YAML Walkthrough: tutorials/configuration-walkthrough.md
     - Capture and Replay UDP Traffic: tutorials/pcap-replay.md
     - DAQIRI + Holoscan SDK (HSDK) Integration: tutorials/daqiri-holoscan-integration.md

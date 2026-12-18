@@ -41,7 +41,7 @@ while the PHY counters remain flat.
 1. Build the examples with the engines you plan to test. The default container build enables every stream type:
 
     ```bash
-    BASE_TARGET=dpdk DAQIRI_ENGINE="dpdk ibverbs" scripts/build-container.sh
+    BASE_TARGET=rdma DAQIRI_ENGINE="ibverbs" scripts/build-container.sh
     ```
 
 2. Pick the physical pair or host pair that should carry the traffic. For same-host Spark wire tests, prefer a client namespace and a server namespace so the route cannot silently fall back to loopback.
@@ -62,8 +62,8 @@ pages below.
 ## Page map
 
 - [Socket and RDMA Benchmarking](socket_benchmarking.md) covers Linux TCP/UDP and RoCE/RDMA runs with matching client/server namespace setup.
-- [Raw Ethernet Benchmarking](raw_benchmarking.md) covers the DPDK/raw Ethernet examples, hugepage sizing, physical loopback configuration, and raw benchmark troubleshooting.
-- [Performance: IGX Thor](performance-igx-thor.md) reports 200 GbE cabled-loopback DPDK, raw ibverbs, RoCE, TCP, UDP, and GPU-workload measurements.
+- [Raw Ethernet Benchmarking](raw_benchmarking.md) covers the raw Ethernet examples, hugepage sizing, physical loopback configuration, and raw benchmark troubleshooting.
+- [Performance: IGX Thor](performance-igx-thor.md) reports 200 GbE cabled-loopback raw ibverbs, RoCE, TCP, UDP, and GPU-workload measurements.
 - [Performance: DGX Spark](performance-dgx-spark.md) reports cross-host and single-host cabled-loopback measurements on DGX Spark.
 - [PCIe / GPUDirect Benchmarking](pcie_benchmarking.md) covers the software-loopback smoke test, GPU-buffer ownership, and PCIe completion protocol.
 - [Understanding the Configuration File](../tutorials/configuration-walkthrough.md) explains the YAML fields once you have selected the stream type and example config.

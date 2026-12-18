@@ -206,9 +206,7 @@ def is_any_integrated_gpu():
 def _dmabuf_gpu_path_available():
     """
     Returns True if the kernel exposes the dma-buf path that recent NVIDIA drivers
-    use for GPUDirect in place of nvidia-peermem. The patched DPDK shipped with
-    this repo (dpdk_patches/dmabuf.patch) takes this path on platforms that
-    expose it, which is why peermem is not required there.
+    use for GPUDirect in place of nvidia-peermem.
     """
     return os.path.exists("/dev/dma_heap/system")
 
@@ -237,10 +235,7 @@ def check_peermem_kernel():
         elif _dmabuf_gpu_path_available():
             logging.info(
                 "nvidia-peermem module is not loaded, but /dev/dma_heap/system is "
-                "available. The patched DPDK shipped with this repo "
-                "(dpdk_patches/dmabuf.patch) takes the dma-buf GPUDirect path on "
-                "platforms that expose it and does not need peermem. If you are "
-                "building DAQIRI against stock DPDK, load nvidia-peermem."
+                "available. Raw ibverbs uses DMA-BUF for device memory."
             )
         else:
             logging.warning("nvidia-peermem module is not loaded. GPUDirect may not work.")
@@ -580,8 +575,7 @@ def check_numa():
     """
     Checks for libnuma, which DAQIRI uses (optionally) to pin its lock-free
     rings and object pools -- and kind: HUGE memory regions -- to a specific
-    NUMA node, matching the placement DPDK gets from rte_socket_id() /
-    rte_malloc_socket(). libnuma is an optional build/runtime dependency: when it
+    NUMA node. libnuma is an optional build/runtime dependency: when it
     is missing, DAQIRI still works but those allocations follow the kernel's
     first-touch policy and may land off-node, costing memory bandwidth in some
     situations (most noticeably on multi-socket hosts and when the NIC/GPU and
@@ -619,7 +613,7 @@ def check_numa():
         "instead of being pinned to a chosen node. This can cost memory bandwidth in some "
         "situations -- especially when the NIC/GPU and the polling cores are on different NUMA "
         "nodes. Install libnuma (e.g. 'apt-get install libnuma-dev') and rebuild to enable "
-        "NUMA-aware allocation that matches DPDK."
+        "NUMA-aware allocation."
     )
     return False
 

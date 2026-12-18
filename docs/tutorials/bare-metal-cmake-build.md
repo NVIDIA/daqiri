@@ -5,13 +5,13 @@ hide:
 
 # Bare-Metal CMake Build
 
-This tutorial walks you through a complete bare-metal DAQIRI build on a Linux host, from verifying the kernel, driver, NIC, and CUDA prerequisites, through building a patched DPDK from source, configuring DAQIRI with CMake, installing the library, and recovering from the most common failure modes.
+This tutorial walks you through a complete bare-metal DAQIRI build on a Linux host, from verifying the kernel, driver, NIC, and CUDA prerequisites, through configuring DAQIRI with CMake, installing the library, and recovering from the most common failure modes.
 
 It is the long-form companion to the five-line `cmake` snippet in [Getting Started](../getting-started.md#build-the-daqiri-library).
 
 !!! tip "Prefer the container build"
 
-    The [container build](../getting-started.md#build-the-daqiri-library) ships a dmabuf-patched DPDK and all user-space dependencies pre-installed. It is the recommended path for most users. Use this bare-metal tutorial when:
+    The [container build](../getting-started.md#build-the-daqiri-library) ships the required user-space dependencies. It is the recommended path for most users. Use this bare-metal tutorial when:
 
     - your host distribution or CUDA stack is fixed and you cannot run a container;
     - you are packaging DAQIRI into another product that already provides a runtime image;
@@ -50,7 +50,7 @@ Before installing anything, run the checks below and resolve any failures. They 
 
 ??? failure "`/proc/config.gz` does not exist"
 
-    Some kernels don't expose `/proc/config.gz` (notably the IGX/Tegra kernel). Try `grep CONFIG_DMA_SHARED_BUFFER /boot/config-$(uname -r)` instead. The expected value is `=y`. Without dma-buf support the patched DPDK built in [Step 3](#step-3-build-dpdk-with-daqiri-patches) cannot register GPU memory regions and DAQIRI will fall back to the legacy peermem path.
+    Some kernels don't expose `/proc/config.gz` (notably the IGX/Tegra kernel). Try `grep CONFIG_DMA_SHARED_BUFFER /boot/config-$(uname -r)` instead. The expected value is `=y`. Device-backed raw Ethernet buffers require DMA-BUF support.
 
 ## Step 1: Configure the DOCA APT repository
 
@@ -116,7 +116,7 @@ Run the tab that matches your platform.
 
 ## Step 2: Install build tooling and RDMA libraries
 
-The package list below mirrors the `base`, `base-deps`, and `dpdk` stages of the [Dockerfile](https://github.com/NVIDIA/daqiri/blob/main/Dockerfile) and is the minimum needed for the recipe that follows.
+The package list below mirrors the `base`, `base-deps`, and `rdma` stages of the [Dockerfile](https://github.com/NVIDIA/daqiri/blob/main/Dockerfile) and is the minimum needed for the recipe that follows.
 
 ```bash
 sudo apt update
@@ -128,8 +128,6 @@ sudo apt install -y --no-install-recommends \
     gnupg \
     pkg-config \
     ninja-build \
-    meson \
-    python3-pyelftools \
     libnuma-dev \
     libibverbs-dev \
     librdmacm-dev \
@@ -160,7 +158,7 @@ cmake --version   # expect >= 3.20
 
 !!! tip "Copy/paste safety"
 
-    The `KITWARE_LINE` shell variable above (and the `DISABLE_DRIVERS` variable in [Step 3.3](#33-configure-build-and-install)) keep long single-line strings off the terminal so a copy/paste that wraps a line break into the middle of the string does not silently truncate the argument. If you paste the literal `echo ...` or `meson setup ...` commands instead, verify the resulting file/command actually contains what you intended before continuing.
+    The `KITWARE_LINE` variable keeps the repository entry on a single line. Check the resulting file before continuing.
 
 ??? note "Optional: Python bindings"
 
@@ -174,98 +172,23 @@ cmake --version   # expect >= 3.20
 
     Skip this unless you plan to enable `-DDAQIRI_ENABLE_GDS=ON`. The cuFile headers and `libcufile` are installed as part of the CUDA Toolkit (`cuda-toolkit-*` metapackage) and need no separate apt step. Runtime verification is covered in [`DAQIRI_ENABLE_GDS`: cuFile burst writes](#daqiri_enable_gds-cufile-burst-writes).
 
-## Step 3: Build DPDK with DAQIRI patches
+## Step 3: Configure DAQIRI with CMake
 
-DAQIRI requires DPDK with the two patches in [`dpdk_patches/`](https://github.com/NVIDIA/daqiri/blob/main/dpdk_patches): `dmabuf.patch` enables GPUDirect through the kernel dma-buf interface (so `nvidia-peermem` is **not** required), and `dpdk.nvidia.patch` adds the NVIDIA-specific changes consumed by the DPDK engine. The recipe below is the literal sequence run by the `dpdk` stage of the [Dockerfile](https://github.com/NVIDIA/daqiri/blob/main/Dockerfile).
-
-### 3.1 Clone DAQIRI
-
-You need the repository for `dpdk_patches/` regardless of whether you also build DAQIRI from this clone in [Step 4](#step-4-configure-daqiri-with-cmake).
+Clone DAQIRI with its dependencies, then configure from the repository root.
 
 ```bash
-git clone https://github.com/NVIDIA/daqiri.git
+git clone --recurse-submodules https://github.com/NVIDIA/daqiri.git
 cd daqiri
 ```
-
-### 3.2 Download and patch DPDK 25.11
-
-```bash
-DPDK_VERSION=25.11
-DAQIRI_REPO_DIR=$PWD   # remember the daqiri clone path before we cd away
-
-curl -fsSL https://fast.dpdk.org/rel/dpdk-${DPDK_VERSION}.tar.xz -o /tmp/dpdk-${DPDK_VERSION}.tar.xz
-tar xf /tmp/dpdk-${DPDK_VERSION}.tar.xz -C /tmp
-cd /tmp/dpdk-${DPDK_VERSION}
-
-# `git apply` is used instead of `patch -p1` because:
-#   1. `dmabuf.patch` carries `.mailmap` and release-notes hunks that conflict on
-#      a stock tarball, and they must be excluded. GNU `patch` 2.7.x does not
-#      accept `--exclude=`; only `git apply` does.
-#   2. `git apply` does not actually require the working directory to be a git
-#      repo, so it works on an extracted tarball as-is.
-git apply \
-    --exclude=.mailmap \
-    --exclude='doc/guides/rel_notes/release_26_03.rst' \
-    "${DAQIRI_REPO_DIR}/dpdk_patches/dmabuf.patch"
-git apply "${DAQIRI_REPO_DIR}/dpdk_patches/dpdk.nvidia.patch"
-```
-
-### 3.3 Configure, build, and install
-
-The `meson setup` flags below match the container build. The `disable_drivers` list trims drivers DAQIRI never uses, cutting build time and the installed footprint. It is kept in a shell variable so the long comma-separated string is not at risk of being truncated by terminal copy/paste line-wrapping.
-
-```bash
-DPDK_BUILD_DIR=/tmp/dpdk-build
-DPDK_INSTALL_PREFIX=/usr/local
-
-DISABLE_DRIVERS='baseband/*,bus/ifpga/*,common/cpt,common/dpaax,common/iavf,common/octeontx,common/octeontx2,crypto/nitrox,net/ark,net/atlantic,net/avp,net/axgbe,net/bnx2x,net/bnxt,net/cxgbe,net/e1000,net/ena,net/enic,net/fm10k,net/hinic,net/hns3,net/i40e,net/ixgbe,vdpa/ifc,net/igc,net/liquidio,net/mana,net/netvsc,net/nfp,net/qede,net/sfc,net/thunderx,net/vdev_netvsc,net/vmxnet3,regex/octeontx2'
-
-meson setup ${DPDK_BUILD_DIR} \
-    --prefix=${DPDK_INSTALL_PREFIX} \
-    -Dtests=false \
-    -Dplatform=generic \
-    -Denable_docs=false \
-    -Ddisable_drivers="${DISABLE_DRIVERS}"
-
-cd ${DPDK_BUILD_DIR}
-ninja
-sudo meson install
-sudo ldconfig
-```
-
-### 3.4 Verify
-
-```bash
-pkg-config --modversion libdpdk   # expect 25.11.x
-pkg-config --libs libdpdk         # should print -lrte_eal -lrte_mbuf ... etc.
-```
-
-If `pkg-config` cannot find `libdpdk`, add the install location to its search path:
-
-```bash
-export PKG_CONFIG_PATH=/usr/local/lib/pkgconfig:/usr/local/lib/x86_64-linux-gnu/pkgconfig:${PKG_CONFIG_PATH:-}
-```
-
-(Replace `x86_64-linux-gnu` with `aarch64-linux-gnu` on ARM hosts.)
-
-## Step 4: Configure DAQIRI with CMake
-
-From the `daqiri` repository root (the clone you made in [Step 3.1](#31-clone-daqiri)):
 
 ```bash
 cmake -S . -B build \
     -DCMAKE_BUILD_TYPE=Release \
     -DBUILD_SHARED_LIBS=ON \
-    -DDAQIRI_ENGINE="dpdk ibverbs" \
+    -DDAQIRI_ENGINE="ibverbs" \
     -DDAQIRI_BUILD_EXAMPLES=ON \
     -DDAQIRI_BUILD_PYTHON=OFF
 ```
-
-!!! warning "Deactivate conda before configuring DPDK"
-
-    An active conda environment (including `(base)`) can break `meson setup` for DPDK in [Step 3.3](#33-configure-build-and-install). Run `conda deactivate` before building DPDK from source.
-
-    DAQIRI itself prefers the vendored `third_party/yaml-cpp` submodule by default, so example benchmarks link correctly even when conda is active. Initialize submodules before configuring: `git submodule update --init third_party/yaml-cpp`. Set `-DDAQIRI_PREFER_SYSTEM_YAML_CPP=ON` only if you intentionally want the system package.
 
 ### CMake options reference
 
@@ -276,7 +199,7 @@ need to enable a specific feature or adjust the build for a particular host.
 |---|---|---|
 | `CMAKE_BUILD_TYPE` | n/a | Use `Release` for benchmarks and installed builds. |
 | `BUILD_SHARED_LIBS` | n/a | Use `ON` to produce `libdaqiri.so` and exported package metadata; use `OFF` only when you intentionally need static libraries. |
-| `DAQIRI_ENGINE` | `"dpdk ibverbs"` | Space-separated optional engines to compile. Valid values are `dpdk` and `ibverbs`; Linux UDP/TCP sockets are always built in. Use a smaller set only when packaging a narrower build. |
+| `DAQIRI_ENGINE` | `"ibverbs"` | Space-separated optional engines to compile. Use `ibverbs` to build raw Ethernet and RoCE/RDMA or an empty value for Linux sockets only; Linux UDP/TCP sockets are always built in. Use a smaller set only when packaging a narrower build. |
 | `DAQIRI_IBVERBS_DLOPEN` | `OFF` | Load the raw ibverbs and RoCE dependencies through versioned glue DSOs at engine initialization. Useful when statically linking DAQIRI while using shared RDMA libraries at runtime. |
 | `DAQIRI_BUILD_EXAMPLES` | `ON` | Builds the `daqiri_bench_*` executables under `build/examples/` and [`daqiri_perftest`](../benchmarks/perftest.md) in the build root. The `daqiri_config_validate` tool is always built and installed. |
 | `DAQIRI_BUILD_APPLICATIONS` | `OFF` | Builds heavier end-to-end examples under `applications/`, currently the TensorRT ResNet inference app. Requires the extra application dependencies. |
@@ -286,7 +209,6 @@ need to enable a specific feature or adjust the build for a particular host.
 | `DAQIRI_ENABLE_OTEL_METRICS` | `OFF` | Enables OpenTelemetry metrics instrumentation. Applications still configure the SDK reader/exporter. |
 | `DAQIRI_ENABLE_PCIE` | `OFF` | Builds the experimental PCIe stream and its benchmark. See [PCIe / GPUDirect Benchmarking](../benchmarks/pcie_benchmarking.md). |
 | `DAQIRI_ENABLE_S3` | `OFF` | Enables AWS SDK-backed asynchronous raw packet writes to S3-compatible object stores. |
-| `DAQIRI_REORDER_GPU_PROFILE` | `OFF` | Adds CUDA event timing around reorder kernels. Enable only while profiling. |
 | `DAQIRI_PREFER_SYSTEM_YAML_CPP` | `OFF` | Prefer a system `yaml-cpp` instead of the vendored submodule. Keep `OFF` when a conda/miniforge environment is on `PATH`. |
 | `CMAKE_CUDA_ARCHITECTURES` | `80;90`, plus `121` with CUDA Toolkit 13.0+ | Override when your GPU is not covered by the default architecture list. |
 
@@ -295,13 +217,12 @@ guidance.
 
 ### `DAQIRI_ENGINE`: engine selection
 
-`DAQIRI_ENGINE` is a space-separated list controlling which **optional** engines are compiled into `libdaqiri.so`. Linux UDP/TCP sockets are always built in, so the only values are `dpdk` and `ibverbs`. Three recipes cover most use cases:
+`DAQIRI_ENGINE` is a space-separated list controlling which **optional** engines are compiled into `libdaqiri.so`. Linux UDP/TCP sockets are always built in, so the optional value is `ibverbs`.
 
 | Recipe | What you get | When to use |
 |---|---|---|
-| `-DDAQIRI_ENGINE="dpdk"` | Raw Ethernet (DPDK) + built-in UDP/TCP sockets | No RoCE/RDMA, smallest NIC build |
-| `-DDAQIRI_ENGINE="ibverbs"` | Raw Ethernet (ibverbs), RDMA/RoCE + built-in UDP/TCP sockets | No DPDK dependency |
-| `-DDAQIRI_ENGINE="dpdk ibverbs"` | Raw Ethernet + RDMA/RoCE + built-in UDP/TCP sockets | Recommended default, matches the container |
+| `-DDAQIRI_ENGINE="ibverbs"` | Raw Ethernet (ibverbs), RDMA/RoCE + built-in UDP/TCP sockets | Default |
+| `-DDAQIRI_ENGINE=""` | Built-in UDP/TCP sockets | Socket-only build |
 
 !!! note "Sockets are always available; `ibverbs` backs RoCE"
 
@@ -354,10 +275,6 @@ The exported CMake targets and pkg-config metadata omit direct RDMA dependencies
 in this mode. For static CMake consumers, group the common and engine archives
 when required by the linker, as in the project's C++ test targets. The
 `pkg-config --static --libs daqiri` output includes that archive group.
-
-This option applies to DAQIRI's own ibverbs/RDMA engines. A DPDK-enabled build
-can still depend on verbs/mlx5 through its mlx5 PMD; configure DPDK separately
-for runtime loading, or use `DAQIRI_ENGINE="ibverbs"` to omit DPDK.
 
 ### `DAQIRI_BUILD_PYTHON`: pybind11 bindings
 
@@ -415,9 +332,9 @@ The override is honored because `src/CMakeLists.txt` only sets `CMAKE_CUDA_ARCHI
 
     `sm_121` (GB10 / DGX Spark) is only known to CUDA Toolkit 13.0 and newer. On CUDA 12.x the automatic append is suppressed, but if you explicitly pass `-DCMAKE_CUDA_ARCHITECTURES="...;121"` on an older toolkit you will get `nvcc fatal: Unsupported gpu architecture 'compute_121'`. Drop the `121` entry or upgrade the toolkit.
 
-## Step 5: Build, install, and verify
+## Step 4: Build, install, and verify
 
-### 5.1 Build
+### 4.1 Build
 
 ```bash
 cmake --build build -j"$(nproc)"
@@ -425,7 +342,7 @@ cmake --build build -j"$(nproc)"
 
 A clean build on a modern workstation takes a few minutes. The slowest single translation unit is `src/kernels.cu`.
 
-### 5.2 Install
+### 4.2 Install
 
 Install to a prefix of your choice. `/opt/daqiri` matches both the container and the [Getting Started](../getting-started.md) recipe:
 
@@ -443,9 +360,9 @@ ls /opt/daqiri/lib/pkgconfig/daqiri.pc
 ldd /opt/daqiri/lib/libdaqiri.so | head
 ```
 
-`ldd` should show `librte_*` (DPDK), `libibverbs.so`, `librdmacm.so`, `libcudart.so`, and `libyaml-cpp.so` resolving. Unresolved entries usually mean either DPDK was installed to a prefix not on the dynamic loader path (add it to `/etc/ld.so.conf.d/` and re-run `sudo ldconfig`), or the RDMA libraries from [Step 2](#step-2-install-build-tooling-and-rdma-libraries) were not actually installed.
+`ldd` should resolve the CUDA and RDMA libraries used by the selected build. Runtime-loading builds resolve the verbs libraries at engine initialization.
 
-### 5.3 Smoke test
+### 4.3 Smoke test
 
 Verify the build with the standard two-port TX/RX loopback. This requires a NIC with two ports connected to each other by a physical SFP cable, and that you replace the `<angle-bracket>` placeholders in the YAML (PCIe BDFs, CPU cores, destination MAC) for your system. The walkthrough for those edits lives in [Raw Ethernet Benchmarking → Update the loopback configuration](../benchmarks/raw_benchmarking.md#update-the-loopback-configuration); do that first, then run:
 
@@ -455,7 +372,7 @@ sudo ./build/examples/daqiri_bench_raw_gpudirect \
     --seconds 5
 ```
 
-A successful run prints a stream of `[INFO]` lines followed by an RX/TX rate summary with non-zero packet counts on both sides. If the program aborts immediately with `EAL: No free hugepages reported`, see [Step 6: Troubleshooting](#step-6-troubleshooting) below.
+A successful run prints a stream of `[INFO]` lines followed by an RX/TX rate summary with non-zero packet counts on both sides.
 
 !!! tip "DGX Spark"
 
@@ -463,19 +380,9 @@ A successful run prints a stream of `[INFO]` lines followed by an RX/TX rate sum
 
 !!! note "No NIC available?"
 
-    If you don't have a NIC at all and just want to verify the binary starts cleanly, you can substitute [`daqiri_bench_raw_sw_loopback.yaml`](https://github.com/NVIDIA/daqiri/blob/main/examples/daqiri_bench_raw_sw_loopback.yaml). It runs an in-process TX/RX through DPDK's software loopback with no hardware required. It is **not** representative of production performance and should not replace the real loopback above for build acceptance.
+    For a smoke test without a NIC, run the UDP benchmark locally with `--mode both`.
 
-## Step 6: Troubleshooting
-
-??? failure "CMake: `Could not find a package configuration file provided by ... libdpdk`"
-
-    `pkg-config` cannot locate the DPDK installation. Either point it at the prefix you used in [Step 3.3](#33-configure-build-and-install):
-
-    ```bash
-    export PKG_CONFIG_PATH=/usr/local/lib/pkgconfig:/usr/local/lib/x86_64-linux-gnu/pkgconfig
-    ```
-
-    or, if you installed DPDK from MLNX_OFED to `/opt/mellanox/dpdk`, rely on the fallback in [`src/CMakeLists.txt`](https://github.com/NVIDIA/daqiri/blob/main/src/CMakeLists.txt) (search for `mellanox`); no extra environment variable is needed, but the path must exist.
+## Step 5: Troubleshooting
 
 ??? failure "CMake: `Could not find libibverbs` / `librdmacm`"
 
@@ -501,14 +408,6 @@ A successful run prints a stream of `[INFO]` lines followed by an RX/TX rate sum
 
     The default in `src/CMakeLists.txt` already suppresses the `121` auto-append on CUDA < 13.0, so this error generally only appears when the override was provided explicitly. See the [GPU compute capability table](#cmake_cuda_architectures-gpu-compute-capability) for valid values.
 
-??? failure "Runtime: `EAL: Cannot get hugepage information` or `EAL: No free hugepages reported`"
-
-    DPDK could not allocate hugepages because none are reserved (`Cannot get hugepage information` when `nr_hugepages` is zero, or `No free hugepages reported` when the reserved pool is exhausted). Hugepage configuration is part of system setup, not the build. Follow [System Configuration → Step 4: Enable Huge pages](system_configuration.md#step-4-enable-huge-pages) to add a persistent reservation, or reserve some temporarily with:
-
-    ```bash
-    echo 1024 | sudo tee /sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages
-    ```
-
 ??? failure "Runtime: `nvidia-fs not loaded` (with `DAQIRI_ENABLE_GDS=ON`)"
 
     The cuFile path needs the `nvidia-fs` kernel module loaded and a GDS-supported destination filesystem. Verify with:
@@ -526,14 +425,6 @@ A successful run prints a stream of `[INFO]` lines followed by an RX/TX rate sum
     sudo apt install -y pkgconf
     ```
 
-??? failure "DPDK `meson setup`: `ERROR: Dependency \"libnuma\" not found`"
-
-    The Dockerfile installs `libnuma-dev` in the same apt batch as the DPDK build tooling. If you skipped it:
-
-    ```bash
-    sudo apt install -y libnuma-dev
-    ```
-
 ??? failure "Build succeeds but `ibv_devinfo` reports `0 HCAs found`"
 
     The user-space libraries are installed but the kernel drivers are not; `lsmod | grep mlx5` will be empty. Follow [Check your NIC drivers](system_configuration.md#check-your-nic-drivers) to install `doca-ofed` and reboot.
@@ -547,7 +438,6 @@ The build recipe above is the same on every supported host. The notes below cove
     - The integrated **ConnectX-7** appears in `ibv_devinfo` as one or two `mlx5_*` HCAs depending on link configuration. No separate driver install beyond the [DOCA repository setup](#step-1-configure-the-doca-apt-repository) is needed.
     - GB10 is **compute capability 12.1** (`sm_121`). DAQIRI's default arch list adds `121` automatically when configuring with **CUDA Toolkit 13.0 or newer**; on those toolkits no override is needed. On older toolkits, GB10 is not supported.
     - DGX Spark uses **NVLink-C2C unified memory** and has no separate GPU BAR1, so generate data buffers with `--memory-kind host_pinned` rather than `device`.
-    - `nvidia-peermem` is not used; GPUDirect goes through the dma-buf path enabled by the DPDK patches in [Step 3](#step-3-build-dpdk-with-daqiri-patches).
     - For a runnable end-to-end test after the build completes, start with [`daqiri_bench_raw_tx_rx.yaml`](https://github.com/nvidia/daqiri/blob/main/examples/daqiri_bench_raw_tx_rx.yaml) or [`daqiri_bench_rdma_tx_rx.yaml`](https://github.com/nvidia/daqiri/blob/main/examples/daqiri_bench_rdma_tx_rx.yaml), then follow the [DGX Spark profile callout](../benchmarks/raw_benchmarking.md#update-the-loopback-configuration) to adapt or generate a concrete pair from the discovered system parameters.
 
 === "IGX Orin + dGPU"
@@ -560,7 +450,6 @@ The build recipe above is the same on every supported host. The notes below cove
 
         Use a different value (or extra entries) if you have a different dGPU installed.
     - On IGX Orin, several system settings (BAR1 size, MRRS, NIC link layer) need to be applied **before** DAQIRI will run end-to-end. Follow the [IGX Series tab in System Configuration](system_configuration.md) for the full sequence. The build itself does not require those changes.
-    - GPUDirect can use either the patched DPDK's dma-buf path (recommended) or the legacy `nvidia-peermem` module. The patched DPDK built in [Step 3](#step-3-build-dpdk-with-daqiri-patches) removes the peermem dependency.
     - For ARM64 (`aarch64`) hosts, set `PKG_CONFIG_PATH` to the aarch64 directory:
 
         ```bash
@@ -578,12 +467,11 @@ The build recipe above is the same on every supported host. The notes below cove
         cmake -S . -B build ... -DCMAKE_CUDA_ARCHITECTURES=120
         ```
 
-    - x86_64 hosts use `/usr/local/lib/x86_64-linux-gnu/pkgconfig` for the DPDK `.pc` file. That's the default `PKG_CONFIG_PATH` entry shown in [Step 3.4](#34-verify).
     - All other steps are identical to the generic recipe above.
 
 ## Next steps
 
-Once `libdaqiri.so` is installed and the [smoke test](#53-smoke-test) passes:
+Once `libdaqiri.so` is installed and the [smoke test](#43-smoke-test) passes:
 
 1. [**System Configuration**](system_configuration.md): tune the host (hugepages, NIC link layer, GPU BAR1, CPU isolation) for production performance.
 2. [**Raw Ethernet Benchmarking**](../benchmarks/raw_benchmarking.md): run `daqiri_bench_raw_gpudirect` over a physical loopback.
@@ -593,7 +481,7 @@ Once `libdaqiri.so` is installed and the [smoke test](#53-smoke-test) passes:
 
 ## Cleanup
 
-To remove the CMake install while keeping every prerequisite (DPDK, DOCA libraries, CUDA, hugepages, NIC drivers) in place, run [`scripts/cleanup.sh`](https://github.com/NVIDIA/daqiri/blob/main/scripts/cleanup.sh) with the `cmake` target:
+To remove the CMake install while keeping every prerequisite (DOCA libraries, CUDA, hugepages, NIC drivers) in place, run [`scripts/cleanup.sh`](https://github.com/NVIDIA/daqiri/blob/main/scripts/cleanup.sh) with the `cmake` target:
 
 ```bash
 scripts/cleanup.sh cmake             # interactive, with manifest preview
@@ -601,7 +489,7 @@ scripts/cleanup.sh cmake --dry-run   # show what would be removed
 scripts/cleanup.sh cmake --yes       # non-interactive
 ```
 
-The script reads `build/install_manifest.txt` (written by [Step 5.2](#52-install)) for the canonical list of installed paths, then refuses to remove anything unless every manifest entry is under `DAQIRI_PREFIX`. Manifest entries that are already absent are reported and skipped so cleanup can be rerun after a partial removal. Verification still runs and decides the final exit status. Override the install prefix with `DAQIRI_PREFIX=...` if you installed somewhere other than `/opt/daqiri`, or `BUILD_DIR=...` if your build tree is named something other than `build`. When the manifest is missing, the script falls back to a name-scoped scan that auto-removes only DAQIRI-owned artifacts and flags vendored `spdlog/`, `yaml-cpp/`, and `libyaml-cpp.so*` for manual review. The final step runs verification (`ls /opt/daqiri`, `pkg-config --modversion daqiri`, `ldconfig -p | grep daqiri`) and exits non-zero if any DAQIRI artifact is still present.
+The script reads `build/install_manifest.txt` (written by [Step 4.2](#42-install)) for the canonical list of installed paths, then refuses to remove anything unless every manifest entry is under `DAQIRI_PREFIX`. Manifest entries that are already absent are reported and skipped so cleanup can be rerun after a partial removal. Verification still runs and decides the final exit status. Override the install prefix with `DAQIRI_PREFIX=...` if you installed somewhere other than `/opt/daqiri`, or `BUILD_DIR=...` if your build tree is named something other than `build`. When the manifest is missing, the script falls back to a name-scoped scan that auto-removes only DAQIRI-owned artifacts and flags vendored `spdlog/`, `yaml-cpp/`, and `libyaml-cpp.so*` for manual review. The final step runs verification (`ls /opt/daqiri`, `pkg-config --modversion daqiri`, `ldconfig -p | grep daqiri`) and exits non-zero if any DAQIRI artifact is still present.
 
 To remove only DAQIRI's container image, use the `container` target:
 

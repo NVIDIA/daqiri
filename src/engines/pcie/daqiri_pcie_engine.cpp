@@ -1378,9 +1378,9 @@ bool PcieEngine::validate_config() const {
       valid = false;
     }
     if (interface.rx_.flow_isolation_ || interface.rx_.hardware_timestamps_ ||
-        interface.rx_.dynamic_flow_capacity_ != 0 || !interface.rx_.flows_.empty() ||
-        !interface.rx_.flex_items_.empty() || !interface.rx_.reorder_configs_.empty() ||
-        !interface.tx_.flows_.empty() || interface.tx_.accurate_send_) {
+        !interface.rx_.flows_.empty() || !interface.rx_.flex_items_.empty() ||
+        !interface.rx_.reorder_configs_.empty() || !interface.tx_.flows_.empty() ||
+        interface.tx_.accurate_send_) {
       DAQIRI_LOG_ERROR(
           "PCIe interface '{}' contains unsupported flow/reorder/timestamp/offload "
           "configuration",

@@ -31,10 +31,6 @@
 ///  disabling pause there converts the throttling into drops. So these helpers
 ///  report which end asserted it and leave the judgement to the operator.
 ///
-///  The pause counters are not reachable through DPDK's xstats on mlx5, so these
-///  helpers go to the kernel netdev directly via the ethtool ioctl interface.
-///  That works alongside a bound PMD because mlx5 is a bifurcated driver and
-///  keeps its netdev while DPDK drives the port.
 ///
 ////////////////////////////////////////////////////////////////////////////////
 

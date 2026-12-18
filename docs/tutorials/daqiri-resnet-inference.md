@@ -30,8 +30,7 @@ The pipeline needs **two hosts and one link**: one transmits, the other receives
 and infers. The shipped configs and the `run_resnet_xhost.sh` helper default to a
 pair of DGX Sparks cabled p0↔p0, but nothing in the application is
 platform-specific — see [Run across two hosts](#run-across-two-hosts) for what a
-different pair needs to change. A single-host software loopback needs no NIC at
-all and is the fastest way to check a build.
+different pair needs to change.
 
 ## Summary
 
@@ -86,7 +85,7 @@ flowchart LR
     Pcap --> TxW --> Wire["wire"]
   end
   subgraph rxHost ["RX + inference host"]
-    Wire --> NicRx["DPDK RX + GPU reorder"]
+    Wire --> NicRx["ibverbs RX + GPU reorder"]
     NicRx -->|"REORDERED burst"| Prod["rx_producer_worker"]
     Prod -->|"InferenceJob"| SPSC["InferenceQueue kCap=8"]
     SPSC --> Cons["inference_consumer_worker"]
@@ -109,17 +108,15 @@ application threads sit on either side of the SPSC queue.
 
 | Thread | Core | Role |
 |--------|-----:|------|
-| DPDK EAL master | 8 | `master_core` |
-| DPDK RX poller | 18 | `rx.queues[].cpu_core` |
+| DAQIRI master | 8 | `master_core` |
+| ibverbs RX poller | 18 | `rx.queues[].cpu_core` |
 | App RX producer | 19 | `bench_rx.cpu_core`: `get_rx_burst` → SPSC push |
 | Inference consumer | 15 | `inference.cpu_core`: TRT + FeatureSink |
 | reorder CUDA stream | n/a | `set_reorder_cuda_stream` (bound once after init) |
 | inference CUDA stream | n/a | owned by consumer |
 
 Core numbers are from `resnet50_rx_spark_xhost.yaml`; the TX config uses 8 / 16
-/ 17 (master / app TX / TX queue). `resnet50_sw_loopback.yaml` uses a different
-set entirely (master 3, RX queue 9, producer 8, inference 7), so pick cores for
-your own host rather than copying these.
+/ 17 (master / app TX / TX queue). Select cores appropriate for your host.
 
 The consumer is launched **first**, and the producer only after it signals
 `rx_ready`:
@@ -451,10 +448,10 @@ holds it until `shutdown()` returns.
 TensorRT is required, so build in the `torch` base container:
 
 ```bash
-BASE_IMAGE=torch BASE_TARGET=dpdk DAQIRI_ENGINE="dpdk ibverbs" scripts/build-container.sh
+BASE_IMAGE=torch BASE_TARGET=rdma DAQIRI_ENGINE="ibverbs" scripts/build-container.sh
 
 cmake -S . -B build-resnet -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON \
-  -DDAQIRI_BUILD_PYTHON=OFF -DDAQIRI_ENGINE="dpdk ibverbs" -DDAQIRI_BUILD_APPLICATIONS=ON
+  -DDAQIRI_BUILD_PYTHON=OFF -DDAQIRI_ENGINE="ibverbs" -DDAQIRI_BUILD_APPLICATIONS=ON
 cmake --build build-resnet -j --target daqiri_resnet50_inference
 ```
 
@@ -485,19 +482,6 @@ right feature dimension (512 for 18/34, 2048 for the rest). Everything on the
 wire is unchanged by model choice, which is what the
 [five-model table](../benchmarks/performance-dgx-spark.md#end-to-end-resnet-inference-throughput)
 sweeps.
-
-## Run without a NIC (software loopback)
-
-No NIC and no cable. Build and prepare model/dataset as above, then:
-
-```bash
-sudo ./build-resnet/applications/resnet50_inference/daqiri_resnet50_inference \
-  ./build-resnet/applications/resnet50_inference/configs/resnet50_sw_loopback.yaml \
-  --replay-once --dataset data/cifar10_resnet.pcap --expected-images 256
-```
-
-Expect: TensorRT ready; `set_reorder_cuda_stream OK`; sample feature vectors and
-per-class means on stderr; clean shutdown with 256 images.
 
 ## Run across two hosts
 

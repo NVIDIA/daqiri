@@ -17,7 +17,7 @@
 
 // DAQIRI -> TensorRT ResNet inference (GitHub issue #73).
 //
-//   wire int8 packets (raw / DPDK GPUDirect)
+//   wire int8 packets (raw Ethernet / GPUDirect)
 //     -> config-based GPU reorder + int8→fp16 (one burst = one batch)
 //     -> SPSC handoff (RX producer | inference consumer)
 //     -> ResNet feature extraction (TensorRT, FP16 tensor cores)

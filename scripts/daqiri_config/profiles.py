@@ -394,7 +394,7 @@ class RawPairSpec:
 
         if self.batch_size is not None:
             return self.batch_size
-        return 10240 if self.engine == "dpdk" else 1024
+        return 1024
 
     def __post_init__(self) -> None:
         if not self.tx_queue_cores or not self.rx_queue_cores:
@@ -427,11 +427,9 @@ class RawPairSpec:
                 "raw transform profiles require exactly one TX and one RX queue"
             )
         if self.transform != "none" and self.engine is None:
-            raise ConfigError(
-                "raw transform profiles require an explicit dpdk or ibverbs engine"
-            )
-        if self.engine not in (None, "dpdk", "ibverbs"):
-            raise ConfigError("raw-pair engine must be dpdk, ibverbs, or omitted")
+            raise ConfigError("raw transform profiles require an explicit ibverbs engine")
+        if self.engine not in (None, "ibverbs"):
+            raise ConfigError("raw-pair engine must be ibverbs or omitted")
         if self.memory_kind not in ("huge", "device", "host_pinned", "host"):
             raise ConfigError("unsupported memory_kind")
         for name in ("payload_size", "header_size", "num_bufs"):
@@ -444,12 +442,10 @@ class RawPairSpec:
         _require_positive("buffer_size", self.resolved_buffer_size)
         if self.num_bufs < batch_size:
             raise ConfigError("num_bufs must be at least batch_size")
-        if self.engine in (None, "dpdk") and self.num_bufs < 2 * batch_size:
-            raise ConfigError("DPDK raw profiles require num_bufs to be at least twice batch_size")
         if self.include_benchmark:
-            if self.eth_src_addr is None and self.engine in (None, "ibverbs"):
+            if self.eth_src_addr is None:
                 raise ConfigError(
-                    "eth_src_addr is required for ibverbs or engine-default benchmark profiles"
+                    "eth_src_addr is required for raw benchmark profiles"
                 )
             if self.header_size < UDP_IPV4_HEADER_SIZE:
                 raise ConfigError(
@@ -547,11 +543,6 @@ def _raw_action(transform: str, direction: str, spec: RawPairSpec) -> dict[str, 
 def _raw_transform_rx_match(spec: RawPairSpec) -> dict[str, Any]:
     """Return the backend-appropriate match surrounding an RX transform."""
 
-    # DPDK derives the outer tunnel/VLAN pattern from the decap action and
-    # treats the explicit match as an optional inner-packet match.  Keep the
-    # map present so the C++ YAML decoder does not discard the RX section.
-    if spec.engine == "dpdk":
-        return {}
     if spec.transform == "vlan":
         return {"udp_src": spec.udp_port_base, "udp_dst": spec.udp_port_base}
     if spec.transform == "vxlan":
@@ -616,8 +607,7 @@ def generate_raw_pair(spec: RawPairSpec) -> dict[str, Any]:
     for index in range(flow_count):
         flow: dict[str, Any] = {
             "name": f"flow_{index}",
-            # The ibverbs raw engine reserves zero as an invalid flow ID. Keep
-            # generated profiles portable across both raw engines.
+            # Use nonzero IDs so tagged RX packets identify the matching flow.
             "id": index + 1,
             "action": {"type": "queue", "id": index % rx_count},
             "match": {

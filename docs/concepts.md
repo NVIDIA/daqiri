@@ -40,20 +40,12 @@ the `stream_type` and the endpoint URI scheme:
 | Stream | Default engine | Notes |
 |---|---|---|
 | `stream_type: "raw"` | **`ibverbs`** | MPRQ raw Ethernet via libibverbs/DevX (Mellanox/mlx5) |
-| `stream_type: "raw"` with `engine: "dpdk"` | **`dpdk`** (opt-in) | DPDK kernel-bypass raw Ethernet |
 | `stream_type: "socket"` with `udp://`/`tcp://` endpoints | **built-in Linux sockets** | always available, nothing to build |
 | `stream_type: "socket"` with `roce://` endpoints | **`ibverbs`** | RDMA/RoCE via libibverbs |
 | `stream_type: "pcie"` | **internal PCIe implementation (experimental)** | selected directly by stream type; no `engine:` value |
 
-The engine concept exists so the implementation can be swapped without
-changing the stream type. For example, raw Ethernet is served by the
-`ibverbs` Multi-Packet/striding Receive Queue engine by default but can instead
-use the `dpdk` engine by setting `engine: "dpdk"` on the stream. RoCE is served by the `ibverbs` engine,
-and a future release could add a DOCA RDMA engine as an alternative for the
-same `roce://` stream.
-
 At build time, `DAQIRI_ENGINE` selects which optional engines are
-compiled in (`dpdk`, `ibverbs`); Linux sockets are always available. PCIe is
+compiled in. Select `ibverbs` for raw Ethernet and RoCE. Linux sockets are always available. PCIe is
 enabled separately with `DAQIRI_ENABLE_PCIE`; DMA-BUF is an internal memory
 registration mechanism, not an engine. See
 [Getting Started](getting-started.md) for the build options.
@@ -74,8 +66,7 @@ buffers in user space, skipping the Linux network stack entirely. This
 is the highest-performance path and the only one with hardware flow
 steering (see [Flows](#flow) below). The default pure-libibverbs/DevX
 Multi-Packet (striding) Receive Queue engine on Mellanox/mlx5 NICs packs many
-packets into one pre-posted buffer to avoid per-packet allocation. Set
-`engine: "dpdk"` to use the [DPDK](https://www.dpdk.org/) implementation instead.
+packets into one pre-posted buffer to avoid per-packet allocation.
 
 Raw Ethernet requires an NVIDIA ConnectX-6 Dx or later NIC.
 Packet pacing and timed transmission require ConnectX-7 or later.
@@ -98,8 +89,7 @@ route is off-link or the destination when it is on-link, and returns the
 current six-byte next-hop MAC. An existing confirmed Linux neighbor entry
 returns immediately. DAQIRI refreshes a stale entry before returning it;
 otherwise Linux performs ARP while DAQIRI waits up to the caller's deadline.
-This API is available only for the raw ibverbs engine. DPDK and the socket/RDMA
-engines return `NOT_SUPPORTED`.
+This API is available only for the raw ibverbs engine.
 
 Resolution is deliberately a one-shot operation. DAQIRI does not maintain a
 second neighbor cache, start a refresh thread, or change a MAC already placed
@@ -264,10 +254,6 @@ The GPUDirect path skips the CPU-side staging buffer and the
       supported on Linux kernels 5.12+ with NVIDIA open-source drivers
       515+ and CUDA toolkit 11.7+.
 
-    The DPDK that ships in the DAQIRI container is patched with dma-buf
-    support, so the `nvidia-peermem` kernel module is **not required**
-    inside the container.
-
 For step-by-step system setup, see the
 [System Configuration tutorial](tutorials/system_configuration.md#enable-gpudirect).
 
@@ -372,11 +358,6 @@ queue requires `cpu_core` and `batch_size`; RX queues may also use `timeout_us`
 to return a partial batch. `indirect` mode also allows more processing jitter in the application threads by using a zero-copy ring in between DAQIRI and the user. This is the existing behavior and is supported by
 all applicable engines.
 
-The DPDK engine permits multiple RX queues to share one worker core and multiple
-TX queues to share one worker core. An RX queue worker and a TX queue worker
-cannot share the same `cpu_core`, because DPDK permits only one remote worker
-function per lcore; such configurations are rejected during validation.
-
 In **direct mode**, there is no worker between the application and the queue.
 The application thread performs the queue work as part of its normal API calls:
 
@@ -439,7 +420,7 @@ returned in the add completion, and used as the packet marks returned by
 flow IDs are in input order. Only dynamic flows can be deleted dynamically. TX
 dynamic flows are not part of v1.
 
-Raw DPDK and raw ibverbs flows can also use ordered `actions:` for hardware VLAN
+Raw ibverbs flows can also use ordered `actions:` for hardware VLAN
 pop/push and VXLAN, GRE, or NVGRE decap/encap. RX decap/pop actions deliver
 post-decap packets to application buffers, while TX encap/push actions leave
 application buffers as pre-encap packets and change only the wire frame.
@@ -470,8 +451,7 @@ incoming packet against the configured flows and writes it into a selected
 queue's buffer, entirely in hardware. Multi-queue RX can use separate scalar
 rules or one RSS rule for parallel processing.
 
-For Raw Ethernet, flow steering is implemented on top of RTE Flow in the
-DPDK engine and mlx5 Direct Rules in the ibverbs engine. Flow rules are
+Raw Ethernet uses mlx5 Direct Rules for flow steering. Flow rules are
 programmed during `daqiri_init()`; initialization fails if the NIC
 rejects a rule. The YAML options are documented in
 [Configuration YAML Reference → Flows](api-reference/configuration.md#flows).
@@ -595,8 +575,6 @@ DAQIRI can perform packet aggregation and reordering on RX through
 - **GPU reorder configs** copy selected packet payloads into a configured
   output memory region and deliver the result as one *reordered
   aggregate burst*.
-- **CPU reorder configs** provide the same aggregate-burst model for
-  CPU-addressable packet and output memory.
 - **Hardware reorder configs** (`reorder_engine: hw`) use the raw ibverbs engine's mlx5 flex
   parser and flow steering to make the NIC DMA each payload directly into its final aggregate
   slot. A host poller consumes CQEs and publishes the burst after the batch is complete; no DPA or

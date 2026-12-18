@@ -124,12 +124,8 @@ python3 /opt/daqiri/bin/tune_system.py --help >/dev/null
 gen_daqiri_config.py --help >/dev/null
 daqiri_perftest --help >/dev/null
 pkg-config --exists daqiri
-pkg-config --libs --static daqiri > "$work/pkg-libs"
-if grep -Eq 'rte_|dpdk' "$work/pkg-libs"; then
-  echo 'DAQIRI unexpectedly requires DPDK' >&2; exit 1
-fi
-test ! -e /opt/daqiri/lib/libdaqiri_dpdk.so
-if grep -Ei '^(libdpdk|librte|python3-scapy|python3-pytest|clang-format|rivermax|aws-sdk)' \
+pkg-config --libs --static daqiri >/dev/null
+if grep -Ei '^(python3-scapy|python3-pytest|clang-format|rivermax|aws-sdk)' \
      /opt/daqiri-release/added-packages.tsv; then
   echo 'Unexpected optional dependency added to the release' >&2; exit 1
 fi

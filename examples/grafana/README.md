@@ -1,8 +1,11 @@
 # DAQIRI Grafana Metrics Example
 
-This example runs `daqiri_bench_raw_gpudirect` for 60 seconds with DAQIRI's
-OpenTelemetry metrics exposed through a Prometheus pull endpoint, scraped by
-Prometheus, and visualized in a local Grafana dashboard.
+The compose stack runs `daqiri_bench_raw_gpudirect` for 60 seconds with a
+Prometheus pull endpoint and a local Grafana dashboard. The dashboard was
+written for the DPDK engine's raw Ethernet counters. Raw ibverbs does not emit
+those counters, so the dashboard's raw traffic panels remain empty. For raw
+ibverbs diagnostics and throughput, see the
+[DPDK migration guide](../../docs/tutorials/migrate-from-dpdk.md#observability-and-hardware-free-tests).
 
 ## Ports
 
@@ -21,7 +24,7 @@ viewer access is also enabled for the local example.
 Build `daqiri:local` with DAQIRI metrics and the OpenTelemetry Prometheus exporter:
 
 ```bash
-DAQIRI_ENABLE_OTEL_METRICS=ON DAQIRI_ENGINE="dpdk ibverbs" scripts/build-container.sh
+DAQIRI_ENABLE_OTEL_METRICS=ON DAQIRI_ENGINE="ibverbs" scripts/build-container.sh
 ```
 
 ## Run
@@ -57,6 +60,6 @@ Stop the stack with:
 docker compose down
 ```
 
-The DAQIRI and Prometheus services use host networking so DPDK and the Prometheus
+The DAQIRI and Prometheus services use host networking so DAQIRI and the Prometheus
 scrape path can use the same host-visible network namespace. Grafana exposes port
 `3000` through Docker port mapping.
