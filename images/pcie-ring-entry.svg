@@ -1,0 +1,57 @@
+<!--
+SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+SPDX-License-Identifier: Apache-2.0
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+-->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 820 358" role="img" aria-labelledby="title details">
+  <title id="title">Work or completion entry · 32 bytes · little-endian</title>
+  <desc id="details">Epoch at byte 0, sequence at 8, region ID at 16, slot ID at 20, length at 24, status at 28, and flags at 30.</desc>
+  <style>
+    text { font-family: ui-monospace, "DejaVu Sans Mono", monospace; fill: #f3f6fa; }
+    .title { font-size: 19px; font-weight: bold; }
+    .field { font-size: 15px; font-weight: bold; }
+    .offset, .size { font-size: 13px; fill: #dbe5ef; }
+  </style>
+  <rect width="820" height="358" rx="12" fill="#18232f"/>
+  <text x="24" y="34" class="title">Work or completion entry · 32 bytes · little-endian</text>
+  <text x="24" y="97" class="offset">0x00</text>
+  <text x="98" y="62" class="offset">+0</text>
+  <text x="274" y="62" class="offset">+2</text>
+  <text x="450" y="62" class="offset">+4</text>
+  <text x="626" y="62" class="offset">+6</text>
+  <rect x="93" y="70" width="702" height="50" rx="4" fill="#1d4f73"/>
+  <text x="444" y="91" class="field" text-anchor="middle">epoch</text>
+  <text x="444" y="109" class="size" text-anchor="middle">8 bytes</text>
+  <text x="24" y="166" class="offset">0x08</text>
+  <rect x="93" y="139" width="702" height="50" rx="4" fill="#1d4f73"/>
+  <text x="444" y="160" class="field" text-anchor="middle">sequence</text>
+  <text x="444" y="178" class="size" text-anchor="middle">8 bytes</text>
+  <text x="24" y="235" class="offset">0x10</text>
+  <rect x="93" y="208" width="350" height="50" rx="4" fill="#365b56"/>
+  <text x="268" y="229" class="field" text-anchor="middle">region_id</text>
+  <text x="268" y="247" class="size" text-anchor="middle">4 bytes</text>
+  <rect x="445" y="208" width="350" height="50" rx="4" fill="#365b56"/>
+  <text x="620" y="229" class="field" text-anchor="middle">slot_id</text>
+  <text x="620" y="247" class="size" text-anchor="middle">4 bytes</text>
+  <text x="24" y="304" class="offset">0x18</text>
+  <rect x="93" y="277" width="350" height="50" rx="4" fill="#564c75"/>
+  <text x="268" y="298" class="field" text-anchor="middle">length</text>
+  <text x="268" y="316" class="size" text-anchor="middle">4 bytes</text>
+  <rect x="445" y="277" width="174" height="50" rx="4" fill="#3d4a5d"/>
+  <text x="532" y="298" class="field" text-anchor="middle">status</text>
+  <text x="532" y="316" class="size" text-anchor="middle">2 bytes</text>
+  <rect x="621" y="277" width="174" height="50" rx="4" fill="#3d4a5d"/>
+  <text x="708" y="298" class="field" text-anchor="middle">flags</text>
+  <text x="708" y="316" class="size" text-anchor="middle">2 bytes</text>
+</svg>
