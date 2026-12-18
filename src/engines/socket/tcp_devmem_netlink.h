@@ -23,8 +23,9 @@ namespace daqiri::tcp_devmem {
   throw std::system_error(errno, std::generic_category(), operation);
 }
 
-// Netdev generic netlink RX binding UAPI from Linux 6.18.
+// Netdev generic netlink DMA-BUF binding UAPI.
 constexpr uint8_t kNetdevBindRx = 13;
+constexpr uint8_t kNetdevBindTx = 15;
 constexpr uint16_t kDmabufIfindex = 1;
 constexpr uint16_t kDmabufQueues = 2;
 constexpr uint16_t kDmabufFd = 3;
@@ -45,7 +46,12 @@ struct QueueAttributes {
   Attribute<uint32_t> type;
 };
 
-struct BindAttributes {
+struct TxBindAttributes {
+  Attribute<uint32_t> ifindex;
+  Attribute<uint32_t> fd;
+};
+
+struct RxBindAttributes {
   Attribute<uint32_t> ifindex;
   Attribute<uint32_t> fd;
   Attribute<QueueAttributes> queues;
@@ -143,7 +149,7 @@ Reply netlink_request(int fd, uint16_t family, uint8_t command, uint8_t version,
   return read_attribute<Reply>(*header, NLMSG_HDRLEN + GENL_HDRLEN, reply_attribute);
 }
 
-inline uint32_t bind_rx_queue(int netlink_fd, uint32_t ifindex, uint32_t queue, int dmabuf_fd) {
+inline uint16_t connect_netdev(int netlink_fd) {
   sockaddr_nl kernel{};
   kernel.nl_family = AF_NETLINK;
   if (connect(netlink_fd, reinterpret_cast<sockaddr*>(&kernel), sizeof(kernel)) != 0) {
@@ -155,16 +161,27 @@ inline uint32_t bind_rx_queue(int netlink_fd, uint32_t ifindex, uint32_t queue, 
     throw_netlink_error("configure generic netlink acknowledgements");
   }
   constexpr std::array<char, 7> netdev_name{'n', 'e', 't', 'd', 'e', 'v', '\0'};
-  const uint16_t family = netlink_request<uint16_t>(
-      netlink_fd, GENL_ID_CTRL, CTRL_CMD_GETFAMILY, 1, 1,
-      Attribute(CTRL_ATTR_FAMILY_NAME, netdev_name), CTRL_ATTR_FAMILY_ID, "resolve netdev family");
+  return netlink_request<uint16_t>(netlink_fd, GENL_ID_CTRL, CTRL_CMD_GETFAMILY, 1, 1,
+                                   Attribute(CTRL_ATTR_FAMILY_NAME, netdev_name),
+                                   CTRL_ATTR_FAMILY_ID, "resolve netdev family");
+}
 
-  const BindAttributes attrs{
+inline uint32_t bind_rx_queue(int netlink_fd, uint32_t ifindex, uint32_t queue, int dmabuf_fd) {
+  const auto family = connect_netdev(netlink_fd);
+  const RxBindAttributes attrs{
       {kDmabufIfindex, ifindex},
       {kDmabufFd, static_cast<uint32_t>(dmabuf_fd)},
       {kDmabufQueues | NLA_F_NESTED, {{kQueueId, queue}, {kQueueType, kQueueTypeRx}}}};
   return netlink_request<uint32_t>(netlink_fd, family, kNetdevBindRx, 1, 2, attrs, kDmabufId,
                                    "netdev bind-rx");
+}
+
+inline uint32_t bind_tx_device(int netlink_fd, uint32_t ifindex, int dmabuf_fd) {
+  const auto family = connect_netdev(netlink_fd);
+  const TxBindAttributes attrs{{kDmabufIfindex, ifindex},
+                               {kDmabufFd, static_cast<uint32_t>(dmabuf_fd)}};
+  return netlink_request<uint32_t>(netlink_fd, family, kNetdevBindTx, 1, 2, attrs, kDmabufId,
+                                   "netdev bind-tx");
 }
 
 }  // namespace daqiri::tcp_devmem

@@ -8,7 +8,7 @@
 #endif
 
 #include "daqiri_socket_engine.h"
-#include "tcp_devmem_pool.h"
+#include "tcp_devmem_tx.h"
 
 #include <arpa/inet.h>
 #include <netinet/tcp.h>
@@ -145,13 +145,11 @@ Status SocketEngine::open_runtime_socket(const std::string& local_addr, uint16_t
                                        "runtime TCP socket", true)) {
     return Status::GENERIC_FAILURE;
   }
-  if (profile->tcp_device_pool) {
-    try {
-      profile->tcp_device_pool->bind_socket(socket->fd);
-    } catch (const std::exception& error) {
-      DAQIRI_LOG_ERROR("Runtime TCP device RX: {}", error.what());
-      return Status::GENERIC_FAILURE;
-    }
+  try {
+    bind_tcp_device_socket(*profile, socket->fd);
+  } catch (const std::exception& error) {
+    DAQIRI_LOG_ERROR("Runtime TCP device socket: {}", error.what());
+    return Status::GENERIC_FAILURE;
   }
   if (::bind(socket->fd, reinterpret_cast<sockaddr*>(&local), sizeof(local)) != 0) {
     const int error = errno;
@@ -260,6 +258,10 @@ Status SocketEngine::start_runtime_socket(const std::shared_ptr<RuntimeSocket>& 
         connection.queue = profile->rx_queue;
         connection.rx_queue = std::move(queue);
         connection.rx_metrics = profile->rx_metrics;
+        if (profile->tcp_device_tx_pool) {
+          connection.device_tx =
+              std::make_shared<tcp_devmem::TxConnection>(socket->fd, profile->tcp_device_tx_pool);
+        }
         connection.running.store(true);
         connection.rx_thread = std::thread(&SocketEngine::tcp_rx_loop, this, socket->tcp);
         std::unique_lock<std::mutex> lock(connection.rx_start_mutex);
@@ -327,6 +329,9 @@ void SocketEngine::stop_runtime_socket(RuntimeSocket& socket) {
       ::close(socket.fd);
       socket.fd = -1;
     }
+    if (socket.tcp && socket.tcp->device_tx) {
+      socket.tcp->device_tx->close();
+    }
   }
   if (queue) {
     clear_rx_queue(*queue);
@@ -372,7 +377,7 @@ Status SocketEngine::send_runtime_burst(uintptr_t id, BurstParams* burst) {
       uint64_t sent_bytes = 0;
       const bool sent =
           socket->udp ? send_udp_burst(*socket->udp, burst, &sent_pkts, &sent_bytes, MSG_DONTWAIT)
-                      : send_tcp_burst(socket->fd, burst, &sent_pkts, &sent_bytes);
+                      : send_tcp_burst(*socket->tcp, burst, &sent_pkts, &sent_bytes);
       const auto& counters = deferred_socket_profile()->tx_metrics;
       tx_pkts_.fetch_add(sent_pkts);
       tx_bytes_.fetch_add(sent_bytes);

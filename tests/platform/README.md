@@ -9,6 +9,27 @@ the marker, preflight, and local-reproduction policy.
 For a multi-port benchmark of DAQIRI TCP receive into CPU or GPU memory, see
 [TCP PHY-loopback scaling](tcp_devmem_scale/README.md).
 
+## TCP device-memory transmit through the DAQIRI API
+
+Build the `daqiri_tcp_devmem_api_test` target. Configure TCP endpoints as in
+the [socket configuration reference](../../docs/api-reference/configuration.md#tcp-transmit-from-gpu-memory).
+For this test, configure TX queue 0 with a device memory region of 32 buffers of
+65,536 bytes each. Use a cabled or PHY-loopback route and enable hardware TX
+checksum offload. The receiver uses the same stream-byte verification as the
+device RX proof below.
+
+```bash
+# Start the receiver first. Omit rx-host when its RX queue uses device memory.
+daqiri_tcp_devmem_api_test rx.yaml "$rx_ip" "$rx_port" 67109861 configured rx-host
+daqiri_tcp_devmem_api_test tx.yaml "$rx_ip" "$rx_port" 67109861 configured tx-device
+```
+
+For deferred endpoints use `deferred` in both commands and append the local TX
+IPv4 address and source port to the sender command. Match any device RX flow
+steering rule to the sender's configured tuple. The sender checks buffer pool
+exhaustion, partial release, length bounds, device pointers, and successful TX
+completion. The receiver checks every stream byte.
+
 ## TCP device-memory GPU placement proof
 
 Use a physical cable between the sender and receiver ports. For a same-host

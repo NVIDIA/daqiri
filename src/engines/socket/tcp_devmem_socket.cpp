@@ -198,7 +198,7 @@ void SocketEngine::tcp_device_rx_loop(ConnectionState& conn, const EndpointState
   }
   conn.running.store(false);
   if (!conn.runtime_managed) {
-    close_fd(conn.fd);
+    close_tcp_connection(conn);
   }
 }
 

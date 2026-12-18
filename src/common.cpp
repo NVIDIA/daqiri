@@ -374,8 +374,19 @@ bool validate_socket_memory(const NetworkConfig& config) {
   for (const auto& intf : config.ifs_) {
     for (const auto& tx : intf.tx_.queues_) {
       for (const auto& name : tx.common_.mrs_) {
-        if (device_region(name)) {
-          DAQIRI_LOG_ERROR("Socket TX memory region '{}' must be host memory", name);
+        const auto* mr = device_region(name);
+        if (!mr) {
+          continue;
+        }
+        if (protocol != SocketProtocol::TCP || intf.tx_.queues_.size() != 1 ||
+            tx.common_.mrs_.size() != 1 || !mr->owned_ || mr->buf_size_ == 0 ||
+            mr->buf_size_ > std::numeric_limits<int>::max() || mr->num_bufs_ == 0 ||
+            intf.address_.empty() || tx.common_.id_ < 0 ||
+            tx.common_.id_ > std::numeric_limits<uint16_t>::max()) {
+          DAQIRI_LOG_ERROR(
+              "Device socket TX region '{}' requires TCP, one TX queue with a valid queue ID, "
+              "one DAQIRI-owned region with a buffer size in [1, INT_MAX] and a positive buffer count, "
+              "and the NIC netdev name in address", name);
           return false;
         }
       }

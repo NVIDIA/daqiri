@@ -38,6 +38,8 @@ class RdmaEngine;
 class SocketEngineQueueTestPeer;
 namespace tcp_devmem {
 class Pool;
+class TxConnection;
+class TxPool;
 }
 
 class SocketEngine : public Engine {
@@ -169,6 +171,7 @@ class SocketEngine : public Engine {
     bool rx_start_success = false;
     std::shared_ptr<RxQueueState> rx_queue;
     std::shared_ptr<metrics::CounterSet> rx_metrics;
+    std::shared_ptr<tcp_devmem::TxConnection> device_tx;
   };
 
   struct EndpointState;
@@ -223,6 +226,7 @@ class SocketEngine : public Engine {
     std::shared_ptr<metrics::CounterSet> rx_metrics;
     std::shared_ptr<metrics::CounterSet> tx_metrics;
     std::shared_ptr<tcp_devmem::Pool> tcp_device_pool;
+    std::shared_ptr<tcp_devmem::TxPool> tcp_device_tx_pool;
     sockaddr_in udp_peer_addr{};
     bool udp_peer_valid = false;
     bool udp_peer_configured = false;
@@ -239,6 +243,7 @@ class SocketEngine : public Engine {
                                bool required) const;
 
   void setup_tcp_endpoint(EndpointState& ep);
+  void bind_tcp_device_socket(const EndpointState& ep, int fd) const;
   void setup_udp_endpoint(EndpointState& ep);
   void tcp_accept_loop(int if_index);
   void tcp_rx_loop(std::shared_ptr<ConnectionState> conn);
@@ -281,11 +286,13 @@ class SocketEngine : public Engine {
   void free_packet_arrays(BurstParams* burst);
   void close_fd(int& fd);
   void close_fd(std::atomic<int>& fd);
+  void close_tcp_connection(ConnectionState& conn);
   void close_all_connections();
   void clear_rx_queues();
   void clear_rx_queue(RxQueueState& queue);
 
-  bool send_tcp_burst(int fd, BurstParams* burst, size_t* sent_pkts, uint64_t* sent_bytes);
+  bool send_tcp_burst(const ConnectionState& conn, BurstParams* burst, size_t* sent_pkts,
+                      uint64_t* sent_bytes);
   bool send_udp_burst(EndpointState& ep, BurstParams* burst, size_t* sent_pkts,
                       uint64_t* sent_bytes, int flags = 0);
 

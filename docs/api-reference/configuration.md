@@ -396,8 +396,43 @@ API. The process needs `CAP_NET_ADMIN` for the queue binding.
 `free_all_packets_and_burst_rx()` after the GPU finishes using the burst.
 The chunks represent TCP stream bytes. Their boundaries depend on the receive
 path. Device RX errors are reported through DAQIRI, including unexpected
-host-backed payload from a missteered connection. TCP TX continues to use
-host memory.
+host-backed payload from a missteered connection.
+
+#### TCP transmit from GPU memory
+
+For TCP TX, set `address` to the sending ConnectX netdev and reference one
+DAQIRI-owned `kind: device` region from the TX queue. Its `num_bufs` sets the
+number of available buffers and `buf_size` sets the maximum bytes per buffer.
+This works for configured TCP endpoints and deferred TCP sockets. TX and RX
+memory kinds can be selected independently.
+
+```yaml
+memory_regions:
+  - {name: TCP_GPU_TX, kind: device, affinity: 0, num_bufs: 256, buf_size: 65536}
+interfaces:
+  - name: gpu_sender
+    address: eth1
+    socket_config:
+      mode: client
+      local_addr: tcp://192.0.2.10:5200
+      remote_addr: tcp://192.0.2.11:5201
+    tx:
+      queues:
+        - {name: TX, id: 0, cpu_core: -1, batch_size: 32, memory_regions: [TCP_GPU_TX]}
+```
+
+The sender needs Linux 6.16 or later with Device Memory TCP TX, mlx5 netmem TX
+and hardware TX checksum offload, and CUDA DMA-BUF export. The peer may use a
+regular TCP socket.
+
+Allocate the burst with `get_tx_packet_burst()`, write to the GPU pointers
+from `get_packet_ptr()`, and set the lengths with `set_packet_lengths()`.
+Synchronize the CUDA work that produces the payload before calling
+`send_tx_burst()`. DAQIRI submits the payload by DMA-BUF offset and waits for
+zero-copy completions before recycling the buffers. A larger burst can keep
+more bytes in flight per call. As with host socket TX, sending consumes the
+burst. An application can release an unsent burst with
+`free_all_packets_and_burst_tx()`.
 
 ## Receive Configuration (rx)
 
