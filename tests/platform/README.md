@@ -6,6 +6,9 @@ test logic capability-oriented; dedicated CI/CD jobs select it according to each
 runner's declared platform profile. See the parent [testing guide](../README.md) for
 the marker, preflight, and local-reproduction policy.
 
+For a multi-port benchmark of DAQIRI TCP receive into CPU or GPU memory, see
+[TCP PHY-loopback scaling](tcp_devmem_scale/README.md).
+
 ## TCP device-memory GPU placement proof
 
 Use a physical cable between the sender and receiver ports. For a same-host
