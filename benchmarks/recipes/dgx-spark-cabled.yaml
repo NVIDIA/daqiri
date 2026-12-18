@@ -1,0 +1,243 @@
+# Supply local network and CPU bindings with --setup.
+# Run all cases at the negotiated link speed. Disable Ethernet pause.
+# See docs/benchmarks/perftest.md for setup and run commands.
+schema: 1
+title: DGX Spark cabled benchmarks
+platform: NVIDIA DGX Spark
+require_distinct_pcie_attachments: true
+
+defaults:
+  test: bw
+  repeats: 3
+
+cases:
+  - id: raw-ibverbs-bandwidth
+    title: Raw ibverbs bandwidth and adaptive no-drop sweep
+    options:
+      engine: ibverbs
+      # UDP payloads 64, 256, 1024, 4096, and 8192 bytes. Add 42 bytes for L2.
+      packet_size: [106, 298, 1066, 4138, 8234]
+      adaptive_no_drop: true
+      queues: 1
+      batch_size: 256
+      seconds: 12
+      warmup_seconds: 2
+
+  - id: raw-ibverbs-bidirectional
+    title: Bidirectional raw ibverbs bandwidth with one queue pair per port
+    options:
+      engine: ibverbs
+      bidirectional: true
+      packet_size: [4160, 8064]
+      queues: 1
+      batch_size: 256
+      # Match the largest-frame buffer capacity of a perftest multi-size sweep.
+      tx_mr: ["host_pinned:8064:4096:0"]
+      rx_mr: ["host_pinned:8064:4096:0"]
+      seconds: 12
+      warmup_seconds: 2
+
+  - id: raw-ibverbs-bidirectional-2-pairs
+    title: Bidirectional raw ibverbs bandwidth with two queue pairs per port
+    options:
+      engine: ibverbs
+      bidirectional: true
+      packet_size: [4096, 8192]
+      queues: 2
+      batch_size: 256
+      tx_mr: ["host_pinned:8192:4096:0"]
+      rx_mr: ["host_pinned:8192:4096:0"]
+      seconds: 12
+      warmup_seconds: 2
+
+  - id: raw-ibverbs-direct-echo
+    title: Raw ibverbs direct polling echo latency
+    options:
+      test: lat
+      engine: ibverbs
+      hardware_rtt: true
+      packet_size: [64, 128, 256, 512, 1024]
+      queues: 1
+      batch_size: 1
+      tx_poll: direct
+      rx_poll: direct
+      samples: 10000
+      warmup_samples: 1000
+      realtime_priority: 80
+
+  - id: raw-ibverbs-gpu-baseline
+    title: Raw ibverbs baseline for the GPU workloads
+    options:
+      engine: ibverbs
+      # L2 frame size for an 8,192-byte UDP payload.
+      packet_size: [8234]
+      queues: 1
+      batch_size: 256
+      seconds: 30
+      warmup_seconds: 2
+
+  - id: raw-ibverbs-fft
+    title: Raw ibverbs bandwidth with FP32 FFT
+    options:
+      engine: ibverbs
+      packet_size: [8234]
+      queues: 1
+      batch_size: 256
+      seconds: 30
+      warmup_seconds: 2
+      workload: fft
+      workload_window_packets: 1024
+      workload_fft_len: 1024
+
+  - id: raw-ibverbs-gemm
+    title: Raw ibverbs bandwidth with FP32 GEMM
+    options:
+      engine: ibverbs
+      packet_size: [8234]
+      queues: 1
+      batch_size: 256
+      seconds: 30
+      warmup_seconds: 2
+      workload: gemm
+      workload_window_packets: 1024
+      workload_gemm_dim: 1024
+
+  # The legacy runner caps each RoCE receive region at 1 GiB. Test both its
+  # 8,000,000-byte setting and the report's literal 8 MiB size.
+  - id: roce-bandwidth-8mb
+    title: RoCE bandwidth at 8,000,000 bytes
+    options:
+      transport: roce
+      seconds: 30
+      message_size: [8000000]
+      queues: 1
+      batch_size: 1
+      tx_depth: 128
+      rx_depth: 134
+      tx_mr: ["host_pinned:8000000:128"]
+      rx_mr: ["host_pinned:8000000:134"]
+
+  - id: roce-bandwidth-8mib
+    title: RoCE bandwidth at 8 MiB
+    options:
+      transport: roce
+      seconds: 30
+      message_size: [8388608]
+      queues: 1
+      batch_size: 1
+      tx_depth: 128
+      rx_depth: 128
+      tx_mr: ["host_pinned:8388608:128"]
+      rx_mr: ["host_pinned:8388608:128"]
+
+  - id: roce-bandwidth
+    title: RoCE bandwidth at 1 MiB
+    options:
+      transport: roce
+      seconds: 30
+      message_size: [1048576]
+      queues: 1
+      batch_size: 1
+      tx_depth: 128
+      rx_depth: 512
+      tx_mr: ["host_pinned:1048576:128"]
+      rx_mr: ["host_pinned:1048576:512"]
+
+  - id: roce-bandwidth-64kib
+    title: RoCE bandwidth at 64 KiB
+    options:
+      transport: roce
+      seconds: 30
+      message_size: [65536]
+      queues: 1
+      batch_size: 1
+      tx_depth: 128
+      rx_depth: 512
+      tx_mr: ["host_pinned:65536:128"]
+      rx_mr: ["host_pinned:65536:512"]
+
+  - id: roce-bandwidth-small-messages
+    title: RoCE bandwidth at 8 KiB
+    options:
+      transport: roce
+      seconds: 30
+      message_size: [8192]
+      queues: 1
+      batch_size: 1
+      tx_depth: 512
+      rx_depth: 512
+      tx_mr: ["host_pinned:8192:512"]
+      rx_mr: ["host_pinned:8192:512"]
+
+  - id: roce-bandwidth-4kib
+    title: RoCE bandwidth at 4 KiB
+    options:
+      transport: roce
+      seconds: 30
+      message_size: [4096]
+      queues: 1
+      batch_size: 1
+      tx_depth: 512
+      rx_depth: 512
+      tx_mr: ["host_pinned:4096:512"]
+      rx_mr: ["host_pinned:4096:512"]
+
+  - id: tcp-1-pair
+    title: TCP bandwidth with one pair
+    options:
+      transport: tcp
+      seconds: 30
+      message_size: [1048576, 8000, 1000]
+      batch_size: 1
+      tx_mr: ["host:1048576:64"]
+      rx_mr: ["host:1048576:64"]
+      queues: 1
+
+  - id: tcp-2-pairs
+    title: TCP bandwidth with two pairs
+    options:
+      transport: tcp
+      seconds: 30
+      message_size: [1048576, 8000, 1000]
+      batch_size: 1
+      tx_mr: ["host:1048576:64"]
+      rx_mr: ["host:1048576:64"]
+      queues: 2
+
+  - id: tcp-4-pairs
+    title: TCP bandwidth with four pairs
+    options:
+      transport: tcp
+      seconds: 30
+      message_size: [1048576, 8000, 1000]
+      batch_size: 1
+      tx_mr: ["host:1048576:64"]
+      rx_mr: ["host:1048576:64"]
+      queues: 4
+
+  - id: udp-1-pair
+    title: UDP bandwidth with one pair
+    options:
+      transport: udp
+      seconds: 30
+      adaptive_no_drop: true
+      message_size: [8000, 1000]
+      queues: 1
+
+  - id: udp-2-pairs
+    title: UDP bandwidth with two pairs
+    options:
+      transport: udp
+      seconds: 30
+      adaptive_no_drop: true
+      message_size: [8000, 1000]
+      queues: 2
+
+  - id: udp-4-pairs
+    title: UDP bandwidth with four pairs
+    options:
+      transport: udp
+      seconds: 30
+      adaptive_no_drop: true
+      message_size: [8000, 1000]
+      queues: 4

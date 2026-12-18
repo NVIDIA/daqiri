@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import argparse
 import ipaddress
 import json
 import os
@@ -25,7 +26,13 @@ MEMORY_KINDS = ("host", "host_pinned", "device", "huge")
 MIN_ETHERNET_FRAME_SIZE = 60  # L2 bytes excluding FCS.
 IBVERBS_DEFAULT_RX_BUFFER_MIN = 1024
 SOCKET_PAYLOAD_FIELD_MAX = 65535
+UDP_IPV4_PAYLOAD_MAX = 65507
 WORKER_LENGTH_MAX = 2**31 - 1
+BW_DEFAULT_BATCH_SIZE = 32
+MAX_PACING_GBPS = (2**32 - 1) // 1_000_000
+WORKLOAD_OPTIONS = ("workload_window_packets", "workload_fft_len", "workload_gemm_dim")
+DEFAULT_WORKLOAD_WINDOW_PACKETS = 1024
+DEFAULT_WORKLOAD_DIMENSION = 1024
 ROCE_MAX_WR = 1024
 # One RX/TX ring pair per local connection (RdmaEngine::MAX_RDMA_CONNECTIONS).
 ROCE_MAX_CONNECTIONS = 128
@@ -62,6 +69,94 @@ def region_arg(value: str) -> Region:
             and 0 <= result.affinity <= 65535):
         raise ConfigError("invalid memory region size, buffer count or affinity")
     return result
+
+
+def default_region_buffer_count(engine: str | None, batch: int) -> int:
+    if engine == "dpdk":
+        return max(24576, 8192 + 4 * batch)
+    return max(4096, 2 * batch)
+
+
+def pacing_rate(value: str) -> int:
+    message = f"expected a whole Gbps value from 0 to {MAX_PACING_GBPS}"
+    try:
+        result = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(message) from exc
+    if not 0 <= result <= MAX_PACING_GBPS:
+        raise argparse.ArgumentTypeError(message)
+    return result
+
+
+def require_aligned_udp_windows(participants: list[dict], seconds: int) -> None:
+    windows = [peer.get("window") for peer in participants]
+    keys = ("start_ns", "end_ns", "elapsed_ns")
+    if len(windows) != 2 or any(not isinstance(window, dict) or any(type(window.get(key)) is not int for key in keys)
+                                for window in windows):
+        raise ConfigError("aligned UDP bandwidth requires both peer measurement windows")
+    first, second = windows
+    if (first != second or first["start_ns"] <= 0 or first["elapsed_ns"] != seconds * 10**9
+            or first["end_ns"] - first["start_ns"] != first["elapsed_ns"]):
+        raise ConfigError("aligned UDP bandwidth peers did not share the requested measurement window")
+
+
+def add_workload_arguments(parser) -> None:
+    gpu = parser.add_argument_group("GPU receive workload (raw ibverbs bandwidth)")
+    gpu.add_argument("--workload", choices=("none", "fft", "gemm", "gemm_fp16"), default="none")
+    gpu.add_argument("--workload-window-packets", type=int,
+                     help=f"packets per complete GPU input window (default: {DEFAULT_WORKLOAD_WINDOW_PACKETS})")
+    gpu.add_argument("--workload-fft-len", type=int,
+                     help=f"1-D complex FFT length (default: {DEFAULT_WORKLOAD_DIMENSION})")
+    gpu.add_argument("--workload-gemm-dim", type=int,
+                     help=f"square GEMM dimension (default: {DEFAULT_WORKLOAD_DIMENSION})")
+
+
+def workload_settings(args, *, supported: bool) -> dict:
+    kind = args.workload
+    if kind == "none":
+        if any(getattr(args, option) is not None for option in WORKLOAD_OPTIONS):
+            raise ConfigError("GPU workload shape and window options require an active --workload")
+        return {}
+    if not supported:
+        raise ConfigError("--workload requires raw ibverbs bandwidth")
+
+    window = args.workload_window_packets
+    if window is None:
+        window = DEFAULT_WORKLOAD_WINDOW_PACKETS
+    if not 1 <= window <= 65535:
+        raise ConfigError("--workload-window-packets must be in 1..65535")
+    settings = {"kind": kind, "window_packets": window}
+    if kind == "fft":
+        if args.workload_gemm_dim is not None:
+            raise ConfigError("--workload-gemm-dim requires gemm or gemm_fp16")
+        length = args.workload_fft_len
+        if length is not None and not 2 <= length < 2**31:
+            raise ConfigError("--workload-fft-len must be at least 2 and fit a signed 32-bit integer")
+        settings["fft_len"] = length if length is not None else DEFAULT_WORKLOAD_DIMENSION
+    else:
+        if args.workload_fft_len is not None:
+            raise ConfigError("--workload-fft-len requires fft")
+        dim = args.workload_gemm_dim
+        if dim is not None and not (64 <= dim < 2**31 and dim % 8 == 0):
+            raise ConfigError("--workload-gemm-dim must be a multiple of 8 in 64..2147483640")
+        settings["gemm_dim"] = dim if dim is not None else DEFAULT_WORKLOAD_DIMENSION
+    return settings
+
+
+def workload_input_bytes(settings: dict, payload_bytes: int) -> int:
+    """Return the byte count the GPU operation reads from one complete window."""
+    window_bytes = settings["window_packets"] * payload_bytes
+    if settings["kind"] == "fft":
+        transform_bytes = settings["fft_len"] * 8
+        required = transform_bytes
+        used = (window_bytes // transform_bytes) * transform_bytes
+    else:
+        required = settings["gemm_dim"] ** 2 * (2 if settings["kind"] == "gemm_fp16" else 4)
+        used = required
+    if window_bytes < required:
+        raise ConfigError(f"GPU workload needs {required} payload bytes per window, but this case "
+                          f"provides {window_bytes}; increase --workload-window-packets or reduce the compute shape")
+    return used
 
 
 def run_ip(*args: str) -> list[dict]:
@@ -239,7 +334,7 @@ def resolve_sizes(args) -> None:
     else:
         minimum = 8 if args.test == "lat" else 1
         maximum = (RAW_MAX_FRAME_SIZE - UDP_IPV4_HEADER_SIZE if args.raw
-                   else 65507 if args.transport == "udp" else WORKER_LENGTH_MAX)
+                   else UDP_IPV4_PAYLOAD_MAX if args.transport == "udp" else WORKER_LENGTH_MAX)
     if len(set(args.sizes)) != len(args.sizes) or not all(minimum <= n <= maximum for n in args.sizes):
         raise ConfigError(f"{args.size_kind} sizes must be distinct and between "
                           f"{minimum} and {maximum} bytes")
@@ -388,6 +483,12 @@ def resolve(args) -> list[str]:
     if not args.raw and args.engine:
         raise ConfigError("--engine applies to raw Ethernet. --transport roce selects ibverbs.")
     resolve_sizes(args)
+    args.gpu_workload = workload_settings(args, supported=args.raw and args.engine == "ibverbs"
+                                          and args.test == "bw")
+    if args.gpu_workload:
+        for size in args.sizes:
+            payload = size if args.size_kind == "message" else size - UDP_IPV4_HEADER_SIZE
+            workload_input_bytes(args.gpu_workload, payload)
     supports_direct = args.engine == "ibverbs" or args.roce
     default_poll = "direct" if args.test == "lat" and supports_direct else "indirect"
     if (args.roce and args.test == "bw" and args.role == "server" and
@@ -465,7 +566,7 @@ def resolve(args) -> list[str]:
 
     largest_size = max(args.sizes)
     roce_buffers = max(1, ROCE_DEFAULT_REGION_BYTES // largest_size)
-    default_batch = 1 if args.test == "lat" else 32
+    default_batch = 1 if args.test == "lat" else BW_DEFAULT_BATCH_SIZE
     if args.roce and ((args.tx_poll == "indirect" and not args.tx_mr)
                       or (args.rx_poll == "indirect" and not args.rx_mr)):
         default_batch = min(default_batch, roce_buffers)
@@ -509,6 +610,9 @@ def resolve(args) -> list[str]:
 
     default_kind = ("huge" if args.engine == "dpdk" else
                     "host_pinned" if (args.raw or args.roce) else "host")
+    default_affinity = 0
+    if args.default_roce_memory is not None:
+        default_kind, default_affinity = args.default_roce_memory
     tx_regions = args.tx_mr or ()
     args.prepared_device_frames = (args.raw and args.engine == "ibverbs" and args.test == "bw"
                                    and not args.named_sender and args.tx_poll == "indirect"
@@ -534,8 +638,7 @@ def resolve(args) -> list[str]:
         if args.roce:
             default_count = max(min(4096, roce_buffers), batch, depth)
         else:
-            default_count = (max(24576, 8192 + 4 * batch) if args.engine == "dpdk"
-                             else max(4096, 2 * batch))
+            default_count = default_region_buffer_count(args.engine, batch)
         attr = f"{direction}_mr"
         minimum_size = largest_size
         if args.raw:
@@ -546,7 +649,7 @@ def resolve(args) -> list[str]:
         if args.engine == "ibverbs" and direction == "rx":
             # Some mlx5 firmware rejects very small strides when creating the RX queue.
             default_size = max(default_size, IBVERBS_DEFAULT_RX_BUFFER_MIN)
-        regions = getattr(args, attr) or [Region(default_kind, default_size, default_count)]
+        regions = getattr(args, attr) or [Region(default_kind, default_size, default_count, default_affinity)]
         if len(regions) > (4 if args.raw else 1):
             raise ConfigError(f"too many {direction.upper()} segments for {args.transport}")
         if not args.raw and not args.roce and regions[0].kind != "host":
@@ -563,6 +666,9 @@ def resolve(args) -> list[str]:
             raise ConfigError(f"{direction.upper()} raw regions exceed the {RAW_MAX_FRAME_SIZE}-byte limit")
         setattr(args, attr, regions)
     args.opaque_payload = any(region.kind == "device" for region in args.tx_mr + args.rx_mr)
+    if (args.gpu_workload and (args.role != "client" or args.bidirectional)
+            and (len(args.rx_mr) != 1 or args.rx_mr[0].kind not in ("host_pinned", "device"))):
+        raise ConfigError("GPU workload requires a single full-frame host_pinned or device RX region")
     if args.topology == "sw-loopback" and (
         [(r.kind, r.buf_size, r.affinity) for r in args.tx_mr]
         != [(r.kind, r.buf_size, r.affinity) for r in args.rx_mr]
@@ -688,7 +794,7 @@ def build_config(args, case: int, *, hardware: bool, rtt: bool,
                 q = {"name": f"{endpoint}_{direction}_{queue}", "id": qid}
                 if not args.roce:
                     q["memory_regions"] = [region["name"] for region in region_specs]
-                if direction == "tx" and args.pacing_gbps:
+                if direction == "tx" and args.raw and args.pacing_gbps:
                     q["pacing_mbps"] = args.pacing_gbps * 1000
                 mode = getattr(args, f"{direction}_poll")
                 if mode == "direct":
@@ -722,6 +828,10 @@ def build_config(args, case: int, *, hardware: bool, rtt: bool,
     config["interfaces"] = list(interfaces.values())
     return {"daqiri": {"cfg": config},
             "perftest": {"test": args.test, "role": args.role, "transport": args.transport,
+                         **({"workload": args.gpu_workload} if args.gpu_workload else {}),
+                         **({"udp_pacing_gbps": args.pacing_gbps}
+                            if args.transport == "udp" and args.pacing_gbps else {}),
+                         **({"udp_aligned_phase": True} if args.udp_aligned_phase else {}),
                          "size": frame_size(args, size),
                          "message_size": size if args.raw and args.size_kind == "message" else 0,
                          "named_sender": args.named_sender,

@@ -1,0 +1,194 @@
+# Provisional. Supply local port, namespace, address, and CPU bindings with --setup.
+# When raw and IP cases share netdevs, run them in separate namespace phases.
+# For raw cases, expose the discrete GPU with DMA-BUF support so the harness
+# selects device memory without depending on a fixed CUDA ordinal.
+schema: 1
+title: IGX Thor cabled loopback (provisional)
+platform: NVIDIA IGX Thor
+
+defaults:
+  repeats: 3
+
+cases:
+  # The historical raw sweep used UDP payload size plus 64 bytes of L2 headers.
+  - id: raw-ibverbs-jumbo
+    title: Raw ibverbs jumbo-frame bandwidth
+    options:
+      engine: ibverbs
+      packet_size: [8064, 4160]
+      batch_size: 4096
+      seconds: 30
+
+  - id: raw-ibverbs-small
+    title: Raw ibverbs small-frame bandwidth and adaptive no-drop sweep
+    options:
+      engine: ibverbs
+      packet_size: [1088, 128]
+      batch_size: 512
+      adaptive_no_drop: true
+      seconds: 30
+
+  - id: raw-ibverbs-320b
+    title: Raw ibverbs 320-byte frame bandwidth and adaptive no-drop sweep
+    options:
+      engine: ibverbs
+      packet_size: [320]
+      batch_size: 256
+      adaptive_no_drop: true
+      seconds: 30
+
+  - id: raw-ibverbs-latency-direct
+    title: Raw ibverbs one-way latency with direct polling
+    options:
+      engine: ibverbs
+      test: lat
+      packet_size: [64, 128, 256, 512, 1024, 2048, 4096, 8192]
+      tx_poll: direct
+      rx_poll: direct
+      samples: 10000
+      warmup_samples: 1000
+      realtime_priority: 80
+
+  - id: raw-ibverbs-latency-indirect
+    title: Raw ibverbs one-way latency with indirect polling
+    options:
+      engine: ibverbs
+      test: lat
+      packet_size: [64, 128, 256, 512, 1024, 2048, 4096, 8192]
+      tx_poll: indirect
+      rx_poll: indirect
+      samples: 10000
+      warmup_samples: 1000
+      realtime_priority: 80
+
+  - id: raw-ibverbs-fft
+    title: Raw ibverbs bandwidth with FP32 FFT
+    options:
+      engine: ibverbs
+      packet_size: [8064]
+      batch_size: 4096
+      seconds: 30
+      workload: fft
+      workload_window_packets: 4096
+      workload_fft_len: 1024
+
+  - id: raw-ibverbs-gemm
+    title: Raw ibverbs bandwidth with FP32 GEMM
+    options:
+      engine: ibverbs
+      packet_size: [8064]
+      batch_size: 4096
+      seconds: 30
+      workload: gemm
+      workload_window_packets: 4096
+      workload_gemm_dim: 1024
+
+  # Match the published RoCE host-pinned buffers and work-request depths.
+  - id: roce-8mb
+    title: RoCE bandwidth at 8,000,000 bytes
+    options:
+      transport: roce
+      message_size: [8000000]
+      batch_size: 1
+      tx_depth: 128
+      rx_depth: 134
+      tx_mr: ["host_pinned:8000000:128"]
+      rx_mr: ["host_pinned:8000000:134"]
+      seconds: 30
+
+  - id: roce-1mib
+    title: RoCE bandwidth at 1 MiB
+    options:
+      transport: roce
+      message_size: [1048576]
+      batch_size: 1
+      tx_depth: 128
+      rx_depth: 512
+      tx_mr: ["host_pinned:1048576:128"]
+      rx_mr: ["host_pinned:1048576:512"]
+      seconds: 30
+
+  - id: roce-64kib
+    title: RoCE bandwidth at 64 KiB
+    options:
+      transport: roce
+      message_size: [65536]
+      batch_size: 1
+      tx_depth: 128
+      rx_depth: 512
+      tx_mr: ["host_pinned:65536:128"]
+      rx_mr: ["host_pinned:65536:512"]
+      seconds: 30
+
+  - id: roce-small
+    title: RoCE bandwidth at 4 and 8 KiB
+    options:
+      transport: roce
+      message_size: [4096, 8192]
+      batch_size: 1
+      tx_depth: 128
+      rx_depth: 512
+      tx_mr: ["host_pinned:8192:128"]
+      rx_mr: ["host_pinned:8192:512"]
+      seconds: 30
+
+  - id: tcp-1-pair
+    title: TCP bandwidth with one pair
+    options:
+      transport: tcp
+      message_size: [1000, 8000, 1048576]
+      batch_size: 1
+      tx_mr: ["host:1048576:64"]
+      rx_mr: ["host:1048576:64"]
+      seconds: 30
+
+  - id: tcp-2-pairs
+    title: TCP bandwidth with two pairs
+    options:
+      transport: tcp
+      message_size: [1048576]
+      queues: 2
+      batch_size: 1
+      tx_mr: ["host:1048576:64"]
+      rx_mr: ["host:1048576:64"]
+      seconds: 30
+
+  - id: tcp-3-pairs
+    title: TCP bandwidth with three pairs
+    options:
+      transport: tcp
+      message_size: [1048576]
+      queues: 3
+      batch_size: 1
+      tx_mr: ["host:1048576:64"]
+      rx_mr: ["host:1048576:64"]
+      seconds: 30
+
+  - id: udp-1-pair
+    title: UDP adaptive no-drop bandwidth with one pair
+    options:
+      transport: udp
+      message_size: [1000, 8000]
+      batch_size: 32
+      adaptive_no_drop: true
+      seconds: 30
+
+  - id: udp-2-pairs
+    title: UDP adaptive no-drop bandwidth with two pairs
+    options:
+      transport: udp
+      message_size: [8000]
+      queues: 2
+      batch_size: 32
+      adaptive_no_drop: true
+      seconds: 30
+
+  - id: udp-3-pairs
+    title: UDP adaptive no-drop bandwidth with three pairs
+    options:
+      transport: udp
+      message_size: [8000]
+      queues: 3
+      batch_size: 32
+      adaptive_no_drop: true
+      seconds: 30

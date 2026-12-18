@@ -92,11 +92,201 @@ physical port. Include each PCI-backed test interface exactly once. Group
 interfaces together only when they expose counters for the same physical port.
 Application bandwidth remains available when physical counters cannot be grouped.
 
+## Run a cabled benchmark recipe
+
+The standalone harness runs `daqiri_perftest` across the cases and repeats in a
+recipe. The [DGX Spark recipe](https://github.com/NVIDIA/daqiri/blob/main/benchmarks/recipes/dgx-spark-cabled.yaml)
+runs the full one-way suite and two bidirectional raw ibverbs cases at the
+negotiated link speed. Bidirectional testing uses one queue pair per port at
+4,160 and 8,064 B L2, and two queue pairs per port at 4,096 and 8,192 B L2. The
+[DGX Spark loopback report](performance-dgx-spark.md#single-host-loopback-benchmarks)
+records the link speeds used for its measurements.
+The [IGX Thor recipe](https://github.com/NVIDIA/daqiri/blob/main/benchmarks/recipes/igx-thor-cabled.yaml)
+is provisional.
+
+### Prepare the cable and local setup
+
+Keep the raw interfaces in the calling namespace. The IP client and server
+need distinct namespaces so traffic crosses the cable. On Spark, bind TX and RX
+to PFs on different PCIe attachments for every bandwidth case, including raw
+ibverbs, RoCE, TCP, and UDP. Use `readlink -e /sys/class/net/NETDEV/device`
+in the endpoint's namespace to find its PCIe root (the `pciNNNN:NN` component
+in the resolved path). Use `phys_port_name` to identify each physical port.
+The direct echo latency case can use PFs on the same attachment through a
+case-specific setup override.
+
+If the raw cases leave an unused PF on each physical port, reserve those PFs
+for the IP namespaces. With three PFs needed by the raw cases, you can keep
+an IP server PF in the calling namespace and move only the IP client PF.
+Give the calling namespace a name with `sudo ip netns attach "$SERVER_NS" "$$"`
+and configure the two IP endpoints on a dedicated test subnet. The IP server
+can share the raw interfaces' namespace while still using a different PCIe
+attachment from the IP client. Record both
+namespace names in the setup file. After the runs, return the client PF and
+restore the original IP and management settings before removing the temporary
+namespace names. Use the phase-by-phase procedure below when the hardware
+requires moving both ports.
+
+Bring up both ports and set MTU 9000 on both raw interfaces for the Spark
+recipe. Use a 4,096-byte PCIe Max Read Request Size (MRRS) on the participating
+raw PFs. [System configuration guide](../tutorials/system_configuration.md#step-3-maximize-the-nics-max-read-request-size-mrrs)
+
+Leave the dedicated benchmark interfaces without NetworkManager connection
+profiles while they are in use. On NetworkManager-managed hosts, you can mark
+these interfaces unmanaged before moving them and restore their prior
+management settings after returning them.
+For dedicated IP PFs, set `CLIENT_IF` and `SERVER_IF` for the namespace helper. The
+helper moves those interfaces into its namespaces and replaces their IP
+configuration. Prepare these namespaces for the RoCE, TCP, and UDP cases.
+
+```bash
+sudo env CLIENT_IF="$CLIENT_IF" SERVER_IF="$SERVER_IF" \
+  ./scripts/setup_cabled_loopback_netns.sh --platform dgx-spark up
+```
+
+Save the local bindings outside the checkout. For example, use
+`$HOME/.config/daqiri/dgx-spark-cabled.yaml` and replace the placeholders with
+your netdevs, namespaces, and IPv4 addresses.
+
+```yaml
+raw:
+  tx_port: <raw-initiator-netdev-or-bdf>
+  rx_port: <raw-responder-netdev-or-bdf>
+ip:
+  tx_port: <ip-client-netdev>
+  rx_port: <ip-server-netdev>
+  tx_netns: <client-namespace>
+  rx_netns: <server-namespace>
+  tx_address: <client-ipv4-address>
+  rx_address: <server-ipv4-address>
+cases:
+  udp-2-pairs:
+    tx_app_cores: "<tx-worker-cpu-1>,<tx-worker-cpu-2>"
+    rx_app_cores: "<rx-worker-cpu-1>,<rx-worker-cpu-2>"
+    rx_cores: "<rx-io-cpu-1>,<rx-io-cpu-2>"
+```
+
+The `udp-2-pairs` override matches the CPU placement used for the pinned
+two-pair UDP results. Replace each placeholder with a CPU ID available to
+the benchmark. Give the socket RX I/O threads (`rx_cores`) cores separate
+from the TX and RX application workers.
+
+The direct echo case can also have its own `tx_port`, `rx_port`, and
+distinct `tx_app_cores` and `rx_app_cores`. Shared raw application and
+poller CPU bindings apply to the raw bandwidth cases.
+
+### Verify the link and disable Ethernet pause
+
+Connect the two physical ports with a cable that supports the desired rate.
+
+Before running the suite, disable global 802.3x TX and RX pause on both ends and
+all participating siblings. Set `RAW_TX_IF` and `RAW_RX_IF` to the raw netdev
+names even if the setup YAML uses PCI addresses. The last two commands use the
+namespace helper's default names for the IP interfaces.
+
+```bash
+configure_link() {
+  local dev=$1
+  shift
+  sudo "$@" ethtool -A "$dev" autoneg off rx off tx off &&
+    sudo "$@" ethtool -a "$dev" &&
+    sudo "$@" ethtool "$dev" | grep -E 'Speed:|Link detected:'
+}
+
+configure_link "$RAW_TX_IF"
+configure_link "$RAW_RX_IF"
+configure_link "$CLIENT_IF" ip netns exec dq_wire_client
+configure_link "$SERVER_IF" ip netns exec dq_wire_server
+```
+
+Verify that TX and RX pause both read `off`, each interface reports
+`Link detected: yes`, and all speeds match the intended rate.
+Repeat `configure_link` for every case-specific raw netdev, such as a separate
+direct-echo PF.
+
+### Run and render the report
+
+Run all 19 Spark cases in one invocation at the negotiated link speed.
+
+```bash
+sudo python3 scripts/run_benchmark_harness.py \
+  --recipe benchmarks/recipes/dgx-spark-cabled.yaml \
+  --setup "$HOME/.config/daqiri/dgx-spark-cabled.yaml" \
+  --perftest ./build/daqiri_perftest --require-no-pause \
+  --output-dir results/dgx-spark-cabled
+```
+
+Append `--dry-run` to validate the generated configurations without sending
+traffic. The harness records the negotiated speeds and checks Ethernet pause and
+the Spark bandwidth PCIe requirement before the suite and again before each
+case sends traffic. It checks both endpoints in their own namespaces. If a
+recheck fails, that case is skipped and its plan records the failure. Each suite saves `report.md`, its recipe and local
+setup, and the resolved plans, JSON, logs, and sample CSVs. The manifest records
+the requested checks and each guarded case plan records the observed state.
+Keep the evidence bundle local when sharing results. Use `--source-revision`
+to identify a build made from a source snapshot. Use `--render-report` to render
+the report again from the saved data.
+
+```bash
+python3 scripts/run_benchmark_harness.py --render-report results/dgx-spark-cabled
+```
+
+When the raw and IP cases need to move the same netdevs, use the appropriate
+names in each section of the same setup file. Run with `--case-family raw`
+while both ports are in the calling namespace. Then move them with the
+namespace helper, check the link and pause state inside each namespace, and run
+with `--case-family ip` into a separate output directory. The two reports cover
+the full suite. Use the helper's `down` command to return the interfaces after
+the benchmarks.
+
+### Adapt a recipe
+
+Recipes use `schema: 1`, a `title`, a `platform`, an ordered `cases` list,
+and optional `defaults`, `link_profiles`, and `require_distinct_pcie_attachments`.
+Set `require_distinct_pcie_attachments: true` to require different TX and RX
+PCIe roots in bandwidth cases. Each case has an `id`, `title`,
+and `options`. Option names match harness flags with underscores, and lists
+represent repeated flags. `link_profiles` keys are quoted positive integers
+in Gbps. A profile of `{}` runs every case. A profile with `cases` runs its
+listed case IDs in recipe order. Each entry maps a case ID to option overrides
+or `{}` to keep its settings. Recipes with profiles require `--link-speed-gbps`
+to select a declared speed. `--case-family` can narrow the selected cases further.
+
+The harness applies recipe defaults, case options, and link-profile overrides,
+then the local setup's `defaults`, `raw` or `ip`, and case-specific bindings,
+in that order.
+
+Point benchmarks can use `daqiri_perftest` directly. For repeated point
+sweeps, use `python3 scripts/run_benchmark_harness.py --help` to see the
+harness flags. In recipes, raw packet sizes are L2 frame bytes excluding FCS.
+The generated Markdown tables show UDP payload bytes for raw cases and
+application payload bytes for IP cases. Raw app rates still count L2 frame
+bytes. The latency tables show per-repeat hardware echo and available one-way
+measurements. For each payload, pool rows from the initiator's
+`client/samples.csv` once per repeat. The responder CSV contains a copy of
+those samples. Keep rows with nonempty `hardware_ns` and
+`hardware_method=reply_rx_hw_minus_request_tx_cqe`.
+Sort those hardware RTT samples and compute the minimum, median (p50), and
+nearest-rank p99 (rank `ceil(0.99 × sample count)`).
+Raw ibverbs bandwidth and one-way UDP bandwidth cases can set
+`adaptive_no_drop: true`. The harness measures an unpaced baseline, then
+searches for a loss-free pacing rate when needed. In bidirectional raw ibverbs,
+every TX queue on either port gets the same cap. Each direction must reach at
+least 98% of its requested rate, account for every packet, and have matching
+physical-port counters in every confirmation repeat. Raw ibverbs pacing
+qualification includes the Ethernet preamble and inter-frame gap, while the
+reports show the measured PHY rates. UDP pacing uses the payload rate of each
+TX queue. For fixed-rate raw ibverbs trials, set `pacing_gbps`. An adaptive case exits with a failure status if any size
+lacks both a loss-free unpaced baseline and a verified paced fallback. The
+attempts and no-drop verdict are retained in the results.
+
+
 ## Control the workload
 
 - `--packet-size` and comma-separated `--packet-sizes` select raw Ethernet L2 frame bytes excluding FCS. `--message-size` and `--message-sizes` select application message bytes. Use one size selector per run. The original `--size` and `--sizes` keep their transport-dependent units.
 - `--queues` assigns one steering flow per raw queue, one RC connection per RoCE queue pair, or one endpoint per TCP/UDP queue pair. Socket ports increment for each queue and each sweep size.
-- `--pacing-gbps N` requests a whole Gbps cap per active TX queue for raw ibverbs bandwidth; omission or `0` is unpaced. Paired roles must request the same rate. The console and JSON `settings.requested_pacing_gbps` report the requested rate separately from achieved throughput. Hardware support and limits follow the [TX queue pacing reference](../api-reference/configuration.md#transmit-configuration-tx).
+- `--pacing-gbps N` requests a whole Gbps cap per active TX queue for raw ibverbs or UDP bandwidth. Raw ibverbs uses [TX queue hardware pacing](../api-reference/configuration.md#transmit-configuration-tx). UDP schedules send batches at the requested application payload rate in software. Omit the option or pass `0` for unpaced traffic. Paired roles must request the same rate. JSON `settings.requested_pacing_gbps` records the request separately from achieved throughput.
+  In paired same-host UDP bandwidth, explicitly passing `--pacing-gbps 0` keeps sends unpaced and aligns the phases on the peers' shared monotonic clock. Positive targets also use aligned phases. Both peers must support this handshake. Omitting the option uses ordinary unpaced operation.
 - Repeat `--tx-mr` and `--rx-mr` as `kind:buffer_bytes:buffer_count[:affinity]` to define ordered raw packet segments or a single socket/RoCE region. Each queue has its own region configuration. For TCP/UDP, the region sizes limit payload capacity and RX backlog. Default storage is huge for DPDK, host-pinned for ibverbs/RoCE, and host for TCP/UDP.
   Raw ibverbs defaults to RX buffers of at least 1,024 bytes for striding queue compatibility. The largest frame in a sweep can increase this size. `--rx-mr` overrides the default, and the selected packet or message size controls the bytes sent.
 - Raw ibverbs and RoCE latency default to direct TX and RX polling, which submits one packet or operation at a time. Raw bandwidth, DPDK, TCP, and UDP default to indirect polling. Override either direction with `--tx-poll` or `--rx-poll`. Use `--batch-size` for indirect bursts and `--tx-cores` or `--rx-cores` for indirect pollers. Set `--master-core` and `--app-cores` for application placement. A local run lists server queues before client queues. A single CPU value applies to all queues. For bidirectional TCP bandwidth, `--rx-app-cores` controls the application reader threads.

@@ -153,45 +153,11 @@ targets that were loss-free across all three repetitions.
 | 2 | 8 Gbps | 12.3 |
 | 3 | 6 Gbps | **16.0** |
 
-## Reproduce these Results
+## Run a new benchmark campaign
 
-Use the [project container](../getting-started.md#run-a-benchmark), the test-system
-settings above, and a 200 GbE p0↔p1 cable. Configure the host using the individual
-steps in [System Configuration](../tutorials/system_configuration.md).
-
-Run these commands from the repository root as root inside the privileged
-container with all GPUs and host hugepages passed through; set `DAQIRI_BUILD_DIR`
-to your Release build. The runners save configs, logs, counters, and CSVs under
-`bench-results/`.
-
-```bash
-export DAQIRI_BUILD_DIR="$PWD/build-thor-perf" RUN_SECONDS=30 REPEATS=3
-export LD_LIBRARY_PATH="$DAQIRI_BUILD_DIR/src:${LD_LIBRARY_PATH:-}"
-bench=examples/run_cabled_loopback_bench.sh
-netns=scripts/setup_cabled_loopback_netns.sh
-
-# Raw throughput and GPU workloads.
-"$netns" --platform igx-thor down
-"$bench" --platform igx-thor ibverbs sweep
-for workload in fft gemm; do
-  WORKLOAD="$workload" FFT_LEN=1024 GEMM_DIM=1024 \
-    "$bench" --platform igx-thor --payload-size 8000 ibverbs sweep
-done
-# DPDK headline result.
-"$bench" --platform igx-thor --payload-size 4096 dpdk sweep
-"$bench" --platform igx-thor ibverbs latency
-
-# RoCE, TCP, and UDP (separate client/server namespaces).
-"$netns" --platform igx-thor up
-for engine in rdma socket-tcp; do
-  "$bench" --platform igx-thor "$engine" sweep
-done
-# UDP: use an 8 MiB receive buffer per socket.
-sysctl -w net.core.rmem_max=8388608 net.core.rmem_default=8388608
-for cell in '8000 1 16' '8000 2 8' '8000 3 6' '1000 1 2.25'; do
-  read -r payload pairs cap <<< "$cell"
-  DROP_CURVE_TARGETS_OVERRIDE="$cap" "$bench" --platform igx-thor \
-    --payload-size "$payload" --pairs "$pairs" socket-udp drop-curve-matrix
-done
-"$netns" --platform igx-thor down
-```
+The measurements above used the retired cabled benchmark runner. For new
+campaigns, use the
+[IGX Thor recipe](https://github.com/NVIDIA/daqiri/blob/main/benchmarks/recipes/igx-thor-cabled.yaml)
+and the [cabled harness guide](perftest.md#run-a-cabled-benchmark-recipe). Use a
+CUDA 13.0 container and set both `NVIDIA_VISIBLE_DEVICES` and
+`CUDA_VISIBLE_DEVICES` to the discrete GPU’s UUID.

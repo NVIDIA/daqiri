@@ -153,22 +153,36 @@ const void* ReorderPipeline::finish_batch() {
     return src + payload_byte_offset_;
   }
 
+  if (mode_ == ReorderMode::GatherOnly) {
+    return gather_batch(0);
+  }
   cudaMemcpyAsync(dev_ptrs_, host_ptrs_, static_cast<size_t>(collected_) * sizeof(const void*),
                   cudaMemcpyHostToDevice, as_stream(stream_));
 
   const auto* const* in = static_cast<const void* const*>(dev_ptrs_);
-  if (mode_ == ReorderMode::SeqReorder) {
-    packet_reorder_copy_payload_by_sequence(
-        ordered_, in, out_payload_len_, out_payload_len_, payload_byte_offset_, collected_,
-        seq_bit_offset_, seq_bit_width_, /*batch_bit_offset=*/0,
-        /*batch_bit_width=*/0, /*has_batch_number=*/0, packets_per_batch_,
-        /*max_slot_idx=*/packets_per_batch_ - 1, kDataTypeSame, kDataTypeSame, kEndianNetwork,
-        /*batch_id_out=*/nullptr, /*received_bitmap_out=*/nullptr, as_stream(stream_));
-  } else {
-    packet_gather_copy_payload(ordered_, in, out_payload_len_, payload_byte_offset_, collected_,
-                               as_stream(stream_));
-  }
+  packet_reorder_copy_payload_by_sequence(
+      ordered_, in, out_payload_len_, out_payload_len_, payload_byte_offset_, collected_,
+      seq_bit_offset_, seq_bit_width_, /*batch_bit_offset=*/0,
+      /*batch_bit_width=*/0, /*has_batch_number=*/0, packets_per_batch_,
+      /*max_slot_idx=*/packets_per_batch_ - 1, kDataTypeSame, kDataTypeSame, kEndianNetwork,
+      /*batch_id_out=*/nullptr, /*received_bitmap_out=*/nullptr, as_stream(stream_));
   return ordered_;
+}
+
+const void* ReorderPipeline::gather_batch(uint32_t first_slot) {
+  if (!ok_ || mode_ != ReorderMode::GatherOnly || !collected_ || first_slot >= packets_per_batch_ ||
+      collected_ > packets_per_batch_ - first_slot) {
+    return nullptr;
+  }
+  const auto stream = as_stream(stream_);
+  if (cudaMemcpyAsync(dev_ptrs_, host_ptrs_, static_cast<size_t>(collected_) * sizeof(const void*),
+                      cudaMemcpyHostToDevice, stream) != cudaSuccess) {
+    return nullptr;
+  }
+  auto* dest = static_cast<uint8_t*>(ordered_) + static_cast<size_t>(first_slot) * out_payload_len_;
+  packet_gather_copy_payload(dest, static_cast<const void* const*>(dev_ptrs_), out_payload_len_,
+                             payload_byte_offset_, collected_, stream);
+  return cudaGetLastError() == cudaSuccess ? ordered_ : nullptr;
 }
 
 }  // namespace daqiri::bench

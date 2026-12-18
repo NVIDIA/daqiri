@@ -1568,7 +1568,7 @@ DAQIRI requires an [**NVIDIA SmartNIC**](https://www.nvidia.com/en-us/networking
 
     ### Enable GPUDirect
 
-    **No GPUDirect kernel-module setup is required on GB10.** Set `kind: "host_pinned"` in the YAML and you're done. There is no system-side step to perform. Buffers are allocated by DAQIRI via `cudaHostAlloc` (so they are CUDA-addressable) and registered with DPDK via `rte_extmem_register`. With `kind: "host_pinned"`, raw ibverbs reached **205.8 Gbps combined wire throughput** with 8192 B frames in the [bidirectional DGX Spark loopback test](../benchmarks/performance-dgx-spark.md#bidirectional-throughput).
+    **No GPUDirect kernel-module setup is required on GB10.** Set `kind: "host_pinned"` in the YAML and you're done. There is no system-side step to perform. Buffers are allocated by DAQIRI via `cudaHostAlloc` (so they are CUDA-addressable) and registered with DPDK via `rte_extmem_register`. With `kind: "host_pinned"`, raw ibverbs reached **206.61 Gbps combined wire throughput** with 4,096 B frames and two queue pairs per port in the [bidirectional DGX Spark loopback test](../benchmarks/performance-dgx-spark.md#bidirectional-throughput).
 
     `kind: "huge"` is an alternative at the same rate when a hugetlb pool is configured;
     initialization fails if the requested hugepages are unavailable. `kind: "device"` does

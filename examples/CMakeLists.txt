@@ -233,10 +233,12 @@ add_executable(daqiri_bench_rdma_latency rdma_latency_bench.cpp)
 link_daqiri_bench(daqiri_bench_rdma_latency)
 install(TARGETS daqiri_bench_rdma_latency RUNTIME DESTINATION bin)
 
-add_executable(daqiri_perftest_worker perftest/worker.cpp)
+add_executable(daqiri_perftest_worker perftest/worker.cpp bench_workload.cu bench_pipeline.cu)
 link_daqiri_bench(daqiri_perftest_worker)
-target_link_libraries(daqiri_perftest_worker PRIVATE Threads::Threads)
+target_link_libraries(daqiri_perftest_worker PRIVATE Threads::Threads
+                      CUDA::cudart CUDA::cufft CUDA::cublas)
 set_target_properties(daqiri_perftest_worker PROPERTIES
+  CUDA_ARCHITECTURES "${DAQIRI_EXAMPLES_CUDA_ARCHITECTURES}"
   BUILD_RPATH "$ORIGIN/../src;$ORIGIN/../src/third_party/yaml-cpp"
   INSTALL_RPATH "$ORIGIN/../${CMAKE_INSTALL_LIBDIR}")
 install(TARGETS daqiri_perftest_worker RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
