@@ -1,6 +1,8 @@
 ---
 title: TCP with GPUDirect
 description: Configure DAQIRI's Linux TCP socket engine for GPUDirect RX and TX, size GPU buffers, and tune ConnectX offloads.
+hide:
+  - navigation
 ---
 
 <!--
