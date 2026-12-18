@@ -174,18 +174,33 @@ about 18.75 MB before driver and burst headroom. Check RX out-of-buffer and
 work-queue errors under sustained load and adjust the pool and application
 retention together. On a 64 KiB-page host, `buf_size: 1500` with
 `num_bufs: 89478` also rounds to 128 MiB, with a much larger DAQIRI queue limit.
-Either configuration can return a contiguous fragment larger than 1500 bytes.
 
-TCP delivers an ordered byte stream. Keep a byte offset per connection and
-supply message boundaries with a fixed size or a length prefix. With MTU 1500,
-the NIC may place payloads from several segments adjacently and return a larger
-GPU fragment. Other segments may land at different offsets in the same pool.
-Use each pointer and length independently. A 10 MB message can arrive in many
-chunks regardless of the configured `buf_size` or GRO limit. If the next GPU
-operation requires a single 10 MB span, gather the chunks into an
-application-owned GPU buffer by stream offset and release each burst after the
-gather finishes. Streaming consumers can release fragments as they go, so a
-message may exceed the pool capacity.
+### Contiguous TCP reassembly on RX
+
+TCP delivers bytes in stream order, even when segments arrive out of order.
+On GPU RX, consecutive stream bytes can occupy separate ranges of the same
+DMA-BUF. The contiguous range DAQIRI guarantees is the one described by each
+`get_packet_ptr()` and `get_packet_length()` pair. A burst can contain several
+such ranges. [Linux Device Memory TCP receive interface](https://docs.kernel.org/networking/devmem.html#receiving-data).
+
+With ConnectX hardware GRO, eligible consecutive segments can land next to
+each other in GPU memory. The driver can combine adjacent payloads in the
+same receive buffer into one fragment. For example, at MTU 1500, two 1,000-byte
+TCP payloads could arrive as one contiguous 2,000-byte fragment or as separate
+fragments. DAQIRI exposes each fragment reported by Linux, even if the next
+fragment's address happens to be adjacent. Software GRO can group references
+to separate fragments without moving the bytes. Neither a larger GRO limit
+nor a larger RX `buf_size` guarantees contiguous placement for a whole message.
+[mlx5 receive fragment handling](https://github.com/torvalds/linux/blob/v7.0/drivers/net/ethernet/mellanox/mlx5/core/en_rx.c#L493-L512).
+
+Keep a stream offset per connection and identify message boundaries using a
+fixed size or a length prefix. If one fragment contains a whole message, pass
+that part of the fragment directly to CUDA. For a message spanning fragments,
+process their pointer and length pairs in stream order, or gather them by
+stream offset into an application-owned GPU buffer if the consumer needs a
+single contiguous span. When gathering a 10 MB message, copy the fragments
+incrementally and release each burst when the GPU finishes reading it. This
+allows messages larger than the RX pool to be assembled as the fragments arrive.
 
 ### TX slots and burst size
 
