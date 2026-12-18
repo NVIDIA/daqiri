@@ -143,7 +143,7 @@ class GpuVerifier {
   unsigned long long verify(const uint8_t* pool, const Batch& batch) {
     if (needs_flush_) {
       check_driver(cuFlushGPUDirectRDMAWrites(CU_FLUSH_GPU_DIRECT_RDMA_WRITES_TARGET_CURRENT_CTX,
-                                            CU_FLUSH_GPU_DIRECT_RDMA_WRITES_TO_OWNER),
+                                              CU_FLUSH_GPU_DIRECT_RDMA_WRITES_TO_OWNER),
                    "flush GPUDirect writes");
     }
     check_cuda(cudaMemcpy(fragments_.get(), batch.fragments.data(), batch.count * sizeof(Fragment),
@@ -351,8 +351,9 @@ void run_receiver(const char* netdev, uint32_t queue, const sockaddr_in& address
 }
 
 void usage(const char* name) {
-  std::cerr << "Usage: " << name
-            << " {receive|receive-host-pinned} NETDEV RX_QUEUE LOCAL_IPV4 PORT GPU POOL_MIB BYTES\n";
+  std::cerr
+      << "Usage: " << name
+      << " {receive|receive-host-pinned} NETDEV RX_QUEUE LOCAL_IPV4 PORT GPU POOL_MIB BYTES\n";
 }
 
 }  // namespace

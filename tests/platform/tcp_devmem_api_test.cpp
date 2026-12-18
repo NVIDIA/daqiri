@@ -204,7 +204,8 @@ void test_sender(const char* yaml, const char* address, uint16_t port, uint64_t 
       if (i == 0) {
         require(set_udp_payload(burst.get(), i, payload.data(), length), Status::SUCCESS,
                 "copy payload through the socket API");
-      } else if (cudaMemcpy(pointer, payload.data(), length, cudaMemcpyHostToDevice) != cudaSuccess) {
+      } else if (cudaMemcpy(pointer, payload.data(), length, cudaMemcpyHostToDevice) !=
+                 cudaSuccess) {
         throw std::runtime_error("Could not fill GPU TX data");
       }
       require(set_packet_lengths(burst.get(), i, {static_cast<int>(length)}), Status::SUCCESS,

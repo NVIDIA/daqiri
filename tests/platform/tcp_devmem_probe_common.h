@@ -81,7 +81,8 @@ inline sockaddr_in endpoint(const char* ip, const char* port) {
 #if defined(__CUDACC__)
 __host__ __device__
 #endif
-    inline uint8_t stream_byte(uint64_t offset) {
+    inline uint8_t
+    stream_byte(uint64_t offset) {
   uint64_t word = (offset >> 3) + 0x9e3779b97f4a7c15ULL;
   word = (word ^ (word >> 30)) * 0xbf58476d1ce4e5b9ULL;
   word = (word ^ (word >> 27)) * 0x94d049bb133111ebULL;

@@ -40,7 +40,7 @@ namespace tcp_devmem {
 class Pool;
 class TxConnection;
 class TxPool;
-}
+}  // namespace tcp_devmem
 
 class SocketEngine : public Engine {
  public:
@@ -149,7 +149,6 @@ class SocketEngine : public Engine {
     size_t reserved_packets = 0;
     std::mutex mutex;
     bool end_of_stream = false;  // Runtime TCP only, guarded by mutex.
-    bool device_rx_failed = false;
     std::condition_variable capacity_cv;
     std::queue<BurstParams*> bursts;
   };
@@ -170,6 +169,7 @@ class SocketEngine : public Engine {
     bool rx_start_complete = false;
     bool rx_start_success = false;
     std::shared_ptr<RxQueueState> rx_queue;
+    bool device_rx_failed = false;  // Guarded by rx_queue->mutex.
     std::shared_ptr<metrics::CounterSet> rx_metrics;
     std::shared_ptr<tcp_devmem::TxConnection> device_tx;
   };
@@ -275,7 +275,8 @@ class SocketEngine : public Engine {
   uint32_t select_batch_size(const std::vector<RxQueueConfig>& queues) const;
   uint32_t select_batch_size(const std::vector<TxQueueConfig>& queues) const;
 
-  Status pop_rx_burst(const std::shared_ptr<RxQueueState>& qstate, BurstParams** burst);
+  Status pop_rx_burst(const std::shared_ptr<RxQueueState>& qstate, BurstParams** burst,
+                      const ConnectionState* conn = nullptr);
   size_t reserve_rx_packets(const std::shared_ptr<RxQueueState>& qstate, size_t requested_packets,
                             const std::atomic<bool>* connection_running = nullptr);
   void cancel_rx_packet_reservation(const std::shared_ptr<RxQueueState>& qstate,

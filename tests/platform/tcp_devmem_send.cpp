@@ -78,8 +78,7 @@ int main(int argc, char** argv) {
       send_stream(endpoint(argv[1], argv[2]), bytes, source_port);
       return 0;
     }
-    std::cerr << "Usage: " << argv[0]
-              << " RECEIVER_IPV4 PORT BYTES [SOURCE_PORT]\n";
+    std::cerr << "Usage: " << argv[0] << " RECEIVER_IPV4 PORT BYTES [SOURCE_PORT]\n";
     return argc == 2 && std::string(argv[1]) == "--help" ? 0 : 1;
   } catch (const std::exception& e) {
     std::cerr << "Device Memory TCP sender: " << e.what() << '\n';

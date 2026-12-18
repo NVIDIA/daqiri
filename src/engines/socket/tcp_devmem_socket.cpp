@@ -48,7 +48,9 @@ struct DeviceReceiver {
       throw std::system_error(errno, std::generic_category(), "retain TCP device RX socket");
     }
   }
-  ~DeviceReceiver() { close(fd); }
+  ~DeviceReceiver() {
+    close(fd);
+  }
   DeviceReceiver(const DeviceReceiver&) = delete;
   DeviceReceiver& operator=(const DeviceReceiver&) = delete;
 
@@ -58,7 +60,9 @@ struct DeviceReceiver {
 
 struct DeviceTokens {
   explicit DeviceTokens(const std::shared_ptr<DeviceReceiver>& socket) : receiver(socket) {}
-  ~DeviceTokens() { release(0, count); }
+  ~DeviceTokens() {
+    release(0, count);
+  }
   DeviceTokens(const DeviceTokens&) = delete;
   DeviceTokens& operator=(const DeviceTokens&) = delete;
 
@@ -101,7 +105,7 @@ bool SocketEngine::free_device_packets(BurstParams* burst, size_t first, size_t 
 }
 
 void SocketEngine::tcp_device_rx_loop(ConnectionState& conn, const EndpointState& endpoint,
-                                       bool pinned) {
+                                      bool pinned) {
   std::shared_ptr<DeviceReceiver> receiver;
   if (pinned) {
     try {
@@ -146,8 +150,8 @@ void SocketEngine::tcp_device_rx_loop(ConnectionState& conn, const EndpointState
         msg.msg_iovlen = 1;
         msg.msg_control = control.data();
         msg.msg_controllen = reserved * CMSG_SPACE(sizeof(DmabufCmsg));
-        const ssize_t received = recvmsg(receiver->fd, &msg,
-                                         tcp_devmem::kMsgSockDevmem | MSG_DONTWAIT);
+        const ssize_t received =
+            recvmsg(receiver->fd, &msg, tcp_devmem::kMsgSockDevmem | MSG_DONTWAIT);
         if (received == 0) {
           received_fin = true;
           break;
@@ -161,8 +165,8 @@ void SocketEngine::tcp_device_rx_loop(ConnectionState& conn, const EndpointState
           throw std::system_error(errno, std::generic_category(), "recvmsg(MSG_SOCK_DEVMEM)");
         }
 
-        const Batch batch = tcp_devmem::parse_batch(msg, received, receiver->pool->id(),
-                                                   receiver->pool->size(), 0);
+        const Batch batch =
+            tcp_devmem::parse_batch(msg, received, receiver->pool->id(), receiver->pool->size(), 0);
         tokens->tokens = batch.tokens;
         tokens->count = batch.count;
         if (batch.invalid || batch.host_bytes || batch.count == 0 || batch.count > reserved) {
@@ -199,7 +203,7 @@ void SocketEngine::tcp_device_rx_loop(ConnectionState& conn, const EndpointState
       if (running_.load() && conn.running.load()) {
         DAQIRI_LOG_ERROR("TCP device RX connection {}: {}", conn.conn_id, error.what());
         std::lock_guard<std::mutex> lock(conn.rx_queue->mutex);
-        conn.rx_queue->device_rx_failed = true;
+        conn.device_rx_failed = true;
       }
       ::shutdown(receiver->fd, SHUT_RDWR);
     }

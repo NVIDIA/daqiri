@@ -227,11 +227,9 @@ void SocketEngine::initialize() {
         if (!regions.empty()) {
           const auto mr = cfg_.mrs_.find(regions.front());
           if (mr != cfg_.mrs_.end() && mr->second.kind_ == MemoryKind::DEVICE) {
-            ep->tcp_device_pool =
-                tcp_devmem::Pool::create(ep->address, ep->rx_queue, mr->second);
-            DAQIRI_LOG_INFO("TCP device RX bound {} queue {} to a {}-byte GPU {} pool",
-                            ep->address, ep->rx_queue, ep->tcp_device_pool->size(),
-                            mr->second.affinity_);
+            ep->tcp_device_pool = tcp_devmem::Pool::create(ep->address, ep->rx_queue, mr->second);
+            DAQIRI_LOG_INFO("TCP device RX bound {} queue {} to a {}-byte GPU {} pool", ep->address,
+                            ep->rx_queue, ep->tcp_device_pool->size(), mr->second.affinity_);
           }
         }
       }
@@ -241,9 +239,9 @@ void SocketEngine::initialize() {
           const auto mr = cfg_.mrs_.find(regions.front());
           if (mr != cfg_.mrs_.end() && mr->second.kind_ == MemoryKind::DEVICE) {
             ep->tcp_device_tx_pool = std::make_shared<tcp_devmem::TxPool>(ep->address, mr->second);
-            DAQIRI_LOG_INFO("TCP device TX bound {} to a GPU {} DMA-BUF with {} buffers of {} bytes",
-                            ep->address, mr->second.affinity_, mr->second.num_bufs_,
-                            mr->second.buf_size_);
+            DAQIRI_LOG_INFO(
+                "TCP device TX bound {} to a GPU {} DMA-BUF with {} buffers of {} bytes",
+                ep->address, mr->second.affinity_, mr->second.num_bufs_, mr->second.buf_size_);
           }
         }
       }
@@ -834,13 +832,14 @@ BurstParams* SocketEngine::create_tx_burst_params() {
   return new BurstParams{};
 }
 
-Status SocketEngine::pop_rx_burst(const std::shared_ptr<RxQueueState>& qstate, BurstParams** burst) {
+Status SocketEngine::pop_rx_burst(const std::shared_ptr<RxQueueState>& qstate, BurstParams** burst,
+                                  const ConnectionState* conn) {
   if (burst == nullptr || qstate == nullptr) { return Status::INVALID_PARAMETER; }
 
   std::unique_lock<std::mutex> lock(qstate->mutex);
   if (qstate->bursts.empty()) {
     *burst = nullptr;
-    if (qstate->device_rx_failed) {
+    if (conn != nullptr && conn->device_rx_failed) {
       return Status::GENERIC_FAILURE;
     }
     return qstate->end_of_stream ? Status::END_OF_STREAM : Status::NULL_PTR;
@@ -948,7 +947,10 @@ Status SocketEngine::get_rx_burst(BurstParams** burst, uintptr_t conn_id, bool s
     if (!socket || socket->listener || !socket->open.load()) {
       return Status::INVALID_PARAMETER;
     }
-    return pop_rx_burst(socket->udp ? socket->udp->rx_queue_state : socket->tcp->rx_queue, burst);
+    if (socket->udp) {
+      return pop_rx_burst(socket->udp->rx_queue_state, burst);
+    }
+    return pop_rx_burst(socket->tcp->rx_queue, burst, socket->tcp.get());
   }
 
   std::shared_ptr<ConnectionState> conn;
@@ -962,7 +964,7 @@ Status SocketEngine::get_rx_burst(BurstParams** burst, uintptr_t conn_id, bool s
     conn = it->second;
   }
 
-  return pop_rx_burst(conn->rx_queue, burst);
+  return pop_rx_burst(conn->rx_queue, burst, conn.get());
 }
 
 void SocketEngine::free_rx_metadata(BurstParams* burst) {
@@ -1009,8 +1011,8 @@ const SocketEngine::EndpointState* SocketEngine::endpoint_for_port(uint16_t port
   return nullptr;
 }
 
-bool SocketEngine::send_tcp_burst(const ConnectionState& conn, BurstParams* burst, size_t* sent_pkts,
-                               uint64_t* sent_bytes) {
+bool SocketEngine::send_tcp_burst(const ConnectionState& conn, BurstParams* burst,
+                                  size_t* sent_pkts, uint64_t* sent_bytes) {
   if (sent_pkts != nullptr) { *sent_pkts = 0; }
   if (sent_bytes != nullptr) { *sent_bytes = 0; }
   if (burst == nullptr || burst->pkts[0] == nullptr || burst->pkt_lens[0] == nullptr) { return false; }
@@ -1072,8 +1074,8 @@ bool SocketEngine::send_tcp_burst(const ConnectionState& conn, BurstParams* burs
     std::copy_n(iovs.begin() + iov_idx, batch_n, batch.begin());
     if (iov_off > 0) {
       if (device) {
-        batch[0].iov_base = reinterpret_cast<void*>(
-            reinterpret_cast<uintptr_t>(batch[0].iov_base) + iov_off);
+        batch[0].iov_base =
+            reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(batch[0].iov_base) + iov_off);
       } else {
         batch[0].iov_base = static_cast<uint8_t*>(batch[0].iov_base) + iov_off;
       }
@@ -1083,7 +1085,8 @@ bool SocketEngine::send_tcp_burst(const ConnectionState& conn, BurstParams* burs
     msghdr message{};
     message.msg_iov = batch.data();
     message.msg_iovlen = batch_n;
-    const ssize_t sent = device ? device->send(message) : ::sendmsg(conn.fd, &message, MSG_NOSIGNAL);
+    const ssize_t sent =
+        device ? device->send(message) : ::sendmsg(conn.fd, &message, MSG_NOSIGNAL);
     if (sent < 0) {
       if (errno == EINTR) { continue; }
       DAQIRI_LOG_ERROR("TCP sendmsg failed: {}", strerror(errno));

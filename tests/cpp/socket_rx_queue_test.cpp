@@ -127,6 +127,43 @@ class SocketEngineQueueTestPeer {
     return correct;
   }
 
+  static bool tcp_device_receive_error_is_connection_local() {
+    SocketEngine engine;
+    engine.cfg_.common_.protocol = SocketProtocol::TCP;
+    engine.running_.store(true);
+
+    auto endpoint = std::make_unique<SocketEngine::EndpointState>();
+    const auto queue = std::make_shared<SocketEngine::RxQueueState>();
+    endpoint->rx_queue_state = queue;
+    engine.endpoints_.push_back(std::move(endpoint));
+
+    auto failed = std::make_shared<SocketEngine::ConnectionState>();
+    failed->conn_id = 1;
+    failed->rx_queue = queue;
+    failed->running.store(true);
+    engine.connections_.emplace(failed->conn_id, failed);
+
+    auto healthy = std::make_shared<SocketEngine::ConnectionState>();
+    healthy->conn_id = 2;
+    healthy->rx_queue = queue;
+    healthy->running.store(true);
+    engine.connections_.emplace(healthy->conn_id, healthy);
+
+    // A closed pipe writer wakes poll and makes recvmsg fail before DMA-BUF access.
+    int fds[2];
+    if (::pipe(fds) != 0) {
+      return false;
+    }
+    failed->fd = fds[0];
+    ::close(fds[1]);
+    engine.tcp_device_rx_loop(*failed, *engine.endpoints_.front(), true);
+
+    BurstParams* burst = nullptr;
+    return engine.get_rx_burst(&burst, failed->conn_id, false) == Status::GENERIC_FAILURE &&
+           engine.get_rx_burst(&burst, healthy->conn_id, false) == Status::NULL_PTR &&
+           engine.get_rx_burst(&burst, 0, 0) == Status::NULL_PTR;
+  }
+
   static bool idle_connection_does_not_reserve_capacity() {
     SocketEngine engine;
     engine.running_.store(true);
@@ -651,6 +688,10 @@ int main() {
       !daqiri::SocketEngineQueueTestPeer::tcp_registration_checks_affinity(-1, true) ||
       !daqiri::SocketEngineQueueTestPeer::tcp_registration_checks_affinity(CPU_SETSIZE, false)) {
     std::cerr << "TCP registration did not propagate RX affinity startup results\n";
+    return 1;
+  }
+  if (!daqiri::SocketEngineQueueTestPeer::tcp_device_receive_error_is_connection_local()) {
+    std::cerr << "A TCP device RX error must stay local to the failing connection\n";
     return 1;
   }
   if (!daqiri::SocketEngineQueueTestPeer::idle_connection_does_not_reserve_capacity()) {

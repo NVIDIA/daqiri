@@ -366,9 +366,8 @@ bool validate_socket_memory(const NetworkConfig& config) {
 
   const auto device_region = [&](const std::string& name) -> const MemoryRegionConfig* {
     const auto it = config.mrs_.find(name);
-    return it != config.mrs_.end() && it->second.kind_ == MemoryKind::DEVICE
-               ? &it->second
-               : nullptr;
+    return it != config.mrs_.end() && it->second.kind_ == MemoryKind::DEVICE ? &it->second
+                                                                             : nullptr;
   };
 
   for (const auto& intf : config.ifs_) {
@@ -385,8 +384,10 @@ bool validate_socket_memory(const NetworkConfig& config) {
             tx.common_.id_ > std::numeric_limits<uint16_t>::max()) {
           DAQIRI_LOG_ERROR(
               "Device socket TX region '{}' requires TCP, one TX queue with a valid queue ID, "
-              "one DAQIRI-owned region with a buffer size in [1, INT_MAX] and a positive buffer count, "
-              "and the NIC netdev name in address", name);
+              "one DAQIRI-owned region with a buffer size in [1, INT_MAX] and a positive buffer "
+              "count, "
+              "and the NIC netdev name in address",
+              name);
           return false;
         }
       }
@@ -399,11 +400,12 @@ bool validate_socket_memory(const NetworkConfig& config) {
         }
         if (protocol != SocketProtocol::TCP || intf.rx_.queues_.size() != 1 ||
             rx.common_.mrs_.size() != 1 || !mr->owned_ || mr->buf_size_ == 0 ||
-            mr->num_bufs_ == 0 || intf.address_.empty() ||
-            rx.common_.id_ < 0 || rx.common_.id_ > std::numeric_limits<uint16_t>::max()) {
+            mr->num_bufs_ == 0 || intf.address_.empty() || rx.common_.id_ < 0 ||
+            rx.common_.id_ > std::numeric_limits<uint16_t>::max()) {
           DAQIRI_LOG_ERROR(
               "Device socket RX region '{}' requires TCP, one RX queue with a valid queue ID, "
-              "one DAQIRI-owned region with positive dimensions, and the NIC netdev name in address",
+              "one DAQIRI-owned region with positive dimensions, and the NIC netdev name in "
+              "address",
               name);
           return false;
         }

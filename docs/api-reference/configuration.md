@@ -395,8 +395,10 @@ API. The process needs `CAP_NET_ADMIN` for the queue binding.
 `get_packet_ptr()` and `get_packet_length()` to access a chunk and
 `free_all_packets_and_burst_rx()` after the GPU finishes using the burst.
 The chunks represent TCP stream bytes. Their boundaries depend on the receive
-path. Device RX errors are reported through DAQIRI, including unexpected
-host-backed payload from a missteered connection.
+path. DAQIRI logs device RX errors, including unexpected host-backed payload
+from a missteered connection, and shuts down the affected TCP connection.
+Poll by connection ID with `get_rx_burst(&burst, conn_id, false)` to receive
+`GENERIC_FAILURE` for that peer once the RX queue is empty.
 
 See [TCP with GPUDirect](../tutorials/tcp-gpudirect.md) for the Linux and NIC
 setup, buffer sizing, and BIG TCP tuning for both directions.

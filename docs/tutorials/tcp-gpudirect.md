@@ -152,8 +152,9 @@ APIs. Use the same fixed source and destination tuple for steering.
 ### Receive and transmit with bursts
 
 - **Receive.** Poll `get_rx_burst(&burst, 0, 7)` for the first port's queue 7.
-  Retry on `Status::NULL_PTR`, stop on `Status::END_OF_STREAM`, and handle
-  errors. On success, iterate over `get_num_packets(burst)`.
+  Retry on `Status::NULL_PTR`. Use the connection-ID overload to get device RX
+  failures for a specific peer and to detect `Status::END_OF_STREAM` on a
+  deferred connection. On success, iterate over `get_num_packets(burst)`.
   Each `get_packet_ptr(burst, i)` is a
   CUDA device pointer to `get_packet_length(burst, i)` contiguous stream bytes.
   Pass it to CUDA work. Call `free_all_packets_and_burst_rx()` after that work
