@@ -398,6 +398,9 @@ The chunks represent TCP stream bytes. Their boundaries depend on the receive
 path. Device RX errors are reported through DAQIRI, including unexpected
 host-backed payload from a missteered connection.
 
+See [TCP with GPUDirect](../tutorials/tcp-gpudirect.md) for the Linux and NIC
+setup, buffer sizing, and BIG TCP tuning for both directions.
+
 #### TCP transmit from GPU memory
 
 For TCP TX, set `address` to the sending ConnectX netdev and reference one

@@ -11,6 +11,8 @@ For **two-host Spark cross-cable** tests (not netns), RoCE/RDMA needs kernel rea
 
 Make sure to [build DAQIRI](../getting-started.md#build-the-daqiri-library) with the `ibverbs` engine first (for the RoCE/RDMA benchmark); Linux UDP/TCP sockets are always available.
 
+For TCP benchmarks with GPU-backed buffers, see [TCP with GPUDirect](../tutorials/tcp-gpudirect.md).
+
 ## Protocol choices
 
 | Transport | YAML selector | Benchmark executable | Typical reason to use it |
@@ -173,6 +175,9 @@ The shipped configs run both endpoints on `127.0.0.1` and are useful for a smoke
 ```
 
 ### Receive backpressure and queue sizing
+
+This section describes host-memory socket queues. For DMA-BUF sizing, see
+[TCP with GPUDirect](../tutorials/tcp-gpudirect.md#rx-pool-and-stream-framing).
 
 DAQIRI bounds each TCP or UDP RX queue by the smallest `num_bufs` value among
 the memory regions referenced by that queue. The limit counts packets, not
