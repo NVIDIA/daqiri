@@ -273,8 +273,10 @@ Raw ibverbs bandwidth and one-way UDP bandwidth cases can set
 searches for a loss-free pacing rate when needed. In bidirectional raw ibverbs,
 every TX queue on either port gets the same cap. Each direction must reach at
 least 98% of its requested rate, account for every packet, and have matching
-physical-port counters in every confirmation repeat. Use `pacing_gbps` for
-fixed-rate trials. An adaptive case exits with a failure status if any size
+physical-port counters in every confirmation repeat. Raw ibverbs pacing
+qualification includes the Ethernet preamble and inter-frame gap, while the
+reports show the measured PHY rates. UDP pacing uses the payload rate of each
+TX queue. For fixed-rate raw ibverbs trials, set `pacing_gbps`. An adaptive case exits with a failure status if any size
 lacks both a loss-free unpaced baseline and a verified paced fallback. The
 attempts and no-drop verdict are retained in the results.
 

@@ -199,7 +199,7 @@ def point_parser(prog: str | None = None) -> argparse.ArgumentParser:
     parser.add_argument("--warmup-seconds", type=int, help="bandwidth warmup seconds (default: 2)")
     pacing = parser.add_mutually_exclusive_group()
     pacing.add_argument("--pacing-gbps", type=perftest.pacing_rate, action="append", metavar="GBPS",
-                        help="raw ibverbs bandwidth pacing per TX queue; repeat for a no-drop sweep "
+                        help="raw ibverbs wire-rate pacing per TX queue; repeat for a no-drop sweep "
                              "(0 is an unpaced control)")
     pacing.add_argument("--adaptive-no-drop", action="store_true",
                         help="raw ibverbs or UDP bandwidth: start unpaced and search for a verified loss-free rate")
@@ -782,6 +782,7 @@ def paced_attempt(base: dict, rate: int, repeat: int, output: Path) -> dict:
     attempt = base | {
         "attempt": name, "repetition": repeat, "requested_pacing_gbps": rate,
         "requested_aggregate_pacing_gbps": rate * benchmark_recipe.active_tx_queues(base),
+        **({"pacing_rate_basis": benchmark_recipe.RAW_WIRE_PACING_BASIS} if base["transport"] == "raw" else {}),
     }
     if "roles" in base:
         return attempt | {"roles": {role: commands(source, directory / role)
@@ -1145,15 +1146,14 @@ def summarize_no_drop(row: dict, lanes: dict, attempt: dict) -> dict:
     else:
         wire_evidence = "unverified"
 
-    measured_key, requested_key = benchmark_recipe.pacing_rate_basis(attempt)
-    requested = attempt[requested_key]
-    measured = row.get(measured_key)
-    if not requested:
+    target = benchmark_recipe.pacing_target_gbps(attempt, PACING_TARGET_FRACTION)
+    measured = benchmark_recipe.tx_pacing_gbps(attempt, row)
+    if target == 0:
         rate_status = "unpaced"
-    elif measured is None:
+    elif target is None or measured is None:
         rate_status = "missing_tx_payload_rate" if attempt.get("transport") == "udp" else "missing_tx_phy_rate"
     else:
-        rate_status = "reached" if measured >= requested * PACING_TARGET_FRACTION else "under_target"
+        rate_status = "reached" if measured >= target else "under_target"
     return {
         "loss_status": "not_loss_free" if reasons else "loss_free",
         "loss_reasons": "|".join(sorted(reasons)),
@@ -1731,15 +1731,17 @@ def search_no_drop(plan: dict, baseline: list[dict], run_probe) -> None:
     if baseline_outcome != "packet_loss":
         return
     queues = plan["queues"]
-    observed = benchmark_recipe.measurement_median(
-        usable, "tx_gbps" if plan["transport"] == "ip" else "tx_phy_median_gbps")
     speed = settings["tx_link_speed_mbps"]
     if plan.get("bidirectional"):
         speeds = [value for value in (speed, settings["rx_link_speed_mbps"]) if value is not None]
         speed = min(speeds) if speeds else None
-        observed = min((benchmark_recipe.measurement_median(
-            [row["directions"][flow] for row in usable], "tx_phy_median_gbps")
-                        for flow in benchmark_recipe.BIDIRECTIONAL_FLOWS), default=None) if usable else None
+        rates = [benchmark_recipe.median_tx_pacing_gbps(usable, flow)
+                 for flow in benchmark_recipe.BIDIRECTIONAL_FLOWS]
+        observed = min(rates) if None not in rates else None
+    elif plan["transport"] == "ip":
+        observed = benchmark_recipe.measurement_median(usable, "tx_gbps")
+    else:
+        observed = benchmark_recipe.median_tx_pacing_gbps(usable)
     if speed is None and observed is None:
         return
     link_limit = speed // (1000 * queues) if speed is not None else math.floor(observed / queues)

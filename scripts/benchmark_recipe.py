@@ -25,10 +25,10 @@ import yaml
 
 if __package__:
     from .daqiri_config.core import Yaml12SafeLoader
-    from .daqiri_config.profiles import UDP_IPV4_HEADER_SIZE
+    from .daqiri_config.profiles import RAW_MAX_FRAME_SIZE, UDP_IPV4_HEADER_SIZE
 else:
     from daqiri_config.core import Yaml12SafeLoader
-    from daqiri_config.profiles import UDP_IPV4_HEADER_SIZE
+    from daqiri_config.profiles import RAW_MAX_FRAME_SIZE, UDP_IPV4_HEADER_SIZE
 
 
 RUNTIME_OPTIONS = {"output_dir", "perftest", "build_dir", "dry_run", "setup"}
@@ -39,6 +39,9 @@ RESERVED_ID = re.compile(r"(?:con|prn|aux|nul|com[0-9]|lpt[0-9])")
 ATTEMPT_ID = re.compile(r"[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*")
 BIDIRECTIONAL_FLOWS = ("client->server", "server->client")
 UDP_PAYLOAD_HEADING = "UDP payload (bytes)"
+RAW_WIRE_PACING_BASIS = "ethernet_wire"
+ETHERNET_FCS_BYTES = 4
+ETHERNET_PREAMBLE_AND_GAP_BYTES = 8 + 12
 
 
 class RecipeLoader(Yaml12SafeLoader):
@@ -384,7 +387,9 @@ def read_attempt(root: Path, case_id: str, attempt: dict) -> dict:
     else:
         # attempt.json keeps every planned field alongside measured data. Match the full
         # copied record, including the argv paths that distinguish otherwise identical cells.
-        recorded_plan = {key: row[key] for key in attempt if key in row}
+        # A legacy plan omits the rate basis. The measured row cannot add one.
+        plan_keys = attempt.keys() | {"pacing_rate_basis"}
+        recorded_plan = {key: row[key] for key in plan_keys if key in row}
         if json.dumps(recorded_plan, sort_keys=True) != json.dumps(attempt, sort_keys=True):
             status = "evidence mismatch"
         elif not isinstance(row.get("status"), str) or not row["status"]:
@@ -485,26 +490,53 @@ def active_tx_queues(configuration: dict) -> int:
     return configuration["queues"] * (2 if configuration.get("bidirectional") else 1)
 
 
+def tx_pacing_gbps(attempt: dict, measurement: dict) -> float | None:
+    udp = attempt.get("transport") == "udp"
+    key = "tx_min_queue_payload_gbps" if udp else "tx_phy_median_gbps"
+    rate = measurement.get(key)
+    if type(rate) not in (int, float) or not 0 <= rate <= sys.float_info.max:
+        return None
+    if udp or "pacing_rate_basis" not in attempt:
+        # Older raw bundles use the PHY-counter rate for qualification.
+        return rate
+    size = attempt.get("packet_size")
+    if (attempt["pacing_rate_basis"] != RAW_WIRE_PACING_BASIS
+            or type(size) is not int or not 64 <= size <= RAW_MAX_FRAME_SIZE):
+        return None
+    # The PHY byte counter includes FCS. The NIC cap also counts preamble/SFD and IFG.
+    phy_bytes = size + ETHERNET_FCS_BYTES
+    wire_rate = rate * ((phy_bytes + ETHERNET_PREAMBLE_AND_GAP_BYTES) / phy_bytes)
+    return wire_rate if math.isfinite(wire_rate) else None
+
+
+def pacing_target_gbps(attempt: dict, target_fraction: float) -> float | None:
+    key = "requested_pacing_gbps" if attempt.get("transport") == "udp" else "requested_aggregate_pacing_gbps"
+    requested = attempt.get(key)
+    if type(requested) is not int or not 0 <= requested <= sys.float_info.max:
+        return None
+    target = requested * target_fraction
+    return target if 0 <= target <= sys.float_info.max else None
+
+
+def reaches_pacing_target(attempt: dict, measurement: dict, target: float) -> bool:
+    measured = tx_pacing_gbps(attempt, measurement)
+    return measured is not None and measured >= target
+
+
 def pacing_qualified(row: dict, target_fraction: float) -> bool:
     if row.get("rate_status") != "reached" or not wire_delivery_qualified(row):
         return False
-    target = row["requested_aggregate_pacing_gbps"] * target_fraction
-    if row["tx_phy_median_gbps"] < target:
+    target = pacing_target_gbps(row, target_fraction)
+    if not target or not reaches_pacing_target(row, row, target):
         return False
     if not row.get("bidirectional"):
         return True
     for flow in BIDIRECTIONAL_FLOWS:
         side = row.get("directions", {}).get(flow, {})
-        if (not wire_measurement_qualified(side) or side["tx_phy_median_gbps"] < target / 2
+        if (not wire_measurement_qualified(side) or not reaches_pacing_target(row, side, target / 2)
                 or side["tx_phy_packets_delta"] != side["rx_phy_packets_delta"]):
             return False
     return True
-
-
-def pacing_rate_basis(row: dict) -> tuple[str, str]:
-    if row.get("transport") == "udp":
-        return "tx_min_queue_payload_gbps", "requested_pacing_gbps"
-    return "tx_phy_median_gbps", "requested_aggregate_pacing_gbps"
 
 
 def adaptive_evidence_problem(row: dict) -> str | None:
@@ -578,13 +610,18 @@ def adaptive_outcome(row: dict, target_fraction: float) -> str:
             return "packet_loss"
         return problem
     if row["requested_pacing_gbps"]:
-        measured, requested = pacing_rate_basis(row)
-        target = row[requested] * target_fraction
+        target = pacing_target_gbps(row, target_fraction)
+        if not target:
+            return "delivery_inconclusive"
         if row.get("bidirectional"):
-            reached = all(row.get("directions", {}).get(flow, {}).get(measured, 0) >= target / 2
-                          for flow in BIDIRECTIONAL_FLOWS)
+            rates = [tx_pacing_gbps(row, row.get("directions", {}).get(flow, {}))
+                     for flow in BIDIRECTIONAL_FLOWS]
+            target /= 2
         else:
-            reached = row[measured] >= target
+            rates = [tx_pacing_gbps(row, row)]
+        if None in rates:
+            return "delivery_inconclusive"
+        reached = all(rate >= target for rate in rates)
         expected = "reached" if reached else "under_target"
         if row.get("rate_status") != expected:
             return "delivery_inconclusive"
@@ -620,6 +657,11 @@ def adaptive_baseline(rows: list[dict], repeats: int, target_fraction: float) ->
 
 def measurement_median(rows: list[dict], key: str) -> float | None:
     return statistics.median(row[key] for row in rows) if rows else None
+
+
+def median_tx_pacing_gbps(rows: list[dict], flow: str | None = None) -> float | None:
+    rates = [tx_pacing_gbps(row, row.get("directions", {}).get(flow, {}) if flow else row) for row in rows]
+    return statistics.median(rates) if rates and None not in rates else None
 
 
 def summarize_adaptive_no_drop(plan: dict, groups: dict, *, interrupted: bool) -> dict:
@@ -724,11 +766,17 @@ def render_bandwidth(groups: dict, *, raw: bool, target_fraction: float | None,
         lines += ["Combined rates sum both traffic directions once per repeat. Wire verification and matching "
                   "application packet counts require evidence in both directions.", ""]
     if paced:
+        wire_pacing = any(row.get("pacing_rate_basis") == RAW_WIRE_PACING_BASIS
+                          for attempts in groups.values() for row in attempts)
         threshold = (f"reaches {target_fraction:.0%} of the requested payload rate on every TX queue"
                      if udp_adaptive else f"reaches {target_fraction:.0%} of the requested rate in both directions"
-                     if bidirectional else "reaches the native pacing threshold")
+                     if bidirectional else f"reaches {target_fraction:.0%} of the requested rate"
+                     if wire_pacing else "reaches the native pacing threshold")
         lines += [f"A qualified repeat is loss-free, has directional PHY evidence, and {threshold}. "
                   "The unpaced control is reported independently of qualification.", ""]
+        if wire_pacing:
+            lines += ["Raw pacing qualification adds Ethernet preamble and interframe gap to the measured TX PHY "
+                      "rate. The PHY columns show the counter rates.", ""]
         if adaptive_repeats:
             lines += [f"A paced target is verified after {adaptive_repeats} qualifying repeats. "
                       "The search can test a target once before choosing whether to repeat it.", ""]

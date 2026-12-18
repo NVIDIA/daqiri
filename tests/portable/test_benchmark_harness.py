@@ -149,7 +149,13 @@ def launcher(tmp_path, monkeypatch):
                     row["drain_packets"] = 15 - loss
                     row["drain_bytes"] = row["drain_packets"] * size
             if counters:
-                phy_gbps = (rate or 20) * queues * (0.97 if rate == 12 else 1)
+                phy_gbps = (rate or 20) * queues
+                if rate == 12 or (size, rate) == (106, 11):
+                    phy_gbps *= 0.73
+                elif (size, rate) == (106, 9):
+                    phy_gbps *= 110 / 130
+                else:
+                    phy_gbps = {(128, 38): 33.235, (320, 46): 43.711}.get((size, rate), phy_gbps)
                 for counter, direction in zip(counters, ("rx", "tx")):
                     counter["phy_packet_delta"][f"{direction}_packets_phy"] = 150 * queues + (direction == "rx")
                     counter["stable_gbps_samples"][f"{direction}_bytes_phy"] = [phy_gbps] * 3
@@ -197,6 +203,8 @@ def launcher(tmp_path, monkeypatch):
                 if rate == 7:
                     server_tx -= 3
                     client_tx += 3
+                if (size, rate) == (128, 5):
+                    server_tx = client_tx = 8.7
                 for counter, tx_rate, rx_rate in zip(counters, (server_tx, client_tx), (client_tx, server_tx)):
                     counter["stable_gbps_samples"] = {"tx_bytes_phy": [tx_rate], "rx_bytes_phy": [rx_rate]}
                 if rate == 8:
@@ -354,7 +362,7 @@ def test_bidirectional_pacing_requires_rate_and_delivery_in_each_direction(launc
           options:
             engine: ibverbs
             bidirectional: true
-            packet_size: 1024
+            packet_size: 128
             queues: 2
             pacing_gbps: [0, 5, 7, 8]
         """)
@@ -373,6 +381,9 @@ def test_bidirectional_pacing_requires_rate_and_delivery_in_each_direction(launc
     unpaced, good, uneven, lossy = rows
     assert unpaced["rate_status"] == "unpaced"
     assert good["loss_status"] == "loss_free" and good["rate_status"] == "reached"
+    assert good["tx_phy_median_gbps"] == 17.4
+    assert all(side["tx_phy_median_gbps"] == 8.7 and side["rate_status"] == "reached"
+               for side in good["directions"].values())
     assert uneven["tx_phy_median_gbps"] == 28 and uneven["rate_status"] == "under_target"
     assert uneven["directions"]["client->server"]["rate_status"] == "reached"
     assert uneven["directions"]["server->client"]["rate_status"] == "under_target"
@@ -382,10 +393,10 @@ def test_bidirectional_pacing_requires_rate_and_delivery_in_each_direction(launc
 
     summary = json.loads((case / "no-drop-summary.json").read_text())
     assert summary["frame_sizes"] == [
-        {"packet_size": 1024, "highest_no_drop_pacing_gbps": 5, "highest_no_drop_aggregate_pacing_gbps": 20}
+        {"packet_size": 128, "highest_no_drop_pacing_gbps": 5, "highest_no_drop_aggregate_pacing_gbps": 20}
     ]
     report = (output / "report.md").read_text(encoding="utf-8")
-    assert "| 982 | 5 | 20 |" in report
+    assert "| 86 | 5 | 20 |" in report
     assert "requested rate in both directions" in report
     capsys.readouterr()
     assert harness.main(["--render-report", str(output)]) == 0
@@ -396,7 +407,7 @@ def test_bidirectional_pacing_requires_rate_and_delivery_in_each_direction(launc
     good["directions"]["server->client"]["tx_phy_median_gbps"] = 8
     paths[1].write_text(json.dumps(good), encoding="utf-8")
     assert harness.main(["--render-report", str(output)]) == 0
-    assert "| 982 | Evidence mismatch |" in capsys.readouterr().out
+    assert "| 86 | Evidence mismatch |" in capsys.readouterr().out
 
 
 @pytest.mark.parametrize("failure", [None, "unrelated_diagnostic", "no_carrier"])
@@ -1156,6 +1167,63 @@ def test_pacing_sweep_selects_only_rates_passing_all_repeats(launcher, tmp_path,
     assert metadata["requested_pacing_gbps"] == 5 and metadata["rate_status"] == "reached"
 
 
+@pytest.mark.parametrize(("size", "cap", "phy_rate"), [(128, 38, 33.235), (320, 46, 43.711)])
+def test_raw_pacing_qualifies_on_wire_rate_and_renders_historical_bundles(launcher, tmp_path, capsys,
+                                                                        size, cap, phy_rate):
+    fake, _ = launcher
+    _, output, args = recipe_args(tmp_path, fake, f"""
+        - id: paced
+          title: Raw wire-rate pacing
+          options:
+            engine: ibverbs
+            packet_size: {size}
+            pacing_gbps: {cap}
+        """)
+    assert harness.main(args) == 0
+    case = output / "paced"
+    plan_path = case / "plan.json"
+    plan = json.loads(plan_path.read_text())
+    attempt, = plan["attempts"]
+    attempt_path = case / attempt["attempt"] / "attempt.json"
+    row = json.loads(attempt_path.read_text())
+    summary_path = case / "no-drop-summary.json"
+    summary = json.loads(summary_path.read_text())
+    result, = summary["frame_sizes"]
+    assert row["tx_phy_median_gbps"] == phy_rate
+    assert row["tx_phy_packets_delta"] == 150
+    assert row["loss_status"] == "loss_free" and row["rate_status"] == "reached"
+    assert result["highest_no_drop_pacing_gbps"] == cap
+    report = (output / "report.md").read_text(encoding="utf-8")
+    assert f"| {size - 42} | {cap} | {cap} |" in report
+    assert f"{phy_rate:.3f}" in report
+    assert "preamble and interframe gap" in report
+    capsys.readouterr()
+    assert harness.main(["--render-report", str(output)]) == 0
+    assert capsys.readouterr().out == report
+
+    # Reproduce a report recorded before the raw pacing basis was persisted.
+    del attempt["pacing_rate_basis"]
+    del row["pacing_rate_basis"]
+    row["rate_status"] = "under_target"
+    result["highest_no_drop_pacing_gbps"] = result["highest_no_drop_aggregate_pacing_gbps"] = None
+    for path, data in ((plan_path, plan), (attempt_path, row), (summary_path, summary)):
+        path.write_text(json.dumps(data), encoding="utf-8")
+    assert harness.main(["--render-report", str(output)]) == 0
+    historical = capsys.readouterr().out
+    assert "Evidence mismatch" not in historical
+    assert f"| {size - 42} | No qualified rate | — |" in historical
+
+    # A row cannot switch the basis of that historical plan.
+    row.update(pacing_rate_basis="ethernet_wire", rate_status="reached")
+    result["highest_no_drop_pacing_gbps"] = result["highest_no_drop_aggregate_pacing_gbps"] = cap
+    for path, data in ((attempt_path, row), (summary_path, summary)):
+        path.write_text(json.dumps(data), encoding="utf-8")
+    assert harness.main(["--render-report", str(output)]) == 0
+    revised = capsys.readouterr().out
+    assert "1 evidence mismatch" in revised
+    assert f"| {size - 42} | Evidence mismatch | — |" in revised
+
+
 def test_pacing_sweep_excludes_failed_and_invalid_attempts(launcher, tmp_path, monkeypatch):
     fake, _ = launcher
     output = tmp_path / "failure-results"
@@ -1250,9 +1318,9 @@ def test_adaptive_recipe_confirms_highest_rate_and_skips_clean_frame(launcher, t
     assert [row["attempt"] for row in rows] == [attempt["attempt"] for attempt in plan["attempts"]]
     assert [int(row["requested_pacing_gbps"]) for row in rows if row["packet_size"] == "8064"] == [0, 0]
     small = [row for row in rows if row["packet_size"] == "106"]
-    assert [int(row["requested_pacing_gbps"]) for row in small[:7]] == [0, 0, 20, 10, 15, 12, 11]
-    assert small[7]["loss_reasons"] == "packet_loss" and small[7]["repetition"] == "2"
-    under_target = small[5]
+    assert [int(row["requested_pacing_gbps"]) for row in small[:8]] == [0, 0, 23, 11, 5, 8, 9, 10]
+    assert small[8]["loss_reasons"] == "packet_loss" and small[8]["repetition"] == "2"
+    under_target = small[3]
     assert under_target["rate_status"] == "under_target"
     assert under_target["loss_reasons"] == "packet_loss"
     verdict = json.loads((case_dir / "no-drop-summary.json").read_text(encoding="utf-8"))
@@ -1260,7 +1328,7 @@ def test_adaptive_recipe_confirms_highest_rate_and_skips_clean_frame(launcher, t
     assert verdict["frame_sizes"] == [
         {"packet_size": 106, "unpaced_outcome": "packet_loss", "unpaced_tx_phy_median_gbps": 40.0,
          "unpaced_rx_phy_median_gbps": 40.0, "highest_verified_pacing_gbps": 9,
-         "highest_verified_aggregate_pacing_gbps": 18, "highest_verified_rx_phy_median_gbps": 18.0},
+         "highest_verified_aggregate_pacing_gbps": 18, "highest_verified_rx_phy_median_gbps": 18 * (110 / 130)},
         {"packet_size": 8064, "unpaced_outcome": "loss_free", "unpaced_tx_phy_median_gbps": 99.0,
          "unpaced_rx_phy_median_gbps": 98.0, "highest_verified_pacing_gbps": None,
          "highest_verified_aggregate_pacing_gbps": None, "highest_verified_rx_phy_median_gbps": None},
@@ -1268,7 +1336,7 @@ def test_adaptive_recipe_confirms_highest_rate_and_skips_clean_frame(launcher, t
     manifest = json.loads((output / "manifest.json").read_text(encoding="utf-8"))
     assert manifest["cases"][0]["planned_attempts"] == len(rows)
     report = (output / "report.md").read_text(encoding="utf-8")
-    assert "| 64 | packet loss | 40.000 | 9 | 18 | 18.000 |" in report
+    assert "| 64 | packet loss | 40.000 | 9 | 18 | 15.231 |" in report
     assert "| 8022 | loss free | 98.000 | — | — | — |" in report
     assert "0 / 2 | 1 under target" in report
     assert harness.main(["--render-report", str(output)]) == 0
@@ -1382,7 +1450,7 @@ def test_raw_adaptive_recipe_fails_with_completed_attempt_but_no_verified_result
     assert json.loads((output / "manifest.json").read_text())["cases"][0]["status"] == "failed"
 
 
-@pytest.mark.parametrize(("link_speed_mbps", "probe_rate"), [(None, 20), (12_000, 12)])
+@pytest.mark.parametrize(("link_speed_mbps", "probe_rate"), [(None, 23), (12_000, 12)])
 def test_adaptive_requires_wire_evidence_and_preserves_execution_failure(
     launcher, tmp_path, monkeypatch, link_speed_mbps, probe_rate,
 ):
