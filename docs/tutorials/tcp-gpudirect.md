@@ -124,7 +124,8 @@ daqiri:
             - {name: TX, id: 0, cpu_core: -1, batch_size: 32, memory_regions: [GPU_TX]}
 ```
 
-Each device queue references a single DAQIRI-owned memory region. Use
+For TCP with device memory, each device queue must reference exactly one
+DAQIRI-owned memory region. Use
 `daqiri_init_from_yaml_file()` with the corresponding file. Applications that
 choose addresses and ports at runtime can use a deferred TCP endpoint and
 DAQIRI's `socket_listen_tcp()`, `socket_accept_tcp()`, and `socket_connect_tcp()`
@@ -159,10 +160,21 @@ conventions.
 
 ### RX pool and stream framing
 
-DAQIRI allocates one DMA-BUF pool per device RX queue, with `buf_size * num_bufs`
-bytes rounded up to the host page size. Linux and the driver choose the DMA
-offsets and fragment lengths inside that pool. `buf_size` contributes to the
-pool size. `num_bufs` also limits how many received chunks can wait in the
+Declare memory regions separately from queues and reference them by name. The
+DAQIRI configuration model lets a queue reference multiple regions where the
+engine supports it. For TCP device RX, the socket engine requires a single RX
+queue per configured endpoint, referencing exactly one DAQIRI-owned `device`
+region. [Memory regions](../concepts.md#memory-regions).
+
+During initialization, the socket engine looks up the referenced region,
+allocates `buf_size * num_bufs` bytes rounded up to the host page size, exports
+the GPU allocation as a DMA-BUF, and binds it to the NIC RX queue. Each
+configured device RX endpoint gets its own allocation, even if two endpoints
+reference the same region name.
+
+Linux and the driver choose the DMA offsets and fragment lengths within that
+allocation. On RX, `buf_size` contributes to the pool size and fragments can
+exceed it. `num_bufs` also limits how many received chunks can wait in the
 DAQIRI queue for the application to dequeue. The NIC RX ring has its own depth.
 GPU processing that retains a dequeued burst still holds DMA-BUF space until
 the burst is released.

@@ -528,12 +528,16 @@ the CPU or the GPU:
   [configuration details](api-reference/configuration.md#example-discard-headers-before-retaining-the-payload).
 
 
-The size of the memory region (`buf_size`) dictates the largest
+For packet buffers with fixed-size slots, `buf_size` dictates the largest
 contiguous chunk that can be stored in a single *segment*. For example,
 with a 60-byte region the first 60 bytes of each packet land in that
 segment before the remainder spills into the next region in the
 queue's list. Region buffers can be much larger than a single Ethernet
 frame for fragmented transports (for example, `roce://`).
+
+The TCP socket engine uses a single region per device RX queue. Its
+`buf_size` and `num_bufs` size the queue's DMA-BUF pool, and Linux determines
+the size of each fragment delivered to DAQIRI. [TCP device RX pool sizing](tutorials/tcp-gpudirect.md#rx-pool-and-stream-framing).
 
 The experimental PCIe stream uses one dedicated `device` memory region per
 queue. That region is exclusive to its queue, direction, and interface. PCIe
