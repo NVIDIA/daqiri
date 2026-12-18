@@ -24,8 +24,7 @@ Verify that the running kernel includes `CONFIG_NET_DEVMEM` and that its
 mlx5 driver and NIC firmware support the required features. Upstream Linux
 enables `CONFIG_NET_DEVMEM` when DMA-BUF and page-pool support are present.
 Use a CUDA GPU and driver that support exporting device allocations as
-DMA-BUFs, and choose a GPU local to the NIC. The measurements below used
-ConnectX-9 with Linux `7.0.0-2024-nvidia-bos-64k`.
+DMA-BUFs, and choose a GPU local to the NIC.
 [Linux kernel networking configuration](https://github.com/torvalds/linux/blob/v7.0/net/Kconfig#L64-L68)
 
 ## Prepare the Linux interfaces
@@ -152,8 +151,7 @@ APIs. Use the same fixed source and destination tuple for steering.
   a burst you abandon before submission with `free_all_packets_and_burst_tx()`.
 
 The TCP device-memory test shows the full C++ call sequence and verifies the
-payload sent from GPU TX and received into GPU RX. [Test source](https://github.com/NVIDIA/daqiri/blob/c67c10015c843039b15687b0bfb9d559fceef9ae/tests/platform/tcp_devmem_api_test.cpp)
-and [run instructions](https://github.com/NVIDIA/daqiri/tree/c67c10015c843039b15687b0bfb9d559fceef9ae/tests/platform#tcp-device-memory-transmit-through-the-daqiri-api).
+payload sent from GPU TX and received into GPU RX. [Test source](https://github.com/NVIDIA/daqiri/blob/c67c10015c843039b15687b0bfb9d559fceef9ae/tests/platform/tcp_devmem_api_test.cpp).
 See the [C++ API guide](../api-reference/cpp.md) for status and ownership
 conventions.
 
@@ -256,34 +254,10 @@ DMA placement, or the length of a DAQIRI GPU chunk.
    headroom, configure a DAQIRI endpoint per flow, with a distinct TCP tuple,
    hardware RX queue, DMA-BUF region, and RX worker. Steer each flow to its
    queue. RSS keeps a single flow on one queue.
-3. Compare delivered payload bytes per second with the same MTU, topology,
-   offloads, flow count, and CPU placement. Use `ss -tin` to check the TCP
-   connection and retransmits. Compare `ethtool -S` snapshots for the PHY TX/RX
-   byte counters, the intended `rx7_bytes` counter, and RX buffer or work-queue
-   errors. Host-memory results measure delivery to CPU memory. Account for any
-   subsequent host-to-GPU copies separately if the workload consumes GPU data.
+3. Use `ss -tin` to check the TCP connection and retransmits. Compare
+   `ethtool -S` snapshots for the PHY TX/RX byte counters, the intended
+   `rx7_bytes` counter, and RX buffer or work-queue errors.
 
 On an uncabled system, use ConnectX PHY local loopback if the port supports it.
-The [TCP PHY-loopback scaling harness](https://github.com/NVIDIA/daqiri/tree/c67c10015c843039b15687b0bfb9d559fceef9ae/tests/platform/tcp_devmem_scale)
-configures routing, flow steering, and CPU affinity for a host-memory sender
-and a DAQIRI receiver. It verifies PHY and queue counters and compares delivery
-into host and GPU memory. The same counter checks also apply to a cabled test.
-
-### Measured BIG TCP example
-
-These results used one 400 GbE ConnectX-9 port in PHY local loopback with MTU
-1500, one CPU-memory sender, and one GPUDirect RX flow on hardware queue 7.
-The sender, DAQIRI RX worker, and consuming application used separate pinned
-cores. Each rate is the mean steady-state payload bandwidth of two 256 GiB
-runs. Separate tracing runs measured the largest TCP input aggregate and the
-largest chunk exposed to the GPU application.
-
-| RX `gro_ipv4_max_size` (B) | TX `gso_ipv4_max_size` (B) | Payload rate (Gb/s) | Largest TCP input aggregate (B) | Largest contiguous GPU chunk (B) |
-|---:|---:|---:|---:|---:|
-| 65536 | 65536 | 119.9 | 65192 | 65160 |
-| 524280 | 65536 | 120.4 | 66640 | 65160 |
-| 65536 | 524280 | 135.7 | 65488 | 65160 |
-| 524280 | 524280 | 154.5 | 524208 | 65160 |
-
-Enabling both settings increased the measured single-flow rate by 29% while
-the largest contiguous GPU chunk stayed at 65,160 bytes.
+Route the connection over the physical NIC and use the same counter checks
+to verify the path.

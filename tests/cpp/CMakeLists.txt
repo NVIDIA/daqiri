@@ -72,13 +72,6 @@ add_executable(daqiri_tcp_devmem_api_test EXCLUDE_FROM_ALL
 target_compile_features(daqiri_tcp_devmem_api_test PRIVATE cxx_std_17)
 target_link_libraries(daqiri_tcp_devmem_api_test PRIVATE daqiri::daqiri)
 
-find_package(Threads REQUIRED)
-add_executable(daqiri_tcp_devmem_scale EXCLUDE_FROM_ALL
-  ../platform/tcp_devmem_scale/tcp_scale.cpp)
-target_compile_features(daqiri_tcp_devmem_scale PRIVATE cxx_std_17)
-target_link_libraries(daqiri_tcp_devmem_scale PRIVATE daqiri::daqiri CUDA::cudart Threads::Threads)
-add_dependencies(daqiri_tcp_devmem_scale daqiri_tcp_devmem_send daqiri_config_validate)
-
 if(DAQIRI_BUILD_EXAMPLES)
   add_executable(daqiri_perftest_tcp_record_test perftest_tcp_record_test.cpp)
   target_compile_features(daqiri_perftest_tcp_record_test PRIVATE cxx_std_17)
@@ -175,6 +168,7 @@ if(TARGET daqiri_ibverbs)
 endif()
 
 if(DAQIRI_IBVERBS_DLOPEN AND TARGET daqiri_raw_verbs_glue)
+  find_package(Threads REQUIRED)
   add_executable(daqiri_rdma_glue_test rdma_glue_test.cpp
     ${PROJECT_SOURCE_DIR}/src/rdma/raw_api.cpp
     ${PROJECT_SOURCE_DIR}/src/rdma/cm_api.cpp)

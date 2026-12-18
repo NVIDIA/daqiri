@@ -11,8 +11,7 @@ namespace {
 
 using namespace daqiri::test::tcp_devmem;
 
-void send_stream(const sockaddr_in& address, uint64_t bytes, uint16_t source_port,
-                 bool bandwidth) {
+void send_stream(const sockaddr_in& address, uint64_t bytes, uint16_t source_port) {
   Fd socket_fd(socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0), "sender socket");
   const int fd = socket_fd.get();
   const timeval timeout{kTimeoutMs / 1000, 0};
@@ -31,18 +30,11 @@ void send_stream(const sockaddr_in& address, uint64_t bytes, uint16_t source_por
     system_error("sender connect");
   }
   std::array<uint8_t, kReadBytes> data{};
-  if (bandwidth) {
-    for (size_t index = 0; index < data.size(); ++index) {
-      data[index] = stream_byte(index);
-    }
-  }
   uint64_t sent = 0;
   while (sent < bytes) {
     const size_t count = std::min<uint64_t>(bytes - sent, data.size());
-    if (!bandwidth) {
-      for (size_t index = 0; index < count; ++index) {
-        data[index] = stream_byte(sent + index);
-      }
+    for (size_t index = 0; index < count; ++index) {
+      data[index] = stream_byte(sent + index);
     }
     ssize_t rc;
     do {
@@ -66,18 +58,14 @@ void send_stream(const sockaddr_in& address, uint64_t bytes, uint16_t source_por
 
 int main(int argc, char** argv) {
   try {
-    const bool bandwidth = argc > 1 && std::strcmp(argv[1], "--bandwidth") == 0;
-    const int first = bandwidth ? 2 : 1;
-    const int arguments = argc - first;
-    if (arguments == 3 || arguments == 4) {
-      const auto bytes = number(argv[first + 2], 1, UINT64_MAX, "send byte count");
-      const auto source_port =
-          arguments == 4 ? number(argv[first + 3], 1, UINT16_MAX, "source port") : 0;
-      send_stream(endpoint(argv[first], argv[first + 1]), bytes, source_port, bandwidth);
+    if (argc == 4 || argc == 5) {
+      const auto bytes = number(argv[3], 1, UINT64_MAX, "send byte count");
+      const auto source_port = argc == 5 ? number(argv[4], 1, UINT16_MAX, "source port") : 0;
+      send_stream(endpoint(argv[1], argv[2]), bytes, source_port);
       return 0;
     }
     std::cerr << "Usage: " << argv[0]
-              << " [--bandwidth] RECEIVER_IPV4 PORT BYTES [SOURCE_PORT]\n";
+              << " RECEIVER_IPV4 PORT BYTES [SOURCE_PORT]\n";
     return argc == 2 && std::string(argv[1]) == "--help" ? 0 : 1;
   } catch (const std::exception& e) {
     std::cerr << "Device Memory TCP sender: " << e.what() << '\n';

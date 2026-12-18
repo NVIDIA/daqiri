@@ -15,14 +15,12 @@
 #include <unistd.h>
 
 #include <array>
-#include <chrono>
 #include <cerrno>
 #include <cstdint>
 #include <cstring>
 #include <iostream>
 #include <limits>
 #include <memory>
-#include <optional>
 #include <stdexcept>
 #include <string>
 #include <system_error>
@@ -115,16 +113,12 @@ struct StreamStats {
   uint64_t tokens = 0;
   uint64_t released = 0;
 
-  void print(double seconds) const {
+  void print() const {
     std::cout << "received_bytes=" << bytes << " host_linear_bytes=" << host_bytes
               << " dma_bytes=" << device_bytes << " verified_dma_bytes=" << verified
-              << " tokens=" << tokens << " released_tokens=" << released
-              << " seconds=" << seconds << " gbps=" << (seconds > 0 ? bytes * 8e-9 / seconds : 0)
-              << std::endl;
+              << " tokens=" << tokens << " released_tokens=" << released << std::endl;
   }
 };
-
-using Clock = std::chrono::steady_clock;
 
 class GpuVerifier {
  public:
@@ -163,7 +157,7 @@ void check_stream_size(const StreamStats& stats, uint64_t expected_bytes) {
 }
 
 void receive_stream(int fd, const uint8_t* pool, size_t pool_size, uint32_t dmabuf_id,
-                    uint64_t expected_bytes, GpuVerifier* verifier, StreamStats& stats) {
+                    uint64_t expected_bytes, GpuVerifier& verifier, StreamStats& stats) {
   std::array<uint8_t, kReadBytes> scratch;
   alignas(cmsghdr) std::array<uint8_t, kBatch * CMSG_SPACE(sizeof(DmabufCmsg))> control;
   while (true) {
@@ -191,11 +185,9 @@ void receive_stream(int fd, const uint8_t* pool, size_t pool_size, uint32_t dmab
     stats.host_bytes += batch.host_bytes;
     stats.tokens += batch.count;
 
-    const bool verify = verifier && !batch.invalid && batch.host_bytes == 0 &&
-                        stats.bytes <= expected_bytes;
     unsigned long long first_mismatch = kNoMismatch;
-    if (verify) {
-      first_mismatch = verifier->verify(pool, batch);
+    if (!batch.invalid && batch.host_bytes == 0 && stats.bytes <= expected_bytes) {
+      first_mismatch = verifier.verify(pool, batch);
     }
 
     const size_t released = release_fragments(fd, batch);
@@ -216,36 +208,7 @@ void receive_stream(int fd, const uint8_t* pool, size_t pool_size, uint32_t dmab
       throw std::runtime_error("GPU payload mismatch at byte " + std::to_string(first_mismatch));
     }
     stats.device_bytes += batch.device_bytes;
-    if (verify) {
-      stats.verified += batch.device_bytes;
-    }
-  }
-}
-
-void receive_host_stream(int fd, uint64_t expected_bytes, StreamStats& stats) {
-  std::array<uint8_t, kReadBytes> scratch;
-  while (true) {
-    wait_readable(fd, "TCP receive");
-    iovec iov{scratch.data(), scratch.size()};
-    msghdr msg{};
-    msg.msg_iov = &iov;
-    msg.msg_iovlen = 1;
-    const ssize_t received = recvmsg(fd, &msg, MSG_DONTWAIT);
-    if (received < 0) {
-      if (errno == EINTR || errno == EAGAIN) {
-        continue;
-      }
-      system_error("recvmsg");
-    }
-    if (received == 0) {
-      check_stream_size(stats, expected_bytes);
-      return;
-    }
-    stats.bytes += received;
-    stats.host_bytes += received;
-    if (stats.bytes > expected_bytes) {
-      throw std::runtime_error("peer sent more than the configured byte count");
-    }
+    stats.verified += batch.device_bytes;
   }
 }
 
@@ -261,21 +224,6 @@ void listen_on(int fd, const char* netdev, const sockaddr_in& address) {
       listen(fd, 1) != 0) {
     system_error("listen on configured receiver address");
   }
-}
-
-template <typename Receive>
-void measure_receive(int listener, Receive receive) {
-  wait_readable(listener, "accept TCP sender");
-  const Fd peer(accept4(listener, nullptr, nullptr, SOCK_CLOEXEC), "accept");
-  StreamStats stats;
-  const auto start = Clock::now();
-  try {
-    receive(peer.get(), stats);
-  } catch (...) {
-    stats.print(std::chrono::duration<double>(Clock::now() - start).count());
-    throw;
-  }
-  stats.print(std::chrono::duration<double>(Clock::now() - start).count());
 }
 
 bool device_memory_needs_flush(int gpu) {
@@ -307,7 +255,7 @@ bool device_memory_needs_flush(int gpu) {
 }
 
 void run_receiver(const char* netdev, uint32_t queue, const sockaddr_in& address, int gpu,
-                  size_t pool_size, uint64_t bytes, bool host_pinned, bool bandwidth) {
+                  size_t pool_size, uint64_t bytes, bool host_pinned) {
   const unsigned int ifindex = if_nametoindex(netdev);
   if (ifindex == 0) {
     system_error("resolve receiver network interface");
@@ -372,24 +320,25 @@ void run_receiver(const char* netdev, uint32_t queue, const sockaddr_in& address
 
   const Fd listener(socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0), "listener socket");
   listen_on(listener.get(), netdev, address);
-  std::optional<GpuVerifier> verifier;
-  if (!bandwidth) {
-    verifier.emplace(needs_flush);
-  }
+  GpuVerifier verifier(needs_flush);
   std::cout << "READY gpu=\"" << properties.name << "\" dmabuf_id=" << dmabuf_id
-            << " gpudirect_host_flush=" << needs_flush << " verify_payload=" << !bandwidth
-            << std::endl;
-  measure_receive(listener.get(), [&](int fd, StreamStats& stats) {
-    receive_stream(fd, static_cast<const uint8_t*>(gpu_view), pool_size, dmabuf_id, bytes,
-                   verifier ? &*verifier : nullptr, stats);
-  });
+            << " gpudirect_host_flush=" << needs_flush << std::endl;
+  wait_readable(listener.get(), "accept TCP sender");
+  const Fd peer(accept4(listener.get(), nullptr, nullptr, SOCK_CLOEXEC), "accept");
+  StreamStats stats;
+  try {
+    receive_stream(peer.get(), static_cast<const uint8_t*>(gpu_view), pool_size, dmabuf_id, bytes,
+                   verifier, stats);
+  } catch (...) {
+    stats.print();
+    throw;
+  }
+  stats.print();
 }
 
 void usage(const char* name) {
   std::cerr << "Usage: " << name
-            << " {receive|receive-host-pinned|receive-bandwidth} NETDEV RX_QUEUE LOCAL_IPV4 PORT"
-               " GPU POOL_MIB BYTES\n"
-            << "       " << name << " receive-socket NETDEV LOCAL_IPV4 PORT BYTES\n";
+            << " {receive|receive-host-pinned} NETDEV RX_QUEUE LOCAL_IPV4 PORT GPU POOL_MIB BYTES\n";
 }
 
 }  // namespace
@@ -398,23 +347,12 @@ int main(int argc, char** argv) {
   try {
     const std::string mode = argc > 1 ? argv[1] : "";
     const bool host_pinned = mode == "receive-host-pinned";
-    const bool bandwidth = mode == "receive-bandwidth";
-    if (mode == "receive-socket" && argc == 6) {
-      const auto bytes = number(argv[5], 1, UINT64_MAX - kReadBytes, "receive byte count");
-      const Fd listener(socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0), "listener socket");
-      listen_on(listener.get(), argv[2], endpoint(argv[3], argv[4]));
-      std::cout << "READY memory=host_socket expected_bytes=" << bytes << std::endl;
-      measure_receive(listener.get(),
-                      [&](int fd, StreamStats& stats) { receive_host_stream(fd, bytes, stats); });
-      return 0;
-    }
-    if ((mode == "receive" || host_pinned || bandwidth) && argc == 9) {
+    if ((mode == "receive" || host_pinned) && argc == 9) {
       const auto queue = number(argv[3], 0, UINT32_MAX, "RX queue");
       const auto gpu = number(argv[6], 0, std::numeric_limits<int>::max(), "GPU index");
       const auto pool = number(argv[7], 1, SIZE_MAX / kMiB / 4, "pool MiB") * kMiB;
       const auto bytes = number(argv[8], 4 * pool, UINT64_MAX - kReadBytes, "receive byte count");
-      run_receiver(argv[2], queue, endpoint(argv[4], argv[5]), gpu, pool, bytes, host_pinned,
-                   bandwidth);
+      run_receiver(argv[2], queue, endpoint(argv[4], argv[5]), gpu, pool, bytes, host_pinned);
       return 0;
     }
     usage(argv[0]);

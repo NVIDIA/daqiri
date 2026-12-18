@@ -6,9 +6,6 @@ test logic capability-oriented; dedicated CI/CD jobs select it according to each
 runner's declared platform profile. See the parent [testing guide](../README.md) for
 the marker, preflight, and local-reproduction policy.
 
-For a multi-port benchmark of DAQIRI TCP receive into CPU or GPU memory, see
-[TCP PHY-loopback scaling](tcp_devmem_scale/README.md).
-
 ## TCP device-memory transmit through the DAQIRI API
 
 Build the `daqiri_tcp_devmem_api_test` target. Configure TCP endpoints as in
@@ -87,25 +84,6 @@ and the receiver's `ethtool -i`, `-g`, `-k`, `-x`, `-n`, and `-S` output.
    equality of `tokens` and `released_tokens`. Use the change in receiver queue
    counters to confirm steering. Remove the test flow rule and restore the
    original receiver NIC settings after the run.
-
-### Single-flow bandwidth
-
-After the placement proof passes, use `receive-bandwidth` with the same arguments
-as `receive`, and pass `--bandwidth` before the sender's positional arguments.
-This mode reuses a prefilled send buffer and measures receive throughput without
-running the GPU verifier for every batch. It requires device-memory descriptors
-and releases their tokens as it receives them.
-
-For an uncabled PHY loopback, run both paths with the same MTU and isolated
-routing that sends TCP traffic through the NIC. Verify the packet counters on
-the port and the selected RX queue before using the throughput results.
-
-For the regular TCP baseline, run `daqiri_tcp_devmem_probe receive-socket NETDEV
-LOCAL_IPV4 PORT BYTES` and use the same sender options. Steer the same TCP tuple
-to the same RX queue with the DMA-BUF unbound. For both modes, report the
-receiver's `gbps` over the interval from accept to EOF. Require clean exit and
-matching byte counts. Check that `dma_bytes` matches the total and
-`host_linear_bytes` is zero in the GPU run.
 
 [devmem-linux]: https://raw.githubusercontent.com/torvalds/linux/v6.18/Documentation/networking/devmem.rst
 
