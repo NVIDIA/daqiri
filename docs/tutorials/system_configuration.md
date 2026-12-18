@@ -401,13 +401,14 @@ DAQIRI requires an [**NVIDIA SmartNIC**](https://www.nvidia.com/en-us/networking
     | 1 | [PCIe topology](#step-1-ensure-ideal-pcie-topology) | `--check topo` | N/A (hardware) |
     | 2 | [PCIe config (MPS/Speed)](#step-2-check-the-nics-pcie-configuration) | `--check mps` | N/A (hardware) |
     | 3 | [NIC MRRS](#step-3-maximize-the-nics-max-read-request-size-mrrs) | `--check mrrs` / `--set mrrs` | No, use a startup script |
-    | 4 | [Hugepages](#step-4-enable-huge-pages) | `--check hugepages` | Yes, kernel bootline or `/etc/fstab` |
-    | 5 | [CPU isolation](#step-5-isolate-cpu-cores) | `--check cmdline` | Yes, kernel bootline |
-    | 6 | [CPU governor](#step-6-prevent-cpu-cores-from-going-idle) | `--check cpu-freq` | Yes, see persistent option in section |
-    | 7 | [GPU clocks](#step-7-prevent-the-gpu-from-going-idle) | `--check gpu-clock` | Partial. `nvidia-smi -pm 1` persists driver, clock locks need a startup script |
+    | 4 | [Hugepages](#step-4-enable-huge-pages) | `--check hugepages` / `--set hugepages` | Yes, kernel bootline or `/etc/fstab` |
+    | 5 | [CPU isolation and NIC IRQ affinity](#step-5-isolate-cpu-cores) | `--check cmdline`, `--plan cpu-isolation`, `--check irq-affinity`, `--set irq-affinity` | Yes, kernel bootline or host IRQ policy |
+    | 6 | [CPU governor](#step-6-prevent-cpu-cores-from-going-idle) | `--check cpu-freq` / `--set cpu-freq` | Yes, see persistent option in section |
+    | 7 | [GPU clocks](#step-7-prevent-the-gpu-from-going-idle) | `--check gpu-clocks` / `--set gpu-clocks` | Yes, reapply the locks at boot |
     | 8 | [GPU BAR1 size](#step-8-maximize-gpu-bar1-size) | `--check bar1-size` | Yes, firmware flash |
-    | 9 | [Jumbo frames (MTU)](#step-9-enable-jumbo-frames) | `--check mtu` | Yes, see persistent option in section |
-    | 10 | [Ethernet flow control (pause)](#step-10-disable-ethernet-flow-control-pause) | `--check pause` | Yes, see persistent option in section |
+    | 9 | [Jumbo frames (MTU)](#step-9-enable-jumbo-frames) | `--check mtu` / `--set mtu` | Yes, see persistent option in section |
+    | 10 | [Ethernet flow control (pause)](#step-10-disable-ethernet-flow-control-pause) | `--check pause` / `--set pause` | Yes, see persistent option in section |
+    | 11 | [NVIDIA NIC firmware](#review-nvidia-nic-firmware-settings) | `--check mlxconfig` / `--set mlxconfig` | Persistent, takes effect after the adapter reloads its firmware |
 
     !!! tip "Plan your reboots"
 
@@ -415,13 +416,29 @@ DAQIRI requires an [**NVIDIA SmartNIC**](https://www.nvidia.com/en-us/networking
 
     Before diving in each of the setups below, we provide a utility script as part of the DAQIRI library which provides an overview of the configurations that potentially need to be tuned on your system. The script (`python/tune_system.py`) is run on the host from a clone of the DAQIRI repo. It touches host PCIe/sysfs and is not intended to run inside the build container.
 
-    ??? example "Work In Progress"
-
-        This utility script is under active development and will be updated in future releases with additional checks, more actionable recommendations, and automated tuning.
-
     ```bash
     sudo ./python/tune_system.py --check all
     ```
+
+    To review and apply the runtime fixes from an interactive terminal, run:
+
+    ```bash
+    sudo ./python/tune_system.py --set all
+    ```
+
+    The script shows the proposed changes, defaults each confirmation to No, and reads back each approved setting. For hugepages, choose a supported page size and the desired total page count. `--set all` offers an increase when the host has less than 500 MiB allocated. Use `--set hugepages` to expand a pool for a specific workload at any allocation level. For MTU, enter the size supported by the entire network path. Approve pause changes only on dedicated lossy raw-Ethernet links whose peers can absorb line rate.
+
+    For startup scripts and other unattended runs, `--yes` approves all changes proposed by the selected `--set` command. The script still logs the proposed settings and checks the values after writing them.
+
+    ```bash
+    sudo ./python/tune_system.py --set mrrs --yes
+    sudo ./python/tune_system.py --set hugepages --yes --hugepage-size-kib 1048576 --hugepage-count 4
+    sudo ./python/tune_system.py --set mtu --yes --mtu 9000
+    ```
+
+    Supply the hugepage size and count for unattended hugepage tuning, the target MTU for unattended MTU tuning, and `--cpus` for unattended IRQ affinity. An unattended `--set all` requires both the hugepage and MTU values. With `--set mlxconfig --yes`, approval covers every applicable firmware change for the selected adapters.
+
+    Use the persistent configuration steps below when a runtime setting needs to survive a reboot. Review optional firmware changes separately with `--set mlxconfig`.
 
     ??? abstract "See an example output"
 
@@ -444,9 +461,8 @@ DAQIRI requires an [**NVIDIA SmartNIC**](https://www.nvidia.com/en-us/networking
         2025-03-12 14:16:06 - INFO - cx7_1/0005:03:00.1: MRRS is correctly set to 4096.
         2025-03-12 14:16:06 - WARNING - cx7_0/0005:03:00.0: PCIe Max Payload Size is not set to 256 bytes. Found: 128 bytes.
         2025-03-12 14:16:06 - WARNING - cx7_1/0005:03:00.1: PCIe Max Payload Size is not set to 256 bytes. Found: 128 bytes.
-        2025-03-12 14:16:06 - INFO - HugePages_Total: 4
-        2025-03-12 14:16:06 - INFO - HugePage Size: 1024.00 MB
-        2025-03-12 14:16:06 - INFO - Total Allocated HugePage Memory: 4096.00 MB
+        2025-03-12 14:16:06 - INFO - Hugepages of 1048576 KiB: 4 allocated.
+        2025-03-12 14:16:06 - INFO - Total allocated hugepage memory: 4096 MiB.
         2025-03-12 14:16:06 - INFO - Hugepages are sufficiently allocated with at least 500 MB.
         2025-03-12 14:16:06 - INFO - GPU 0: SM Clock is correctly set to 1920 MHz (within 500 of the 2100 MHz theoretical Max).
         2025-03-12 14:16:06 - INFO - GPU 0: Memory Clock is correctly set to 8000 MHz.
@@ -855,12 +871,18 @@ DAQIRI requires an [**NVIDIA SmartNIC**](https://www.nvidia.com/en-us/networking
 
     We recommend isolating the CPU cores you will select to interact with the NIC (defined in the `daqiri` configuration [described in the configuration reference](configuration-walkthrough.md) in this tutorial). This is done by setting additional flags on the kernel bootline.
 
-    You can first check if any of the recommended flags were already set on the last boot:
+    First compare the running kernel arguments with the saved boot configuration.
+    The script reads `/proc/cmdline`, GRUB defaults and their `.cfg` drop-ins,
+    and `/etc/kernel/cmdline` when present. Saved arguments can differ from
+    the running kernel until the boot entry is regenerated and the host is
+    rebooted. Use `--boot-config PATH` to select a saved source or a single
+    resolved boot entry when there are multiple choices.
 
     === "tune_system.py"
 
         ```bash
         sudo ./python/tune_system.py --check cmdline
+        sudo ./python/tune_system.py --check irq-affinity
         ```
 
     === "manual"
@@ -893,25 +915,42 @@ DAQIRI requires an [**NVIDIA SmartNIC**](https://www.nvidia.com/en-us/networking
         processor       # 11
         ```
 
-    As an example, the line below will isolate cores 8, 9, 10 and 11 (enough for the two DAQIRI queues and two application worker threads in the base TX+RX config), leaving cores 0-7 free for other tasks and hardware interrupts:
+    To generate boot arguments for your polling CPUs, run:
 
     ```bash
-    isolcpus=8-11 irqaffinity=0-7 nohz_full=8-11 rcu_nocbs=8-11 rcu_nocb_poll
+    ./python/tune_system.py --plan cpu-isolation --cpus 8-11
+    ```
+
+    Omit `--cpus` to choose them interactively. The planner checks the saved
+    arguments first. If they already isolate the requested CPUs and keep
+    default IRQs off them, it reports whether those settings are active. If
+    the saved configuration needs changes, the planner keeps its existing
+    isolation masks and IRQ CPU restrictions while adding the requested
+    polling CPUs. An unreadable or unresolved saved source requires a resolved
+    boot entry passed with `--boot-config`. Kernels before Linux 5.18 require a
+    shared isolation mask for `isolcpus` and `nohz_full`. If preserving the saved
+    masks would produce different lists on those kernels, choose a shared
+    polling CPU list that includes the saved isolation CPUs.
+
+    For a 12-CPU host with no existing reservations and polling CPUs 8–11, it prints:
+
+    ```bash
+    isolcpus=domain,managed_irq,8-11 nohz_full=8-11 rcu_nocbs=8-11 irqaffinity=0-7
     ```
 
     ??? info "Show explanation"
 
         | Parameter | Description |
         | --------- | ----------- |
-        | `isolcpus` | Isolates specific CPU cores from the Linux scheduler, preventing regular system tasks from running on them. This ensures dedicated cores are available exclusively for your networking tasks, reducing context switches and interruptions that can cause latency spikes. |
-        | `irqaffinity` | Controls which CPU cores can handle hardware interrupts. By directing network interrupts away from your isolated cores, you prevent networking tasks from being interrupted by hardware events, maintaining consistent processing time. |
+        | `isolcpus` | The `domain` flag excludes the listed CPUs from scheduler load balancing. The `managed_irq` flag asks the kernel to avoid those CPUs for managed IRQs when their allowed mask includes a housekeeping CPU. |
+        | `irqaffinity` | Sets the default interrupt CPU mask. Inspect the effective NIC IRQ affinity to see where interrupts are directed after driver initialization. |
         | `nohz_full` | Disables regular kernel timer ticks on specified cores when they're running user space applications. This reduces overhead and prevents periodic interruptions, allowing your networking code to run with fewer disturbances. |
         | `rcu_nocbs` | Offloads Read-Copy-Update (RCU) callback processing from specified cores. RCU is a synchronization mechanism in the Linux kernel that can cause periodic processing bursts. Moving this work away from your networking cores helps maintain consistent performance. |
         | `rcu_nocb_poll` | Works with `rcu_nocbs` to improve how RCU callbacks are processed on non-callback CPUs. This can reduce latency spikes by changing how the kernel polls for RCU work. |
 
         Together, these parameters create an environment where specific CPU cores can focus exclusively on network packet processing with minimal interference from the operating system, resulting in lower and more consistent latency.
 
-    Add these flags to the `GRUB_CMDLINE_LINUX` variable in `/etc/default/grub`, then rebuild your GRUB configuration and reboot:
+    On a GRUB host, replace the corresponding arguments in `GRUB_CMDLINE_LINUX` in `/etc/default/grub` with the planned values, then rebuild your GRUB configuration and reboot:
 
     ```bash
     sudo update-grub
@@ -919,6 +958,32 @@ DAQIRI requires an [**NVIDIA SmartNIC**](https://www.nvidia.com/en-us/networking
     ```
 
     Verify that the flags were properly set after boot by rerunning the check commands above.
+
+    To move writable NIC MSI IRQs off polling CPUs during the current boot, run:
+
+    ```bash
+    sudo ./python/tune_system.py --set irq-affinity --cpus 8-11
+    ```
+
+    The script asks for the list if you omit `--cpus`, and offers the current boot
+    isolation list as a default. Use `--pci <BDF>` to select a NIC physical function.
+    The script previews the writable moves and verifies the new affinity after approval.
+    It reports vectors whose affinity is read-only and skips their writes.
+    If `irqbalance` is active, configure it to exclude your polling CPUs so it
+    does not undo the changes. Kernel-managed IRQs use the driver's assigned mask
+    and the kernel's best-effort `managed_irq` rule. To reapply exact writable IRQ
+    affinities after boot, use a host startup policy to resolve IRQ numbers from
+    the NIC's PCI address after the driver loads.
+
+    `--check cmdline` also reports saved and running hugepage sizing and IOMMU
+    options, any VFIO PCI IDs on the command line, and the IOMMU groups of devices
+    currently bound to `vfio-pci`. Reserve boot-time hugepages when the benchmark
+    or application needs them, using [Step 4](#step-4-enable-huge-pages) to size the
+    pool. For a device that actually uses VFIO, verify that it has an IOMMU group.
+    DAQIRI's DPDK mlx5 and ibverbs paths use the mlx5 kernel drivers and require
+    no VFIO binding for those NICs. Choose IOMMU passthrough settings for the
+    platform and workload before changing the boot configuration. See the
+    [DPDK Linux drivers guide](https://doc.dpdk.org/guides/linux_gsg/linux_drivers.html).
 
     ### Step 6: Prevent CPU cores from going idle
 
@@ -1022,7 +1087,7 @@ DAQIRI requires an [**NVIDIA SmartNIC**](https://www.nvidia.com/en-us/networking
 
     Similarly to the above, we want to maximize the GPU's clock speed and prevent it from going idle.
 
-    Run the following command to check your current clocks and whether they're locked (persistence mode):
+    Run the following commands to see the sampled clocks and whether NVIDIA persistence mode is enabled:
 
     ```text
     nvidia-smi -q | grep -i "Persistence Mode"
@@ -1057,29 +1122,29 @@ DAQIRI requires an [**NVIDIA SmartNIC**](https://www.nvidia.com/en-us/networking
             ...
         ```
 
-    To lock the GPU's clocks to their max values:
+    Review and approve the reported maximum clock targets for each GPU:
 
-    === "One-time"
+    ```bash
+    sudo ./python/tune_system.py --set gpu-clocks
+    ```
 
-        ```bash
-        sudo nvidia-smi -pm 1
-        sudo nvidia-smi -lgc=$(nvidia-smi --query-gpu=clocks.max.sm --format=csv,noheader,nounits)
-        sudo nvidia-smi -lmc=$(nvidia-smi --query-gpu=clocks.max.mem --format=csv,noheader,nounits)
-        ```
+    The script uses each GPU's own SM and memory clock targets. GPUs with deferred memory clock locking, such as Hopper, need a separate `nvidia-smi --lock-memory-clocks-deferred` operation and GPU reinitialization for the memory clock change. The interactive setter applies runtime locks.
 
-    === "Persistent"
+    The clock settings must be reapplied after reboot. NVIDIA persistence mode keeps the GPU initialized between workloads during the current boot. To reapply approved settings at boot, copy the commands printed after confirmation into a root systemd oneshot service. Use the absolute path to `nvidia-smi` in each `ExecStart` line. The example below uses one GPU. Replace the example UUID and frequencies with the printed values and include only the commands supported by your GPUs.
+
+    ??? example "Boot service for GPU clock locks"
 
         ```bash
         cat << EOF | sudo tee /etc/systemd/system/gpu-max-clocks.service
         [Unit]
         Description=Max GPU clocks
-        After=multi-user.target
+        After=nvidia-persistenced.service
 
         [Service]
         Type=oneshot
-        ExecStart=/usr/bin/nvidia-smi -pm 1
-        ExecStart=/bin/bash -c '/usr/bin/nvidia-smi --lock-gpu-clocks=$(/usr/bin/nvidia-smi --query-gpu=clocks.max.sm --format=csv,noheader,nounits)'
-        ExecStart=/bin/bash -c '/usr/bin/nvidia-smi --lock-memory-clocks=$(/usr/bin/nvidia-smi --query-gpu=clocks.max.mem --format=csv,noheader,nounits)'
+        ExecStart=/usr/bin/nvidia-smi -i GPU-<uuid> --persistence-mode=1
+        ExecStart=/usr/bin/nvidia-smi -i GPU-<uuid> --lock-gpu-clocks=2100,2100
+        ExecStart=/usr/bin/nvidia-smi -i GPU-<uuid> --lock-memory-clocks=8001,8001
         RemainAfterExit=true
 
         [Install]
@@ -1090,10 +1155,6 @@ DAQIRI requires an [**NVIDIA SmartNIC**](https://www.nvidia.com/en-us/networking
         sudo systemctl start gpu-max-clocks.service
         ```
 
-    ??? info "Show explanation"
-
-        This queries the max clocks for the GPU SM (`clocks.max.sm`) and memory (`clocks.max.mem`) and sets them to the current clocks (`lock-gpu-clocks` and `lock-memory-clocks` respectively). `-pm 1` (or `--persistence-mode=1`) enables persistence mode to lock these values.
-
     ??? abstract "See an example output"
 
         ```
@@ -1103,7 +1164,7 @@ DAQIRI requires an [**NVIDIA SmartNIC**](https://www.nvidia.com/en-us/networking
         All done.
         ```
 
-    You can confirm that the clocks are set to the max values by running `nvidia-smi -q -d CLOCK` again.
+    Use `nvidia-smi -q -d CLOCK` during the workload to see the clock speeds the GPU is reaching.
 
     !!! note
 
@@ -1716,14 +1777,13 @@ DAQIRI requires an [**NVIDIA SmartNIC**](https://www.nvidia.com/en-us/networking
 
     ### Step 7: Prevent the GPU from going idle
 
-    The IGX [`gpu-max-clocks.service`](#step-7-prevent-the-gpu-from-going-idle) systemd-unit recipe works on Spark with one item dropped: GB10's unified CPU/GPU memory has no separate VRAM clock domain, so `clocks.max.mem` reports `N/A` and `nvidia-smi -lmc` fails. Lock only the SM clock at runtime:
+    GB10's unified CPU/GPU memory has no separate VRAM clock domain, so `clocks.max.mem` reports `N/A`. The tuning script offers the SM lock on Spark:
 
     ```bash
-    sudo nvidia-smi -pm 1
-    sudo nvidia-smi -lgc=$(nvidia-smi --query-gpu=clocks.max.sm --format=csv,noheader,nounits)
+    sudo ./python/tune_system.py --set gpu-clocks
     ```
 
-    On a production GB10 the locked SM clock is 3003 MHz. If `nvidia-smi -pm 1` reports persistence mode is unsupported on this platform, the lock-clocks call still takes effect for the current driver session. Fold it into a unit (omitting the `--lock-memory-clocks` line from the IGX recipe) and start it after reboot.
+    On a production GB10 the locked SM clock is 3003 MHz. If the driver reports that persistence mode is unsupported, the script still requests the SM lock for the current driver session. Use the printed command in the [boot service](#step-7-prevent-the-gpu-from-going-idle) to reapply it after reboot.
 
     ### Step 8: GPU BAR1 size (N/A on Spark)
 
@@ -1761,6 +1821,39 @@ DAQIRI requires an [**NVIDIA SmartNIC**](https://www.nvidia.com/en-us/networking
     With the system tuned, continue to [Benchmarking](../benchmarks/index.md) to choose and run your first DAQIRI benchmark.
 
 </div>
+
+## Review NVIDIA NIC Firmware Settings
+
+With NVIDIA Firmware Tools installed, inspect the active and next-boot values on NVIDIA NIC physical functions:
+
+```bash
+sudo ./python/tune_system.py --check mlxconfig
+sudo ./python/tune_system.py --set mlxconfig
+sudo ./python/tune_system.py --set mlxconfig --pci 0005:03:00.0
+```
+
+By default, `--set mlxconfig` reviews all detected NVIDIA NIC physical
+functions together. Each feature prompts once and lists the affected BDFs
+and proposed next-boot changes. Use `--pci` to restrict the review to a
+specific adapter, or repeat it to select a group of BDFs.
+
+| Feature | Firmware settings |
+|---|---|
+| [Real-time timestamps and TX WAIT WQE](#enable-accurate-tx-scheduling-packet-pacing-and-hardware-rx-timestamps) | `REAL_TIME_CLOCK_ENABLE=1` and `ACCURATE_TX_SCHEDULER=1` where exposed |
+| [Hardware RX reorder](#enable-programmable-flex-parsing) | `PROG_PARSE_GRAPH=1` and `FLEX_PARSER_PROFILE_ENABLE=4` |
+| Aggressive CQE compression | `CQE_COMPRESSION=1` |
+
+Consider aggressive CQE compression for small-packet throughput on queues
+that already use compression. Compare latency with your workload before
+adopting it. Raw ibverbs still requires
+[`cqe_compression: true`](../api-reference/configuration.md#receive-configuration-rx)
+on an eligible single-region striding RX queue. Leave queue compression off
+when hardware RX timestamps or packet reordering are required on the interface.
+
+Firmware settings are persistent. The script verifies the next-boot values
+after a write. Cold reboot or power-cycle the host to activate them, then rerun
+`--check mlxconfig` to verify the current values. Some firmware reports only
+next-boot values. DAQIRI checks effective capabilities during initialization.
 
 ## Enable Accurate TX Scheduling, Packet Pacing, and Hardware RX Timestamps
 
