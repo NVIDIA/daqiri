@@ -20,6 +20,8 @@
 #endif
 
 #include "daqiri_socket_engine.h"
+#include "tcp_devmem_pool.h"
+#include "tcp_devmem_tx.h"
 
 #include <arpa/inet.h>
 #include <cerrno>
@@ -143,7 +145,7 @@ bool SocketEngine::apply_socket_int_option(int fd,
 bool SocketEngine::set_config_and_initialize(const NetworkConfig& cfg) {
   cfg_ = cfg;
 
-  if (!Engine::validate_config()) {
+  if (!Engine::validate_config() || !detail::validate_socket_memory(cfg_)) {
     DAQIRI_LOG_CRITICAL("Config validation failed");
     return false;
   }
@@ -220,6 +222,29 @@ void SocketEngine::initialize() {
       ep->max_packet_size = static_cast<size_t>(std::max(1, select_max_packet_size(if_cfg)));
       ep->rx_queue_state = get_or_create_rx_queue(ep->port, ep->rx_queue);
       ep->rx_queue_state->max_packets = select_rx_queue_capacity(if_cfg);
+      if (cfg_.common_.protocol == SocketProtocol::TCP && !if_cfg.rx_.queues_.empty()) {
+        const auto& regions = if_cfg.rx_.queues_.front().common_.mrs_;
+        if (!regions.empty()) {
+          const auto mr = cfg_.mrs_.find(regions.front());
+          if (mr != cfg_.mrs_.end() && mr->second.kind_ == MemoryKind::DEVICE) {
+            ep->tcp_device_pool = tcp_devmem::Pool::create(ep->address, ep->rx_queue, mr->second);
+            DAQIRI_LOG_INFO("TCP device RX bound {} queue {} to a {}-byte GPU {} pool", ep->address,
+                            ep->rx_queue, ep->tcp_device_pool->size(), mr->second.affinity_);
+          }
+        }
+      }
+      if (cfg_.common_.protocol == SocketProtocol::TCP && !if_cfg.tx_.queues_.empty()) {
+        const auto& regions = if_cfg.tx_.queues_.front().common_.mrs_;
+        if (!regions.empty()) {
+          const auto mr = cfg_.mrs_.find(regions.front());
+          if (mr != cfg_.mrs_.end() && mr->second.kind_ == MemoryKind::DEVICE) {
+            ep->tcp_device_tx_pool = std::make_shared<tcp_devmem::TxPool>(ep->address, mr->second);
+            DAQIRI_LOG_INFO(
+                "TCP device TX bound {} to a GPU {} DMA-BUF with {} buffers of {} bytes",
+                ep->address, mr->second.affinity_, mr->second.num_bufs_, mr->second.buf_size_);
+          }
+        }
+      }
       if (cfg_.common_.protocol == SocketProtocol::TCP ||
           cfg_.common_.protocol == SocketProtocol::UDP) {
         DAQIRI_LOG_INFO("{} RX queue port={} queue={} capacity={} packets",
@@ -390,6 +415,28 @@ Status SocketEngine::get_tx_packet_burst(BurstParams* burst) {
     return Status::INVALID_PARAMETER;
   }
 
+  if (ep && ep->tcp_device_tx_pool) {
+    if (burst->hdr.hdr.q_id != ep->tx_queue || burst->pkts[0] != nullptr) {
+      return Status::INVALID_PARAMETER;
+    }
+    auto buffers = std::make_shared<tcp_devmem::TxBuffers>(ep->tcp_device_tx_pool);
+    if (!buffers->acquire(num_pkts)) {
+      return Status::NO_FREE_PACKET_BUFFERS;
+    }
+    auto packets = std::make_unique<void*[]>(num_pkts);
+    auto lengths = std::make_unique<uint32_t[]>(num_pkts);
+    for (size_t i = 0; i < num_pkts; ++i) {
+      packets[i] = buffers->data(i);
+    }
+    burst->hdr.hdr.num_pkts = num_pkts;
+    burst->hdr.hdr.num_segs = 1;
+    burst->hdr.hdr.burst_flags |= tcp_devmem::kDeviceTxBurst;
+    burst->pkts[0] = packets.release();
+    burst->pkt_lens[0] = lengths.release();
+    burst->custom_pkt_data = std::move(buffers);
+    return Status::SUCCESS;
+  }
+
   burst->hdr.hdr.num_pkts = num_pkts;
   burst->hdr.hdr.num_segs = 1;
 
@@ -463,6 +510,20 @@ Status SocketEngine::set_udp_payload(BurstParams* burst, int idx, void* data, in
     return Status::INVALID_PARAMETER;
   }
 
+  if (const auto* buffers = tcp_devmem::tx_buffers(burst)) {
+    if (static_cast<size_t>(idx) >= buffers->count() || !buffers->data(idx) ||
+        static_cast<size_t>(len) > buffers->buffer_size()) {
+      return Status::INVALID_PARAMETER;
+    }
+    try {
+      buffers->copy(idx, data, len);
+    } catch (const std::exception& error) {
+      DAQIRI_LOG_ERROR("TCP device TX: {}", error.what());
+      return Status::GENERIC_FAILURE;
+    }
+    return Status::SUCCESS;
+  }
+
   std::memcpy(burst->pkts[0][idx], data, static_cast<size_t>(len));
   return Status::SUCCESS;
 }
@@ -476,9 +537,19 @@ bool SocketEngine::is_tx_burst_available(BurstParams* burst) {
 #endif
   }
 
-  if (burst != nullptr && is_runtime_socket_id(get_connection_id(burst))) {
-    const auto socket = find_runtime_socket(get_connection_id(burst));
-    return socket && !socket->listener && socket->open.load();
+  if (burst != nullptr) {
+    const auto* ep = endpoint_for_port(burst->hdr.hdr.port_id);
+    if (is_runtime_socket_id(get_connection_id(burst))) {
+      const auto socket = find_runtime_socket(get_connection_id(burst));
+      if (!socket || socket->listener || !socket->open.load()) {
+        return false;
+      }
+      ep = deferred_socket_profile();
+    }
+    if (ep && ep->tcp_device_tx_pool) {
+      const auto count = burst->hdr.hdr.num_pkts > 0 ? burst->hdr.hdr.num_pkts : ep->tx_batch_size;
+      return ep->tcp_device_tx_pool->available(count);
+    }
   }
   return true;
 }
@@ -499,12 +570,27 @@ Status SocketEngine::set_packet_lengths(BurstParams* burst, int idx,
     return Status::INVALID_PARAMETER;
   }
 
-  burst->pkt_lens[0][idx] = static_cast<uint32_t>(*(lens.begin()));
+  const int length = *lens.begin();
+  if (const auto* buffers = tcp_devmem::tx_buffers(burst)) {
+    if (lens.size() != 1 || length < 0 || static_cast<size_t>(idx) >= buffers->count() ||
+        static_cast<size_t>(length) > buffers->buffer_size()) {
+      return Status::INVALID_PARAMETER;
+    }
+  }
+  burst->pkt_lens[0][idx] = static_cast<uint32_t>(length);
   return Status::SUCCESS;
 }
 
 void SocketEngine::free_all_segment_packets(BurstParams* burst, int seg) {
   if (burst == nullptr || seg < 0 || seg >= MAX_NUM_SEGS || burst->pkts[seg] == nullptr) { return; }
+  if (seg == 0 && free_device_packets(burst, 0, burst->hdr.hdr.num_pkts)) {
+    return;
+  }
+  if (auto* buffers = seg == 0 ? tcp_devmem::tx_buffers(burst) : nullptr) {
+    buffers->release(0, buffers->count());
+    std::fill_n(burst->pkts[0], buffers->count(), nullptr);
+    return;
+  }
   for (size_t i = 0; i < burst->hdr.hdr.num_pkts; ++i) {
     auto* pkt = reinterpret_cast<uint8_t*>(burst->pkts[seg][i]);
     delete[] pkt;
@@ -523,6 +609,16 @@ void SocketEngine::free_all_packets(BurstParams* burst) {
 void SocketEngine::free_packet_segment(BurstParams* burst, int seg, int pkt) {
   if (burst == nullptr || seg < 0 || seg >= MAX_NUM_SEGS || burst->pkts[seg] == nullptr || pkt < 0 ||
       pkt >= static_cast<int>(burst->hdr.hdr.num_pkts)) {
+    return;
+  }
+  if (seg == 0 && free_device_packets(burst, pkt, 1)) {
+    return;
+  }
+  if (auto* buffers = seg == 0 ? tcp_devmem::tx_buffers(burst) : nullptr) {
+    if (static_cast<size_t>(pkt) < buffers->count()) {
+      buffers->release(pkt, 1);
+      burst->pkts[0][pkt] = nullptr;
+    }
     return;
   }
   auto* data = reinterpret_cast<uint8_t*>(burst->pkts[seg][pkt]);
@@ -592,6 +688,18 @@ void SocketEngine::close_fd(int& fd) {
   }
 }
 
+void SocketEngine::close_fd(std::atomic<int>& fd) {
+  int owned_fd = fd.exchange(-1);
+  close_fd(owned_fd);
+}
+
+void SocketEngine::close_tcp_connection(ConnectionState& conn) {
+  close_fd(conn.fd);
+  if (conn.device_tx) {
+    conn.device_tx->close();
+  }
+}
+
 void SocketEngine::close_all_connections() {
   std::vector<std::shared_ptr<ConnectionState>> conn_copy;
   {
@@ -615,7 +723,7 @@ void SocketEngine::close_all_connections() {
     } else {
       conn->running.store(false);
     }
-    close_fd(conn->fd);
+    close_tcp_connection(*conn);
   }
 
   for (auto& conn : conn_copy) {
@@ -724,12 +832,16 @@ BurstParams* SocketEngine::create_tx_burst_params() {
   return new BurstParams{};
 }
 
-Status SocketEngine::pop_rx_burst(const std::shared_ptr<RxQueueState>& qstate, BurstParams** burst) {
+Status SocketEngine::pop_rx_burst(const std::shared_ptr<RxQueueState>& qstate, BurstParams** burst,
+                                  const ConnectionState* conn) {
   if (burst == nullptr || qstate == nullptr) { return Status::INVALID_PARAMETER; }
 
   std::unique_lock<std::mutex> lock(qstate->mutex);
   if (qstate->bursts.empty()) {
     *burst = nullptr;
+    if (conn != nullptr && conn->device_rx_failed) {
+      return Status::GENERIC_FAILURE;
+    }
     return qstate->end_of_stream ? Status::END_OF_STREAM : Status::NULL_PTR;
   }
 
@@ -791,9 +903,9 @@ void SocketEngine::push_rx_burst(const std::shared_ptr<RxQueueState>& qstate, Bu
     return;
   }
   std::lock_guard<std::mutex> lock(qstate->mutex);
+  qstate->bursts.push(burst);
   qstate->reserved_packets -= reserved_packets;
   qstate->queued_packets += burst->hdr.hdr.num_pkts;
-  qstate->bursts.push(burst);
 }
 
 Status SocketEngine::get_rx_burst(BurstParams** burst, int port, int q) {
@@ -835,7 +947,10 @@ Status SocketEngine::get_rx_burst(BurstParams** burst, uintptr_t conn_id, bool s
     if (!socket || socket->listener || !socket->open.load()) {
       return Status::INVALID_PARAMETER;
     }
-    return pop_rx_burst(socket->udp ? socket->udp->rx_queue_state : socket->tcp->rx_queue, burst);
+    if (socket->udp) {
+      return pop_rx_burst(socket->udp->rx_queue_state, burst);
+    }
+    return pop_rx_burst(socket->tcp->rx_queue, burst, socket->tcp.get());
   }
 
   std::shared_ptr<ConnectionState> conn;
@@ -849,7 +964,7 @@ Status SocketEngine::get_rx_burst(BurstParams** burst, uintptr_t conn_id, bool s
     conn = it->second;
   }
 
-  return pop_rx_burst(conn->rx_queue, burst);
+  return pop_rx_burst(conn->rx_queue, burst, conn.get());
 }
 
 void SocketEngine::free_rx_metadata(BurstParams* burst) {
@@ -896,14 +1011,22 @@ const SocketEngine::EndpointState* SocketEngine::endpoint_for_port(uint16_t port
   return nullptr;
 }
 
-bool SocketEngine::send_tcp_burst(int fd, BurstParams* burst, size_t* sent_pkts,
-                               uint64_t* sent_bytes) {
+bool SocketEngine::send_tcp_burst(const ConnectionState& conn, BurstParams* burst,
+                                  size_t* sent_pkts, uint64_t* sent_bytes) {
   if (sent_pkts != nullptr) { *sent_pkts = 0; }
   if (sent_bytes != nullptr) { *sent_bytes = 0; }
   if (burst == nullptr || burst->pkts[0] == nullptr || burst->pkt_lens[0] == nullptr) { return false; }
 
   const size_t num_pkts = burst->hdr.hdr.num_pkts;
   if (num_pkts == 0) { return true; }
+
+  auto* device = conn.device_tx.get();
+  const auto* buffers = tcp_devmem::tx_buffers(burst);
+  if (device ? (!buffers || !device->owns(*buffers) || num_pkts > buffers->count())
+             : buffers != nullptr) {
+    DAQIRI_LOG_ERROR("TCP TX burst does not match the connection's memory region");
+    return false;
+  }
 
   std::vector<iovec> iovs;
   iovs.reserve(num_pkts);
@@ -915,7 +1038,16 @@ bool SocketEngine::send_tcp_burst(int fd, BurstParams* burst, size_t* sent_pkts,
       continue;
     }
     iovec iov{};
-    iov.iov_base = burst->pkts[0][i];
+    if (buffers) {
+      const auto* data = buffers->data(i);
+      if (!data || data != burst->pkts[0][i] || len > buffers->buffer_size()) {
+        DAQIRI_LOG_ERROR("Invalid TCP device TX buffer or length at index {}", i);
+        return false;
+      }
+      iov.iov_base = reinterpret_cast<void*>(buffers->offset(i));
+    } else {
+      iov.iov_base = burst->pkts[0][i];
+    }
     iov.iov_len = len;
     iovs.push_back(iov);
   }
@@ -925,31 +1057,46 @@ bool SocketEngine::send_tcp_burst(int fd, BurstParams* burst, size_t* sent_pkts,
   size_t iov_idx = 0;
   size_t iov_off = 0;
   constexpr size_t kMaxIovPerWrite = 1024;
+  std::vector<iovec> batch(std::min(kMaxIovPerWrite, iovs.size()));
+  std::unique_lock<std::mutex> device_lock;
+  uint32_t first_cookie = 0;
+  if (device) {
+    device_lock = std::unique_lock(device->mutex);
+    if (!device->valid()) {
+      return false;
+    }
+    first_cookie = device->next_cookie();
+  }
 
+  bool submitted = true;
   while (iov_idx < iovs.size()) {
     const size_t batch_n = std::min(kMaxIovPerWrite, iovs.size() - iov_idx);
-    std::vector<iovec> batch(batch_n);
-    for (size_t j = 0; j < batch_n; ++j) {
-      batch[j] = iovs[iov_idx + j];
-    }
+    std::copy_n(iovs.begin() + iov_idx, batch_n, batch.begin());
     if (iov_off > 0) {
-      auto* ptr = static_cast<uint8_t*>(batch[0].iov_base);
-      batch[0].iov_base = ptr + iov_off;
+      if (device) {
+        batch[0].iov_base =
+            reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(batch[0].iov_base) + iov_off);
+      } else {
+        batch[0].iov_base = static_cast<uint8_t*>(batch[0].iov_base) + iov_off;
+      }
       batch[0].iov_len -= iov_off;
     }
 
     msghdr message{};
     message.msg_iov = batch.data();
     message.msg_iovlen = batch_n;
-    const ssize_t sent = ::sendmsg(fd, &message, MSG_NOSIGNAL);
+    const ssize_t sent =
+        device ? device->send(message) : ::sendmsg(conn.fd, &message, MSG_NOSIGNAL);
     if (sent < 0) {
       if (errno == EINTR) { continue; }
       DAQIRI_LOG_ERROR("TCP sendmsg failed: {}", strerror(errno));
-      return false;
+      submitted = false;
+      break;
     }
     if (sent == 0) {
       DAQIRI_LOG_ERROR("TCP sendmsg returned zero without progress");
-      return false;
+      submitted = false;
+      break;
     }
 
     size_t remaining = static_cast<size_t>(sent);
@@ -969,7 +1116,7 @@ bool SocketEngine::send_tcp_burst(int fd, BurstParams* burst, size_t* sent_pkts,
     }
   }
 
-  return true;
+  return device ? device->finish(first_cookie, submitted) : submitted;
 }
 
 bool SocketEngine::send_udp_burst(EndpointState& ep, BurstParams* burst, size_t* sent_pkts,
@@ -1103,7 +1250,7 @@ Status SocketEngine::send_tx_burst(BurstParams* burst) {
       DAQIRI_LOG_ERROR("No active TCP connection for port {}", ep->port);
       status = Status::CONNECT_FAILURE;
     } else {
-      if (!send_tcp_burst(conn->fd, burst, &sent_pkts, &sent_bytes)) {
+      if (!send_tcp_burst(*conn, burst, &sent_pkts, &sent_bytes)) {
         status = Status::CONNECT_FAILURE;
       }
     }
@@ -1266,6 +1413,16 @@ std::shared_ptr<SocketEngine::ConnectionState> SocketEngine::register_connection
                                                                           : if_cfg.name_,
                                                      port,
                                                      std::to_string(queue));
+    const auto& tx_pool = endpoints_[if_index]->tcp_device_tx_pool;
+    if (tx_pool) {
+      try {
+        conn->device_tx = std::make_shared<tcp_devmem::TxConnection>(fd, tx_pool);
+      } catch (const std::exception& error) {
+        DAQIRI_LOG_ERROR("TCP device TX setup: {}", error.what());
+        close_fd(conn->fd);
+        return nullptr;
+      }
+    }
   }
 
   // Keep startup private and serialize publication with shutdown's registry
@@ -1302,6 +1459,13 @@ std::shared_ptr<SocketEngine::ConnectionState> SocketEngine::create_tcp_client_c
 
   apply_socket_int_option(fd, SOL_SOCKET, SO_REUSEADDR, 1, "TCP client socket", false);
   apply_socket_int_option(fd, IPPROTO_TCP, TCP_NODELAY, 1, "TCP client socket", false);
+  try {
+    bind_tcp_device_socket(ep, fd);
+  } catch (const std::exception& error) {
+    DAQIRI_LOG_ERROR("TCP device client: {}", error.what());
+    close_fd(fd);
+    return nullptr;
+  }
 
   if (!src_addr.empty() || src_port != 0) {
     const std::string bind_ip = src_addr.empty() ? std::string("0.0.0.0") : src_addr;
@@ -1353,6 +1517,14 @@ std::shared_ptr<SocketEngine::ConnectionState> SocketEngine::create_tcp_client_c
   return nullptr;
 }
 
+void SocketEngine::bind_tcp_device_socket(const EndpointState& ep, int fd) const {
+  if (ep.tcp_device_pool) {
+    ep.tcp_device_pool->bind_socket(fd);
+  } else if (ep.tcp_device_tx_pool) {
+    ep.tcp_device_tx_pool->bind_socket(fd);
+  }
+}
+
 void SocketEngine::setup_tcp_endpoint(EndpointState& ep) {
   if (ep.socket_cfg.mode_ == SocketMode::CLIENT) {
     const auto src_ip = ep.socket_cfg.local_ip_;
@@ -1375,6 +1547,12 @@ void SocketEngine::setup_tcp_endpoint(EndpointState& ep) {
   }
 
   apply_socket_int_option(fd, SOL_SOCKET, SO_REUSEADDR, 1, "TCP listen socket", false);
+  try {
+    bind_tcp_device_socket(ep, fd);
+  } catch (...) {
+    close_fd(fd);
+    throw;
+  }
 
   sockaddr_in bind_addr{};
   if (!parse_ipv4_addr(ep.socket_cfg.local_ip_, ep.socket_cfg.local_port_, &bind_addr)) {
@@ -1551,7 +1729,12 @@ void SocketEngine::tcp_rx_loop(std::shared_ptr<ConnectionState> conn) {
 
   size_t max_size = 65536;
   int rx_cpu_core = -1;
-  if (const auto* ep = endpoint_for_port(conn->port)) {
+  const auto* ep = endpoint_for_port(conn->port);
+  if (ep != nullptr && ep->tcp_device_pool) {
+    tcp_device_rx_loop(*conn, *ep, pin_socket_rx_thread(ep->rx_cpu_core, conn->port, "TCP"));
+    return;
+  }
+  if (ep != nullptr) {
     max_size = ep->max_packet_size;
     rx_cpu_core = ep->rx_cpu_core;
   }
@@ -1574,7 +1757,7 @@ void SocketEngine::tcp_rx_loop(std::shared_ptr<ConnectionState> conn) {
   if (!startup_ok) {
     conn->running.store(false);
     if (!conn->runtime_managed) {
-      close_fd(conn->fd);
+      close_tcp_connection(*conn);
     }
     return;
   }
@@ -1645,7 +1828,7 @@ void SocketEngine::tcp_rx_loop(std::shared_ptr<ConnectionState> conn) {
   }
   conn->running.store(false);
   if (!conn->runtime_managed) {
-    close_fd(conn->fd);
+    close_tcp_connection(*conn);
   }
 }
 

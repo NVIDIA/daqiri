@@ -36,6 +36,11 @@ namespace daqiri {
 
 class RdmaEngine;
 class SocketEngineQueueTestPeer;
+namespace tcp_devmem {
+class Pool;
+class TxConnection;
+class TxPool;
+}  // namespace tcp_devmem
 
 class SocketEngine : public Engine {
  public:
@@ -150,7 +155,7 @@ class SocketEngine : public Engine {
 
   struct ConnectionState {
     uintptr_t conn_id = 0;
-    int fd = -1;
+    std::atomic<int> fd{-1};
     uint16_t port = 0;
     uint16_t queue = 0;
     int if_index = -1;
@@ -164,7 +169,9 @@ class SocketEngine : public Engine {
     bool rx_start_complete = false;
     bool rx_start_success = false;
     std::shared_ptr<RxQueueState> rx_queue;
+    bool device_rx_failed = false;  // Guarded by rx_queue->mutex.
     std::shared_ptr<metrics::CounterSet> rx_metrics;
+    std::shared_ptr<tcp_devmem::TxConnection> device_tx;
   };
 
   struct EndpointState;
@@ -218,6 +225,8 @@ class SocketEngine : public Engine {
     std::shared_ptr<RxQueueState> rx_queue_state;
     std::shared_ptr<metrics::CounterSet> rx_metrics;
     std::shared_ptr<metrics::CounterSet> tx_metrics;
+    std::shared_ptr<tcp_devmem::Pool> tcp_device_pool;
+    std::shared_ptr<tcp_devmem::TxPool> tcp_device_tx_pool;
     sockaddr_in udp_peer_addr{};
     bool udp_peer_valid = false;
     bool udp_peer_configured = false;
@@ -234,9 +243,12 @@ class SocketEngine : public Engine {
                                bool required) const;
 
   void setup_tcp_endpoint(EndpointState& ep);
+  void bind_tcp_device_socket(const EndpointState& ep, int fd) const;
   void setup_udp_endpoint(EndpointState& ep);
   void tcp_accept_loop(int if_index);
   void tcp_rx_loop(std::shared_ptr<ConnectionState> conn);
+  void tcp_device_rx_loop(ConnectionState& conn, const EndpointState& endpoint, bool pinned);
+  bool free_device_packets(BurstParams* burst, size_t first, size_t count);
   void udp_rx_loop(int if_index);
   void receive_udp(EndpointState& endpoint, const std::atomic<bool>* socket_open, int wake_fd);
 
@@ -263,7 +275,8 @@ class SocketEngine : public Engine {
   uint32_t select_batch_size(const std::vector<RxQueueConfig>& queues) const;
   uint32_t select_batch_size(const std::vector<TxQueueConfig>& queues) const;
 
-  Status pop_rx_burst(const std::shared_ptr<RxQueueState>& qstate, BurstParams** burst);
+  Status pop_rx_burst(const std::shared_ptr<RxQueueState>& qstate, BurstParams** burst,
+                      const ConnectionState* conn = nullptr);
   size_t reserve_rx_packets(const std::shared_ptr<RxQueueState>& qstate, size_t requested_packets,
                             const std::atomic<bool>* connection_running = nullptr);
   void cancel_rx_packet_reservation(const std::shared_ptr<RxQueueState>& qstate,
@@ -273,11 +286,14 @@ class SocketEngine : public Engine {
 
   void free_packet_arrays(BurstParams* burst);
   void close_fd(int& fd);
+  void close_fd(std::atomic<int>& fd);
+  void close_tcp_connection(ConnectionState& conn);
   void close_all_connections();
   void clear_rx_queues();
   void clear_rx_queue(RxQueueState& queue);
 
-  bool send_tcp_burst(int fd, BurstParams* burst, size_t* sent_pkts, uint64_t* sent_bytes);
+  bool send_tcp_burst(const ConnectionState& conn, BurstParams* burst, size_t* sent_pkts,
+                      uint64_t* sent_bytes);
   bool send_udp_burst(EndpointState& ep, BurstParams* burst, size_t* sent_pkts,
                       uint64_t* sent_bytes, int flags = 0);
 

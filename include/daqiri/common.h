@@ -323,6 +323,7 @@ namespace detail {
 // Shared by YAML decoding and daqiri_init(NetworkConfig&) so PCIe constraints
 // are identical for parsed and programmatically constructed configurations.
 bool validate_pcie_config(const NetworkConfig& config);
+bool validate_socket_memory(const NetworkConfig& config);
 
 }  // namespace detail
 
@@ -2024,47 +2025,8 @@ template <> struct YAML::convert<daqiri::NetworkConfig> {
         return false;
       }
 
-      if (socket_used &&
-          (input_spec.common_.protocol == daqiri::SocketProtocol::TCP ||
-           input_spec.common_.protocol == daqiri::SocketProtocol::UDP)) {
-        std::unordered_set<std::string> gpu_mrs;
-        for (const auto &intf : input_spec.ifs_) {
-          for (const auto &q : intf.rx_.queues_) {
-            for (const auto &mr_name : q.common_.mrs_) {
-              const auto it = input_spec.mrs_.find(mr_name);
-              if (it != input_spec.mrs_.end() &&
-                  it->second.kind_ == daqiri::MemoryKind::DEVICE) {
-                gpu_mrs.insert(mr_name);
-              }
-            }
-          }
-          for (const auto &q : intf.tx_.queues_) {
-            for (const auto &mr_name : q.common_.mrs_) {
-              const auto it = input_spec.mrs_.find(mr_name);
-              if (it != input_spec.mrs_.end() &&
-                  it->second.kind_ == daqiri::MemoryKind::DEVICE) {
-                gpu_mrs.insert(mr_name);
-              }
-            }
-          }
-        }
-
-        if (!gpu_mrs.empty()) {
-          std::string joined;
-          for (const auto &mr_name : gpu_mrs) {
-            if (!joined.empty()) {
-              joined += ", ";
-            }
-            joined += mr_name;
-          }
-          DAQIRI_LOG_ERROR(
-              "GPU memory regions are not supported for protocol '{}'. "
-              "Offending "
-              "memory_regions: {}",
-              daqiri::socket_protocol_to_string(input_spec.common_.protocol),
-              joined);
-          return false;
-        }
+      if (socket_used && !daqiri::detail::validate_socket_memory(input_spec)) {
+        return false;
       }
 
       if (pcie_used && !daqiri::detail::validate_pcie_config(input_spec)) {
