@@ -952,7 +952,9 @@ single queue. Use ordered `actions` when a raw DPDK or raw ibverbs dynamic rule 
 VLAN pop or VXLAN/GRE/NVGRE decapsulation before the final queue action. On raw
 ibverbs, the async completion reports `NOT_SUPPORTED` for VLAN rules if the mlx5
 provider reports that non-root NIC steering is unsupported. Configure static TX
-encapsulation and VLAN push under `tx.flows` in YAML.
+encapsulation and VLAN push under `tx.flows` in YAML. Set
+`flow.action.type = daqiri.FlowType.DROP` to discard matched packets in hardware,
+or supply a single `FlowType.DROP` action in `flow.actions`.
 
 ## Constants
 
@@ -992,7 +994,7 @@ encapsulation and VLAN push under `tx.flows` in YAML.
 | `RDMAMode` | `CLIENT`, `SERVER`, `INVALID` |
 | `RDMATransportMode` | `RC`, `UC`, `UD`, `INVALID` |
 | `SocketMode` | `CLIENT`, `SERVER`, `INVALID` |
-| `FlowType` | `QUEUE`, `VLAN_PUSH`, `VLAN_POP`, `TUNNEL_ENCAP`, `TUNNEL_DECAP` |
+| `FlowType` | `QUEUE`, `VLAN_PUSH`, `VLAN_POP`, `TUNNEL_ENCAP`, `TUNNEL_DECAP`, `DROP` |
 | `TunnelType` | `NONE`, `VXLAN`, `GRE`, `NVGRE` |
 | `FlowMatchType` | `IPV4_UDP`, `FLEX_ITEM`, `ECPRI`, `ETHERNET` |
 | `FlowOpType` | `ADD_RX`, `ADD_RX_BATCH`, `DELETE` |

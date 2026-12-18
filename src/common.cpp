@@ -152,6 +152,10 @@ bool parse_flow_action_config(const YAML::Node& action_node, FlowAction& action)
     return false;
   }
 
+  if (action.type_ == FlowType::DROP) {
+    return detail::validate_yaml_mapping_keys(action_node, {"type"}, "drop flow action");
+  }
+
   if (action.type_ == FlowType::QUEUE) {
     if (!detail::validate_yaml_mapping_keys(action_node, {"type", "id", "ids"}, "flow action")) {
       return false;

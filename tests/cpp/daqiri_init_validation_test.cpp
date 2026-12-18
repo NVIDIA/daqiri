@@ -15,11 +15,46 @@
  * limitations under the License.
  */
 
+#include <iostream>
 #include <string>
 
 #include <daqiri/common.h>
+#include "src/engine.h"
+
+namespace {
+
+bool validate_drop_flows() {
+  using namespace daqiri;
+  NetworkConfig config{};
+  config.common_.stream_type = StreamType::RAW;
+  config.common_.engine_type = EngineType::IBVERBS;
+  auto& intf = config.ifs_.emplace_back();
+  intf.rx_.flex_items_.push_back({"sample", 2, 4096, 0});
+  auto& flow = intf.rx_.flows_.emplace_back();
+  auto parse = [&](const std::string& action) {
+    return YAML::convert<NetworkConfig>::parse_flow_config(
+        YAML::Load("name: discard\nid: 1\nmatch: {flex_item_id: 2, val: 3, mask: 255}\n" + action),
+        flow);
+  };
+  for (const auto* action : {"action: {type: drop}", "actions: [{type: drop}]"}) {
+    if (!parse(action) || flow.action_.type_ != FlowType::DROP ||
+        !validate_network_config(config)) {
+      return false;
+    }
+  }
+  if (parse("action: {type: drop, id: 0}") || !parse("actions: [{type: vlan_pop}, {type: drop}]")) {
+    return false;
+  }
+  return !validate_network_config(config);
+}
+
+}  // namespace
 
 int main() {
+  if (!validate_drop_flows()) {
+    std::cerr << "RX drop flow validation failed\n";
+    return 1;
+  }
   const std::string config = R"yaml(%YAML 1.2
 ---
 daqiri:

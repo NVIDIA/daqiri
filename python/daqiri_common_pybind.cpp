@@ -591,7 +591,8 @@ void bind_enums(py::module_ &m) {
       .value("VLAN_PUSH", FlowType::VLAN_PUSH)
       .value("VLAN_POP", FlowType::VLAN_POP)
       .value("TUNNEL_ENCAP", FlowType::TUNNEL_ENCAP)
-      .value("TUNNEL_DECAP", FlowType::TUNNEL_DECAP);
+      .value("TUNNEL_DECAP", FlowType::TUNNEL_DECAP)
+      .value("DROP", FlowType::DROP);
 
   py::enum_<TunnelType>(m, "TunnelType")
       .value("NONE", TunnelType::NONE)

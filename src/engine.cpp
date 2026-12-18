@@ -1309,6 +1309,44 @@ bool validate_queue_memory_regions(const NetworkConfig& config, const CommonQueu
   return pass;
 }
 
+bool validate_rx_flow_actions(const std::vector<FlowAction>& actions, const FlowMatch& match,
+                              const std::string& flow_name) {
+  if (actions.back().type_ == FlowType::DROP) {
+    const auto& drop = actions.back();
+    if (actions.size() != 1 || drop.id_ != 0 || !drop.ids_.empty()) {
+      DAQIRI_LOG_ERROR("RX flow '{}' requires a standalone drop action without queue IDs",
+                       flow_name);
+      return false;
+    }
+    switch (match.type_) {
+      case FlowMatchType::FLEX_ITEM:
+        return true;
+      case FlowMatchType::ECPRI:
+        return !match.ecpri_match_.match_id_ || match.ecpri_match_.match_msg_type_;
+      case FlowMatchType::ETHERNET:
+        if (match.ethernet_match_.match_src_ || match.ethernet_match_.match_dst_) {
+          return true;
+        }
+        break;
+      case FlowMatchType::IPV4_UDP:
+        if (match.udp_src_ != 0 || match.udp_dst_ != 0 || match.ipv4_src_ != INADDR_ANY ||
+            match.ipv4_dst_ != INADDR_ANY || match.ipv4_len_ != 0) {
+          return true;
+        }
+        break;
+    }
+    DAQIRI_LOG_ERROR("RX drop flow '{}' requires a match", flow_name);
+    return false;
+  }
+  if (actions.back().type_ != FlowType::QUEUE ||
+      !std::all_of(actions.begin(), actions.end() - 1, flow_action_is_transform)) {
+    DAQIRI_LOG_ERROR("RX flow '{}' requires a final queue action or a standalone drop action",
+                     flow_name);
+    return false;
+  }
+  return true;
+}
+
 bool validate_network_config(const NetworkConfig& config) {
   bool pass = true;
   std::set<std::string> mr_names;
@@ -1533,10 +1571,25 @@ bool validate_network_config(const NetworkConfig& config) {
                          flow.name_, intf.name_, actions.size(), kMaxFlowActions);
         pass = false;
       }
-      if (actions.back().type_ != FlowType::QUEUE) {
-        DAQIRI_LOG_ERROR("RX flow '{}' on interface '{}' must end with a queue action",
-                         flow.name_, intf.name_);
+      if (!validate_rx_flow_actions(actions, flow.match_, flow.name_)) {
         pass = false;
+      } else if (actions.back().type_ == FlowType::DROP) {
+        if (config.common_.stream_type != StreamType::RAW || !tunnel_supported_engine ||
+            config.common_.loopback_ == LoopbackType::LOOPBACK_TYPE_SW) {
+          DAQIRI_LOG_ERROR("RX flow '{}' requires hardware RX steering for its drop action",
+                           flow.name_);
+          pass = false;
+        }
+        if (flow.match_.type_ == FlowMatchType::FLEX_ITEM &&
+            std::none_of(intf.rx_.flex_items_.begin(), intf.rx_.flex_items_.end(),
+                         [&](const FlexItemConfig& item) {
+                           return item.id_ == flow.match_.flex_item_match_.flex_item_id_;
+                         })) {
+          DAQIRI_LOG_ERROR("RX drop flow '{}' references unknown flex item ID {}", flow.name_,
+                           flow.match_.flex_item_match_.flex_item_id_);
+          pass = false;
+        }
+        continue;
       } else {
         const FlowAction& queue_action = actions.back();
         const auto queue_ids = flow_queue_ids(queue_action);
@@ -1649,9 +1702,9 @@ bool validate_network_config(const NetworkConfig& config) {
       bool has_transform = false;
       size_t tx_overhead = 0;
       for (const auto& action : actions) {
-        if (action.type_ == FlowType::QUEUE) {
-          DAQIRI_LOG_ERROR("TX flow '{}' on interface '{}' cannot contain a queue action",
-                           flow.name_, intf.name_);
+        if (action.type_ == FlowType::QUEUE || action.type_ == FlowType::DROP) {
+          DAQIRI_LOG_ERROR("TX flow '{}' on interface '{}' cannot contain a {} action", flow.name_,
+                           intf.name_, flow_type_to_string(action.type_));
           pass = false;
         }
         if (action.type_ == FlowType::VLAN_POP || action.type_ == FlowType::TUNNEL_DECAP) {

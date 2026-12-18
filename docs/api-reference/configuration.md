@@ -446,8 +446,8 @@ flow before requesting queue removal.
 
 ### Flows
 
-`rx.flows:` Static startup flow rules that steer packets to specific queues based on
-match criteria. This sequence may be omitted, and a queues-only RX config can add DPDK RX
+`rx.flows:` Static startup rules that steer or drop packets based on match criteria.
+This sequence may be omitted, and a queues-only RX config can add DPDK RX
 flows later with the dynamic flow API. For Raw Ethernet on the DPDK and ibverbs engines,
 RX flows can also perform hardware VLAN pop or tunnel decapsulation before queue delivery.
 On ibverbs, supply an RX match for a transform rule. VLAN push and pop require mlx5
@@ -460,11 +460,16 @@ in the test container.
   - type: `string`
 - **`id`**: Flow ID. Retrievable at runtime via `get_packet_flow_id()`.
   - type: `integer`
-- **`action`**: Legacy single action map. Existing configs may keep using
+- **`action`**: Single action map. For queue steering, use
   `action: {type: queue, id: ...}`. A multi-queue destination uses
   `action: {type: queue, ids: [0, 1]}`.
 - **`actions`**: Ordered action list. Use this for tunnel/VLAN transforms.
   RX transform flows must end with `type: queue`.
+  - **`type: drop`**: Discard packets that meet the flow's `match` criteria in
+    hardware on raw DPDK or ibverbs. Use `action: {type: drop}` or
+    `actions: [{type: drop}]`. A drop rule uses a single action and takes no
+    queue IDs. On raw ibverbs, drop rules take precedence over overlapping
+    queue rules.
   - **`type: queue`**: Steer matched packets to an RX queue.
     - **`id`**: Queue ID under `rx.queues` on the same interface.
     - **`ids`**: Non-empty list of unique queue IDs under `rx.queues` on the same

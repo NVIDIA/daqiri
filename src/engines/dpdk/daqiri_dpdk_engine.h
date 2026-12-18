@@ -209,7 +209,7 @@ class DpdkEngine : public Engine {
 
   struct rte_flow* add_flex_item_flow(int port, const FlexItemMatch& match,
                                       const EthernetMatch& ethernet_match,
-                                      const FlowAction& queue_action, FlowId mark_id = 0,
+                                      const FlowAction& terminal_action, FlowId mark_id = 0,
                                       bool track = true);
 
   // eCPRI-over-Ethernet RX flow (EtherType 0xAEFE) via RTE_FLOW_ITEM_TYPE_ECPRI.
@@ -231,7 +231,6 @@ class DpdkEngine : public Engine {
   struct DynamicFlowEntry {
     FlowId flow_id = 0;
     uint16_t port = 0;
-    uint16_t queue = 0;
     struct rte_flow* flow = nullptr;
     DynamicFlowBackend backend = DynamicFlowBackend::LEGACY;
     DynamicFlowState state = DynamicFlowState::ADDING;
