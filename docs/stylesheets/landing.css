@@ -30,7 +30,6 @@
 [data-md-color-scheme="slate"] .daqiri-landing {
   --gs-code-hdr-bg: #111111;
   --ex-pre-bg: #090909;
-  --tut-hover-bg: #0f0f0f;
   --overlay-backdrop: rgba(4, 7, 4, 0.74);
   --overlay-panel-bg: #070907;
   --overlay-img-bg: #050705;
@@ -48,7 +47,6 @@
 [data-md-color-scheme="default"] .daqiri-landing {
   --gs-code-hdr-bg: #eeeeee;
   --ex-pre-bg: #f8f8f8;
-  --tut-hover-bg: #f0f0f0;
   --overlay-backdrop: rgba(0, 0, 0, 0.45);
   --overlay-panel-bg: #ffffff;
   --overlay-img-bg: #f5f5f5;
@@ -1095,8 +1093,9 @@ body.graphic-overlay-open {
   color: inherit;
 }
 
-.daqiri-landing .tut-item:hover {
-  background: var(--tut-hover-bg);
+.daqiri-landing .tut-item:hover,
+.daqiri-landing .tut-item:focus-visible {
+  background: var(--bg-card2);
 }
 
 .daqiri-landing .tut-num {
