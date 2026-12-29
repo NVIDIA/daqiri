@@ -329,10 +329,15 @@ class IbverbsEngineRxTestPeer {
     auto* error = reinterpret_cast<mlx5_err_cqe*>(&cq[error_slot]);
     error->syndrome = MLX5_CQE_SYNDROME_LOCAL_LENGTH_ERR;
     error->wqe_counter = htobe16(error_slot);
-    error->op_own = MLX5_CQE_RESP_ERR << 4;
     cq[packet_slot].op_own = MLX5_CQE_RESP_SEND << 4;
     cq[packet_slot].wqe_counter = htobe16(packet_slot);
     cq[packet_slot].byte_cnt = htobe32(16);
+    if (!direct && !error_first) {
+      require(engine.rx_poll_queue(&q) == Status::SUCCESS && q.cur_n == 1 && q.ring->count() == 0 &&
+                  q.outstanding_strides.load() == 0,
+              "an unfinished burst was charged to the application");
+    }
+    error->op_own = MLX5_CQE_RESP_ERR << 4;
     BurstParams* burst = nullptr;
     require(engine.rx_poll_queue(&q, direct ? &burst : nullptr) == Status::SUCCESS,
             "an error prevented a valid packet from being polled");
