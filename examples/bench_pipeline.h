@@ -25,7 +25,7 @@ namespace daqiri::bench {
 // How a burst's packets are assembled into the contiguous device buffer that the
 // GpuWorkload then consumes.
 enum class ReorderMode {
-  // Out-of-order capable transports (DPDK raw, UDP): read a per-packet sequence
+  // Out-of-order capable transports (raw Ethernet, UDP): read a per-packet sequence
   // number and place each payload at slot = seq % packets_per_batch.
   SeqReorder,
   // Reliable / in-order transports (RoCE RC, TCP): place each payload at its

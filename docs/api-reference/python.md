@@ -38,7 +38,7 @@ container:
 cmake -S . -B build \
   -DBUILD_SHARED_LIBS=ON \
   -DDAQIRI_BUILD_PYTHON=ON \
-  -DDAQIRI_ENGINE="dpdk ibverbs"
+  -DDAQIRI_ENGINE="ibverbs"
 cmake --build build -j
 cmake --install build --prefix /opt/daqiri
 ```
@@ -163,10 +163,8 @@ daqiri.shutdown()
 del gpu_owner
 ```
 
-Bindings may cover only a subset of regions. They are supported by DPDK, raw ibverbs, and
-RoCE/RDMA, but not direct TCP/UDP sockets. DPDK rejects external `huge` regions because EAL cannot
-preserve ownership of hugepage mappings that predate initialization; use `host`, `host_pinned`, or
-ibverbs/RDMA for caller-owned CPU hugepages.
+Bindings may cover only a subset of regions. They are supported by raw ibverbs and
+RoCE/RDMA.
 
 Parse without starting the engine:
 
@@ -176,7 +174,7 @@ if status == daqiri.Status.SUCCESS:
     print(parsed.common.engine_type)
 ```
 
-If GPU RX `reorder_configs` are configured for the DPDK engine, set one CUDA
+For software GPU RX reorder, set one CUDA
 stream per GPU reorder plan before pulling reordered bursts. Pass the CUDA
 stream as an integer address. Pass `0` to use the default stream. See the
 [Configuration YAML Reference](configuration.md#rx-reorder-configs)
@@ -275,14 +273,18 @@ When you are done with a burst, free it:
 daqiri.free_all_packets_and_burst_rx(burst)
 ```
 
-Or free incrementally:
+For incremental release, free each packet once and release the burst metadata
+after all packets are freed:
 
 ```python
 daqiri.free_packet(burst, idx)               # one packet (all segments)
-daqiri.free_packet_segment(burst, seg, idx)  # one segment of one packet
-daqiri.free_all_segment_packets(burst, seg)  # one segment across the burst
-daqiri.free_rx_burst(burst)                  # metadata only
+daqiri.free_rx_burst(burst)                  # after freeing all packets
 ```
+
+On raw ibverbs RX, freeing segment 0 releases the entire packet for NIC reuse.
+Higher segment indices leave the packet allocated. With header-data split,
+finish all CPU and GPU access to the payload before freeing the packet or burst.
+[RX buffer ownership](cpp.md#rx-step-3-free-buffers).
 
 ### Pointer and Buffer Semantics
 
@@ -544,7 +546,7 @@ owner thread to call the getter to poll completions. Indirect TX uses the worker
 Scheduled sends are supported on both engines; raw ibverbs additionally supports
 gathered segments, named endpoints, and shared-buffer clones. Clones need separate
 requests. Requested operations get individual signaled WQEs, which increases CQ
-traffic. Raw bursts with requests bypass multi-packet packing. DPDK and plain
+traffic. Raw bursts with requests bypass multi-packet packing. Plain
 UDP/TCP return `NOT_SUPPORTED`.
 
 For RDMA, `packet_index` selects a `SEND`, `RDMA_READ`, `RDMA_WRITE`, or
@@ -739,11 +741,13 @@ num_queues      = daqiri.get_num_rx_queues(port_id)
 
 daqiri.drop_all_traffic(port_id)
 daqiri.allow_all_traffic(port_id)
-daqiri.flush_port_queue(port_id, queue_id)
-
 daqiri.print_stats()
 daqiri.shutdown()
 ```
+
+`flush_port_queue()` logs an unsupported-operation error on raw ibverbs and
+leaves queued packets in place. The call returns no status.
+[Receive-session boundaries](cpp.md#pausing-and-resuming-rx-workers).
 
 DAQIRI starts with RX polling enabled; pausing requires an explicit `pause_rx()`
 call. No initial `resume_rx()` call is needed.
@@ -885,9 +889,9 @@ The workflow sections above show the common call order and ownership rules.
 | Function | Purpose |
 | --- | --- |
 | `free_packet(burst, idx)` | Free all segments for one packet. |
-| `free_packet_segment(burst, seg, idx)` | Free one segment for one packet. |
-| `free_all_segment_packets(burst, seg)` | Free one segment across all packets. |
-| `free_segment_packets_and_burst(burst, seg)` | Free one segment across all packets and free burst metadata. |
+| `free_packet_segment(burst, seg, idx)` | Release a segment of one packet. [Raw ibverbs RX lifetime](#rx-step-3-free-buffers). |
+| `free_all_segment_packets(burst, seg)` | Release a segment across the burst. [Raw ibverbs RX lifetime](#rx-step-3-free-buffers). |
+| `free_segment_packets_and_burst(burst, seg)` | Release a segment across the burst, then free its metadata. Use `free_all_packets_and_burst_rx()` on raw ibverbs. |
 | `free_all_packets_and_burst_rx(burst)` | Free all RX packets and RX burst metadata. |
 | `free_all_packets_and_burst_tx(burst)` | Free all TX packets and TX burst metadata. |
 | `free_rx_burst(burst)` / `free_tx_burst(burst)` | Free burst metadata. For RDMA request completions, `free_tx_burst` also returns the packet buffers. |
@@ -922,7 +926,7 @@ A TX-only interface with no `rx.queues` needs no `rx` section. See
 | `get_num_rx_queues(port_id)` | Return configured RX queue count for a port. |
 | `drop_all_traffic(port)` | Install a high-priority drop rule on a port. |
 | `allow_all_traffic(port)` | Remove a drop rule installed by `drop_all_traffic`. |
-| `flush_port_queue(port, queue)` | Drain stale packets from a port queue. |
+| `flush_port_queue(port, queue)` | Legacy API. Raw ibverbs logs an error and leaves queued packets in place. |
 | `add_rx_flow_async(port, flow)` | Return `(Status, op_id)` after enqueueing one dynamic RX flow create. |
 | `add_rx_flows_async(port, flows)` | Return `(Status, op_id)` after enqueueing a dynamic RX flow batch create. One completion returns `flow_ids` in input order. |
 | `delete_flow_async(flow_id)` | Return `(Status, op_id)` after enqueueing deletion of one dynamic flow. |
@@ -948,7 +952,7 @@ duplicate-free, and contain configured RX queue IDs. An unchanged five tuple
 stays on one queue; balanced packet totals require enough distinct, reasonably
 balanced tuples. Multi-queue RSS is unsupported for eCPRI and reorder-owned
 flows, and hardware creation errors are returned rather than falling back to a
-single queue. Use ordered `actions` when a raw DPDK or raw ibverbs dynamic rule needs hardware
+single queue. Use ordered `actions` when a raw ibverbs dynamic rule needs hardware
 VLAN pop or VXLAN/GRE/NVGRE decapsulation before the final queue action. On raw
 ibverbs, the async completion reports `NOT_SUPPORTED` for VLAN rules if the mlx5
 provider reports that non-root NIC steering is unsupported. Configure static TX
@@ -981,7 +985,7 @@ encapsulation and VLAN push under `tx.flows` in YAML.
 | `Status` | `SUCCESS`, `NULL_PTR`, `NO_FREE_BURST_BUFFERS`, `NO_FREE_PACKET_BUFFERS`, `NOT_READY`, `INVALID_PARAMETER`, `NO_SPACE_AVAILABLE`, `NOT_SUPPORTED`, `GENERIC_FAILURE`, `CONNECT_FAILURE`, `INTERNAL_ERROR`, `RESOURCE_IN_USE`, `ALREADY_EXISTS`, `END_OF_STREAM` |
 | `RDMAOpCode` | `CONNECT`, `SEND`, `RECEIVE`, `RDMA_WRITE`, `RDMA_WRITE_IMM`, `RDMA_READ`, `RDMA_READ_IMM`, `INVALID` |
 | `RDMACompletionType` | `RX`, `TX`, `INVALID` |
-| `EngineType` | `UNKNOWN`, `DEFAULT`, `DPDK`, `SOCKET`, `RDMA`, `IBVERBS` |
+| `EngineType` | `UNKNOWN`, `DEFAULT`, `SOCKET`, `RDMA`, `IBVERBS` |
 | `Direction` | `RX`, `TX`, `TX_RX` |
 | `BufferLocation` | `CPU`, `GPU`, `CPU_GPU_SPLIT` |
 | `MemoryKind` | `HOST`, `HOST_PINNED`, `HUGE`, `DEVICE`, `NULL_MR`, `INVALID` |

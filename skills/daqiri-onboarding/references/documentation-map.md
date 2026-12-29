@@ -38,6 +38,6 @@ Inspect the selected script before execution; some setup helpers mutate network 
 | Cabled namespace setup | `scripts/setup_cabled_loopback_netns.sh --platform <platform>` | Choose `dgx-spark` or `igx-thor` for the documented topology; preserve existing networking |
 | Spark RDMA setup | `scripts/setup_spark_rdma_loopback.sh` | Read requirements and namespace behavior first |
 | Spark cross-host networking | `scripts/setup_spark_xhost_net.sh` | Confirm role, peer and interface selection |
-| Optional performance sweeps | `examples/run_cabled_loopback_bench.sh --platform <platform>`, `examples/run_spark_mq_bench.sh` | Choose `dgx-spark` or `igx-thor` for the cabled harness; the multi-queue harness remains Spark-specific. Not required for one first-run test |
+| Optional performance sweeps | `examples/run_cabled_loopback_bench.sh --platform <platform>` | Choose `dgx-spark` or `igx-thor` for the cabled harness; the multi-queue harness remains Spark-specific. Not required for one first-run test |
 
 Use current benchmark executables and shipped example configs described by the selected guide. Avoid adding skill-private clones of configuration, validation or setup scripts. If a checkout lacks a mapped tool, inspect that version's documented alternative or report the prerequisite; do not silently pull another release's script into it.

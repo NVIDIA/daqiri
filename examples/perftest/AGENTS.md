@@ -1,6 +1,6 @@
 # Running DAQIRI perftest
 
-Build in the project container with `DAQIRI_BUILD_EXAMPLES=ON`. Build the `daqiri_perftest_worker` and `daqiri_config_validate` targets and use the launcher at `<build>/daqiri_perftest`. Python 3 and PyYAML are required. A socket-only build uses `-DDAQIRI_ENGINE=""`. For hardware runs select the required `ibverbs` and/or `dpdk` engines.
+Build in the project container with `DAQIRI_BUILD_EXAMPLES=ON`. Build the `daqiri_perftest_worker` and `daqiri_config_validate` targets and use the launcher at `<build>/daqiri_perftest`. Python 3 and PyYAML are required. A socket-only build uses `-DDAQIRI_ENGINE=""`. For hardware runs select `ibverbs`.
 
 1. Confirm the process CPU affinity, netdev-to-BDF mapping, and actual cable or peer. For local bandwidth over TCP, UDP, raw ibverbs, or RoCE, use up to eight `--interface-pair FIRST,SECOND` options. Legacy raw cabled loopback uses `--client-interface` and `--server-interface`. For single-port raw ibverbs use `--topology hw-loopback --interface NETDEV`. For TCP and UDP smoke tests use two IPv4 loopback endpoints with distinct port ranges.
 2. Run the intended command with `--dry-run`. Inspect the native validation result, queue-to-region mapping, poll modes, interface identities, and address and port ranges. Record commands for both peers in paired runs. Use the server’s control address and start its process first. Use existing namespaces for a same-host wire test when local routes would keep IP traffic in the kernel.

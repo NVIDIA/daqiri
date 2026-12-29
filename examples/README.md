@@ -16,14 +16,13 @@ Standalone benchmark applications for testing performance of DAQIRI with various
 - `daqiri_bench_rdma`: RDMA benchmark logic (former `rdma_bench.h`)
 - `daqiri_bench_socket`: TCP/UDP socket benchmark logic
 - `daqiri_example_gds_write`: one-shot capture that demonstrates synchronous and
-  asynchronous raw or PCAP device-memory burst writes with cuFile. It includes a
-  software loopback config and a hardware TX/RX config for packets that leave the NIC
-  and are received back through a real port.
+  asynchronous raw or PCAP device-memory burst writes with cuFile. The TX/RX config sends through
+  one NIC port and captures packets through the peer port.
 
 Build from repository root:
 
 ```bash
-cmake -S . -B build -DDAQIRI_BUILD_EXAMPLES=ON -DDAQIRI_BUILD_PYTHON=OFF -DDAQIRI_ENGINE="dpdk ibverbs"
+cmake -S . -B build -DDAQIRI_BUILD_EXAMPLES=ON -DDAQIRI_BUILD_PYTHON=OFF -DDAQIRI_ENGINE="ibverbs"
 cmake --build build -j
 ```
 
@@ -31,14 +30,14 @@ Build with GPUDirect Storage support for `daqiri_example_gds_write`, whose confi
 RX buffers:
 
 ```bash
-cmake -S . -B build -DDAQIRI_BUILD_EXAMPLES=ON -DDAQIRI_ENABLE_GDS=ON -DDAQIRI_ENGINE="dpdk ibverbs"
+cmake -S . -B build -DDAQIRI_BUILD_EXAMPLES=ON -DDAQIRI_ENABLE_GDS=ON -DDAQIRI_ENGINE="ibverbs"
 cmake --build build -j
 ```
 
 Build with S3 raw object upload support:
 
 ```bash
-cmake -S . -B build -DDAQIRI_BUILD_EXAMPLES=ON -DDAQIRI_ENABLE_S3=ON -DDAQIRI_ENGINE="dpdk ibverbs"
+cmake -S . -B build -DDAQIRI_BUILD_EXAMPLES=ON -DDAQIRI_ENABLE_S3=ON -DDAQIRI_ENGINE="ibverbs"
 cmake --build build -j
 ```
 
@@ -63,14 +62,14 @@ Run:
 ./build/examples/daqiri_bench_raw_latency ./build/examples/daqiri_bench_raw_latency_ibverbs.yaml --samples 10000 --warmup 1000 --csv latency.csv
 ./build/examples/daqiri_bench_raw_reorder_seq ./build/examples/daqiri_bench_raw_tx_rx_reorder_seq_1024.yaml --seconds 10
 ./build/examples/daqiri_bench_raw_reorder_quantize ./build/examples/daqiri_bench_raw_tx_rx_reorder_quantize_seq_batch.yaml --seconds 10
-./build/examples/daqiri_example_pcap_writer ./build/examples/daqiri_example_pcap_writer_sw_loopback.yaml /tmp/daqiri-capture.pcap --tx
+./build/examples/daqiri_example_pcap_writer ./build/examples/daqiri_example_pcap_writer_tx_rx.yaml /tmp/daqiri-capture.pcap --tx
 ./build/examples/daqiri_example_dynamic_rx_flow ./build/examples/daqiri_example_dynamic_rx_flow.yaml --target-gbps 10
 ./build/examples/daqiri_example_named_endpoints ./build/examples/daqiri_example_named_endpoints_tx_rx.yaml --seconds 10
 ./build/examples/daqiri_bench_rdma ./build/examples/daqiri_bench_rdma_tx_rx.yaml --seconds 10 --mode both
 ./build/examples/daqiri_bench_socket ./build/examples/daqiri_bench_socket_udp_tx_rx.yaml --seconds 10 --mode both
 ./build/examples/daqiri_bench_socket ./build/examples/daqiri_bench_socket_tcp_tx_rx.yaml --seconds 10 --mode both
-./build/examples/daqiri_example_gds_write ./build/examples/daqiri_example_gds_write_sw_loopback.yaml /mnt/nvme/capture packet_group_0 --mode both --format raw --offset 60
-./build/examples/daqiri_example_gds_write ./build/examples/daqiri_example_gds_write_sw_loopback.yaml /mnt/nvme/capture packet_group_0 --mode both --format pcap
+./build/examples/daqiri_example_gds_write ./build/examples/daqiri_example_gds_write_tx_rx.yaml /mnt/nvme/capture packet_group_0 --mode both --format raw --offset 60
+./build/examples/daqiri_example_gds_write ./build/examples/daqiri_example_gds_write_tx_rx.yaml /mnt/nvme/capture packet_group_0 --mode both --format pcap
 ```
 
 For real wire traffic, replace the PCIe, MAC, and IP placeholders in
@@ -92,20 +91,15 @@ Included configs:
 |-------------|-----------|
 | `daqiri_bench_raw_tx_rx.yaml` | `daqiri_bench_raw_gpudirect` |
 | `daqiri_bench_raw_tx_rx_4q.yaml` | `daqiri_bench_raw_gpudirect` |
-| `daqiri_bench_raw_sw_loopback.yaml` | `daqiri_bench_raw_gpudirect` |
 | `daqiri_bench_raw_hw_loopback_ibverbs.yaml` | `daqiri_bench_raw_gpudirect` |
 | `daqiri_bench_raw_latency_ibverbs.yaml` | `daqiri_bench_raw_latency` |
 | `daqiri_example_dynamic_rx_flow.yaml` | `daqiri_example_dynamic_rx_flow` |
 | `daqiri_example_named_endpoints_tx_rx.yaml` | `daqiri_example_named_endpoints` |
-| `daqiri_example_gds_write_sw_loopback.yaml` | `daqiri_example_gds_write` |
 | `daqiri_example_gds_write_tx_rx.yaml` | `daqiri_example_gds_write` |
 | `daqiri_bench_raw_rx_multi_q.yaml` | `daqiri_bench_raw_gpudirect` |
-| `daqiri_example_pcap_writer_sw_loopback.yaml` | `daqiri_example_pcap_writer` |
 | `daqiri_example_pcap_writer_tx_rx.yaml` | `daqiri_example_pcap_writer` |
 | `daqiri_bench_raw_tx_rx_hds.yaml` | `daqiri_bench_raw_hds` |
 | `daqiri_bench_raw_tx_rx_reorder_seq_1024.yaml` | `daqiri_bench_raw_reorder_seq` |
-| `daqiri_bench_raw_tx_rx_reorder_seq_1024_cpu.yaml` | `daqiri_bench_raw_reorder_seq` |
-| `daqiri_bench_raw_sw_loopback_reorder_seq_1024.yaml` | `daqiri_bench_raw_reorder_seq` |
 | `daqiri_bench_raw_rx_reorder_seq_ppb.yaml` | `daqiri_bench_raw_reorder_seq` |
 | `daqiri_bench_raw_rx_reorder_seq_batch.yaml` | `daqiri_bench_raw_reorder_seq` |
 | `daqiri_bench_raw_tx_rx_reorder_quantize_seq_batch.yaml` | `daqiri_bench_raw_reorder_quantize` |
@@ -115,8 +109,7 @@ Included configs:
 
 Configs named `raw_rx_*` are RX-only. They initialize the RX path and wait for matching
 external traffic; when run by themselves they may exit successfully with `0` packets. The
-TX/RX reorder configs are full closed-loop examples. The CPU reorder config is a throughput
-stress case, so dropped-packet counters can increase when the sender outruns CPU reorder.
+TX/RX reorder configs are full closed-loop examples.
 
 ## Named Endpoints Example
 
@@ -157,12 +150,12 @@ writer stages device packet data through pinned host memory before writing the f
 sustained capture throughput is dictated by the device-to-host copy rate and by the
 filesystem or block device accepting the writes.
 
-The software-loopback config includes a transmitter only to make the example self
-contained:
+Fill the PCIe, MAC, and IP placeholders in the TX/RX config before enabling its
+transmitter:
 
 ```bash
 ./build/examples/daqiri_example_pcap_writer \
-  ./build/examples/daqiri_example_pcap_writer_sw_loopback.yaml \
+  ./build/examples/daqiri_example_pcap_writer_tx_rx.yaml \
   /tmp/daqiri-capture.pcap \
   --tx
 ```
@@ -186,7 +179,7 @@ unmounting:
 sudo mkdir -p /mnt/daqiri-pcap-ramfs
 sudo mount -t ramfs ramfs /mnt/daqiri-pcap-ramfs
 ./build/examples/daqiri_example_pcap_writer \
-  ./build/examples/daqiri_example_pcap_writer_sw_loopback.yaml \
+  ./build/examples/daqiri_example_pcap_writer_tx_rx.yaml \
   /mnt/daqiri-pcap-ramfs/daqiri-capture.pcap \
   --tx
 sudo cp /mnt/daqiri-pcap-ramfs/daqiri-capture.pcap /mnt/nvme/

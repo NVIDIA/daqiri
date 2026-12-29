@@ -2559,8 +2559,7 @@ int RdmaEngine::setup_pools_and_rings() {
   // RX rings
   DAQIRI_LOG_INFO("Setting up TX/RX per-queue rings");
 
-  // Pin the rings/pools to the master core's NUMA node, mirroring DPDK's use of
-  // rte_socket_id() for these allocations. -1 (libnuma absent) -> first-touch.
+  // Pin rings and pools to the master core's NUMA node when libnuma is available.
   const int numa_node = daqiri::detail::numa_node_for_cpu(cfg_.common_.master_core_);
 
   // Each connection ring is single-producer/single-consumer by design: one
@@ -2708,8 +2707,7 @@ void RdmaEngine::initialize() {
   }
 
   // Assign each interface a port id. The RDMA engine drives the NIC through
-  // libibverbs directly, so no DPDK EAL initialization is needed -- the rings
-  // and pools are the libdpdk-free daqiri::Ring / daqiri::ObjectPool.
+  // libibverbs directly.
   int if_num = 0;
   for (auto& intf : cfg_.ifs_) {
     intf.port_id_ = if_num++;
@@ -2787,7 +2785,7 @@ void RdmaEngine::shutdown() {
     tx_timestamp_bursts_.clear();
   }
 
-  // Release the rings and pools (plain heap allocations now, no EAL memzones).
+  // Release the rings and pools.
   while (!rx_rings_.empty()) {
     auto ring = rx_rings_.front();
     rx_rings_.pop();

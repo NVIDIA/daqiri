@@ -25,7 +25,7 @@ run_checked("${consumer_build}/consumer")
 set(ENV{PKG_CONFIG_PATH} "${prefix}/${DAQIRI_LIBDIR}/pkgconfig")
 execute_process(COMMAND "${DAQIRI_PKG_CONFIG}" --static --cflags --libs daqiri
   RESULT_VARIABLE status OUTPUT_VARIABLE flags ERROR_VARIABLE error)
-if(NOT status EQUAL 0 OR flags MATCHES "-l(ibverbs|mlx5|rdmacm|rte_|dpdk)")
+if(NOT status EQUAL 0 OR flags MATCHES "-l(ibverbs|mlx5|rdmacm)")
   message(FATAL_ERROR "Unexpected static pkg-config dependencies: ${flags}\n${error}")
 endif()
 separate_arguments(consumer_flags UNIX_COMMAND "${flags}")

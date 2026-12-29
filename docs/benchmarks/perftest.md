@@ -7,7 +7,6 @@ Use `daqiri_perftest` to compare bandwidth and latency with a consistent command
 | Topology | Arguments and path |
 | --- | --- |
 | `hw-loopback` | Raw ibverbs with `--interface <netdev>`. The NIC returns packets internally on the selected port. |
-| `sw-loopback` | Raw DPDK, one queue pair and no interface argument. DAQIRI returns packets in software. |
 | `same-host --role local` | For bandwidth over TCP, UDP, raw ibverbs, or RoCE, provide up to eight `--interface-pair` options. The single-pair syntax uses `--client-interface` and `--server-interface` for raw Ethernet, or both IPv4 addresses and optionally the netdevs for IP transports. |
 | `same-host` or `two-host` with paired roles | Run once per peer. For raw Ethernet, specify each local `--interface`, the other side’s `--peer-mac`, and the server’s TCP `--control IP:PORT`. For IP transports, specify both IPv4 addresses on each side. Optionally specify the local `--interface` to check address assignment. |
 
@@ -97,9 +96,9 @@ Application bandwidth remains available when physical counters cannot be grouped
 - `--packet-size` and comma-separated `--packet-sizes` select raw Ethernet L2 frame bytes excluding FCS. `--message-size` and `--message-sizes` select application message bytes. Use one size selector per run. The original `--size` and `--sizes` keep their transport-dependent units.
 - `--queues` assigns one steering flow per raw queue, one RC connection per RoCE queue pair, or one endpoint per TCP/UDP queue pair. Socket ports increment for each queue and each sweep size.
 - `--pacing-gbps N` requests a whole Gbps cap per active TX queue for raw ibverbs bandwidth; omission or `0` is unpaced. Paired roles must request the same rate. The console and JSON `settings.requested_pacing_gbps` report the requested rate separately from achieved throughput. Hardware support and limits follow the [TX queue pacing reference](../api-reference/configuration.md#transmit-configuration-tx).
-- Repeat `--tx-mr` and `--rx-mr` as `kind:buffer_bytes:buffer_count[:affinity]` to define ordered raw packet segments or a single socket/RoCE region. Each queue has its own region configuration. For TCP/UDP, the region sizes limit payload capacity and RX backlog. Default storage is huge for DPDK, host-pinned for ibverbs/RoCE, and host for TCP/UDP.
+- Repeat `--tx-mr` and `--rx-mr` as `kind:buffer_bytes:buffer_count[:affinity]` to define ordered raw packet segments or a single socket/RoCE region. Each queue has its own region configuration. For TCP/UDP, the region sizes limit payload capacity and RX backlog. Default storage is host-pinned for ibverbs/RoCE, and host for TCP/UDP.
   Raw ibverbs defaults to RX buffers of at least 1,024 bytes for striding queue compatibility. The largest frame in a sweep can increase this size. `--rx-mr` overrides the default, and the selected packet or message size controls the bytes sent.
-- Raw ibverbs and RoCE latency default to direct TX and RX polling, which submits one packet or operation at a time. Raw bandwidth, DPDK, TCP, and UDP default to indirect polling. Override either direction with `--tx-poll` or `--rx-poll`. Use `--batch-size` for indirect bursts and `--tx-cores` or `--rx-cores` for indirect pollers. Set `--master-core` and `--app-cores` for application placement. A local run lists server queues before client queues. A single CPU value applies to all queues. For bidirectional TCP bandwidth, `--rx-app-cores` controls the application reader threads.
+- Raw ibverbs and RoCE latency default to direct TX and RX polling, which submits one packet or operation at a time. Raw bandwidth, TCP, and UDP default to indirect polling. Override either direction with `--tx-poll` or `--rx-poll`. Use `--batch-size` for indirect bursts and `--tx-cores` or `--rx-cores` for indirect pollers. Set `--master-core` and `--app-cores` for application placement. A local run lists server queues before client queues. A single CPU value applies to all queues. For bidirectional TCP bandwidth, `--rx-app-cores` controls the application reader threads.
 - Automatic placement uses allowed isolated CPUs for application and polling threads first and prefers an ordinary CPU for the master. Perftest warns if it finds too few isolated CPUs for the requested layout or none at all. Explicit CPU options take precedence. Paired processes on the same host warn if their benchmark CPU assignments overlap.
 - In latency mode, `--realtime-priority 80` runs the application threads with `SCHED_FIFO` and verifies the requested priority before starting probes. It requires `CAP_SYS_NICE` or a sufficient `RLIMIT_RTPRIO`. With direct polling these threads also poll the hardware queues.
 - Bandwidth defaults to 2 seconds of warmup and 10 seconds of measurement. Use `--warmup-seconds` and `--seconds` to change them. Latency defaults to 1,000 warmup probes and 10,000 measured probes per queue and direction. Use `--warmup-samples` and `--samples` to change them.
@@ -145,7 +144,7 @@ warmup and sample counts. Set `opaque_payload: true` on both roles when using de
 In raw message mode each message is one UDP payload. The application bandwidth
 report counts payload bytes, and JSON includes the frame size before Ethernet
 padding. For ibverbs, perftest announces the named sender and places only the
-payload in TX regions. RX regions and DPDK TX regions hold the payload plus the
+payload in TX regions. RX regions hold the payload plus the
 42-byte Ethernet/IPv4/UDP header and any Ethernet padding. Use a message size
 that fits the path MTU.
 
@@ -156,8 +155,7 @@ IPv4, and UDP header before traffic. On supported mlx5 devices, these bursts
 use enhanced multi-packet send (eMPW), the same TX path as the raw bandwidth
 sample. Perftest prints the selected frame layout. The named sender supplies
 the header for device layouts that only have room for the payload, and for
-device-header layouts in direct, single-packet, or latency runs. Raw DPDK
-requires the first 42 TX bytes to be CPU-accessible.
+device-header layouts in direct, single-packet, or latency runs.
 
 ```bash
 sudo daqiri_perftest lat --transport raw --engine ibverbs --topology hw-loopback \

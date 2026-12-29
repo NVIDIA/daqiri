@@ -9,7 +9,7 @@
   "excludeAuthors": ["dependabot[bot]", "*-bot"],
   "excludeBranches": ["gh-pages"],
   "ignoreKeywords": "[WIP]\n[wip]\nWIP:\nwip:",
-  "ignorePatterns": "build/**\nlogs/**\nsite/**\nthird_party/**\ndpdk_patches/**\n**/*.svg\n**/*.png\n**/*.log\n**/*.pcap\n**/*.generated.*",
+  "ignorePatterns": "build/**\nlogs/**\nsite/**\nthird_party/**\n**/*.svg\n**/*.png\n**/*.log\n**/*.pcap\n**/*.generated.*",
   "summarySection": {
     "included": true,
     "collapsible": true,
@@ -25,7 +25,7 @@
   "confidenceScoreSection": {
     "included": true
   },
-  "instructions": "DAQIRI is a single C++/CUDA shared library (libdaqiri.so) for GPU-direct packet I/O over DPDK, ibverbs/RDMA, and sockets. The full reviewer context lives in .greptile/rules.md and the linked context files in .greptile/files.json, especially AGENTS.md, CONTRIBUTING.md, .claude/rules/docs-sync.md, scripts/check_pr.sh, scripts/publish_container.sh, .github/workflows/docs.yml, and any Blossom CI wrapper under .github/workflows/. Always read them before commenting. Prefer few high-signal comments over many nits; this is a low-level networking library where idiomatic-looking code is often deliberate.",
+  "instructions": "DAQIRI is a single C++/CUDA shared library (libdaqiri.so) for GPU-direct packet I/O over raw ibverbs, RoCE/RDMA, and sockets. The full reviewer context lives in .greptile/rules.md and the linked context files in .greptile/files.json, especially AGENTS.md, CONTRIBUTING.md, .claude/rules/docs-sync.md, scripts/check_pr.sh, scripts/publish_container.sh, .github/workflows/docs.yml, and any Blossom CI wrapper under .github/workflows/. Always read them before commenting. Prefer few high-signal comments over many nits; this is a low-level networking library where idiomatic-looking code is often deliberate.",
   "rules": [
     {
       "id": "dco-signoff",
@@ -57,7 +57,7 @@
     },
     {
       "id": "daqiri-engine-socket-rdma",
-      "rule": "DAQIRI_ENGINE accepts only the optional user-facing values `dpdk` and `ibverbs`; Linux UDP/TCP sockets are always built. Selecting `ibverbs` builds both the internal `rdma` engine used by socket `roce://` endpoints and the pure-DevX `ibverbs` raw engine. If DAQIRI_ENGINE handling changes, confirm the socket engine remains unconditional, its rdma link remains conditional, and DAQIRI_ENGINE_<NAME>=1 definitions are emitted for every built engine.",
+      "rule": "DAQIRI_ENGINE accepts `ibverbs` as its optional engine value; Linux UDP/TCP sockets are always built. Selecting `ibverbs` builds both the internal `rdma` engine used by socket `roce://` endpoints and the pure-DevX `ibverbs` raw engine. If DAQIRI_ENGINE handling changes, confirm the socket engine remains unconditional, its rdma link remains conditional, and DAQIRI_ENGINE_<NAME>=1 definitions are emitted for every built engine.",
       "scope": ["src/CMakeLists.txt", "CMakeLists.txt", "src/engines/**"],
       "severity": "high"
     },

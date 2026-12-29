@@ -23,7 +23,7 @@ are shown as ± when at least 0.1 Gbps.
 | GPU software | NVIDIA driver 580.00; CUDA 13.0 |
 | Power mode | 120W; CPU and GPU performance settings maximized |
 | CPU placement | Cores 8-13 isolated; cores 0-7 reserved for the OS and interrupts |
-| DAQIRI build | Release; DPDK and ibverbs engines enabled |
+| DAQIRI build | Release; ibverbs and socket support |
 
 Raw Ethernet uses GPUDirect into the discrete GPU. RoCE, TCP, and UDP use
 separate client and server network namespaces to force traffic across the cable.
@@ -43,7 +43,6 @@ and latency tests.
 | Stream / engine | Message size | Receive setup | App <span class="unit">Gbps</span> |
 | --------------- | -----------: | ------------- | -------------------------------: |
 | Raw Ethernet / ibverbs | 8000 B | 1 queue | **198.4** |
-| Raw Ethernet / DPDK | 4096 B | 1 queue | **194.4** |
 | Socket / RoCE | 1 MiB | 1 queue | **194.0** |
 | Socket / TCP | 1 MiB | 3 RX workers | **49.1 ±2.7** |
 | Socket / UDP (paced) | 8000 B | 3 RX workers; 6 Gbps cap/worker | **16.0** |
@@ -177,8 +176,6 @@ for workload in fft gemm; do
   WORKLOAD="$workload" FFT_LEN=1024 GEMM_DIM=1024 \
     "$bench" --platform igx-thor --payload-size 8000 ibverbs sweep
 done
-# DPDK headline result.
-"$bench" --platform igx-thor --payload-size 4096 dpdk sweep
 "$bench" --platform igx-thor ibverbs latency
 
 # RoCE, TCP, and UDP (separate client/server namespaces).

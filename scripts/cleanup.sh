@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # Remove DAQIRI artifacts (CMake install and/or container image) while leaving
-# every build prerequisite (DPDK, DOCA libraries, CUDA, hugepages, NIC drivers,
+# every build prerequisite (DOCA libraries, CUDA, hugepages, NIC drivers,
 # kernel modules, apt state) untouched. Mirrors the conventions of
 # scripts/build-container.sh: env-var configuration with sensible defaults.
 
@@ -47,7 +47,7 @@ Environment variables (with current defaults):
   IMAGE_TAG=${IMAGE_TAG}
   BUILD_DIR=${BUILD_DIR}
 
-Removes DAQIRI artifacts only. Build prerequisites (DPDK, DOCA libraries,
+Removes DAQIRI artifacts only. Build prerequisites (DOCA libraries,
 CUDA, hugepages, NIC drivers) are preserved.
 
 Exit codes:

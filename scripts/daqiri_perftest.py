@@ -130,8 +130,8 @@ def parse_args(argv: list[str] | None = None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("test", choices=("bw", "lat"))
     parser.add_argument("--transport", choices=("raw", "roce", "tcp", "udp"), required=True)
-    parser.add_argument("--engine", choices=("ibverbs", "dpdk"))
-    parser.add_argument("--topology", choices=("hw-loopback", "sw-loopback", "same-host", "two-host"),
+    parser.add_argument("--engine", choices=("ibverbs",))
+    parser.add_argument("--topology", choices=("hw-loopback", "same-host", "two-host"),
                         required=True)
     parser.add_argument("--role", choices=("local", "server", "client"), default="local")
     parser.add_argument("--interface", help="local netdev or PCI BDF for a paired or HW loopback test")
@@ -837,8 +837,6 @@ def print_report(report):
 
 
 def path_label(args, counters, measurements, local_route) -> str:
-    if args.topology == "sw-loopback":
-        return "DAQIRI software loopback"
     valid = [row["phy_packet_delta"] for row in counters]
     if args.topology == "hw-loopback":
         return ("NIC hardware loopback (PHY counters flat)" if valid and

@@ -378,7 +378,7 @@ def summarize(text, *, rx_source_packets=False):
         worker_data = sum(r["data_packets"] for r in worker_rows)
 
     reordered = reorder_snapshots or re.search(
-        r"\b(?:Hardware reorder|Reorder plan|DPDK reorder|Reorder '[^']+' stream set)\b", text, re.I)
+        r"\b(?:Hardware reorder|Reorder plan|Reorder '[^']+' stream set)\b", text, re.I)
     unscoped_rx = any(r["direction"] == "RX" and r["interface"] is None for r in app_rows)
     rx_unit = "source_packets" if rx_source_packets and not reordered and not unscoped_rx else "unknown"
     tx = totals["TX"]

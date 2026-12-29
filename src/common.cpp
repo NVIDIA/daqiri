@@ -34,11 +34,6 @@
 #include <daqiri/daqiri.h>
 #include <daqiri/logging.hpp>
 #include <daqiri/pcie_abi.h>
-#if DAQIRI_ENGINE_DPDK
-#include <rte_mbuf.h>
-#include <rte_memcpy.h>
-#include <rte_ethdev.h>
-#endif
 
 #define ASSERT_DAQIRI_ENGINE_INITIALIZED() \
   assert(g_daqiri_engine != nullptr && "DAQIRI Engine is not initialized")
@@ -500,8 +495,7 @@ bool validate_pcie_config(const NetworkConfig& config) {
       DAQIRI_LOG_ERROR("PCIe interface '{}' requires an RX or TX queue", intf.name_);
       valid = false;
     }
-    if (intf.rx_.flow_isolation_ || intf.rx_.hardware_timestamps_ ||
-        intf.rx_.dynamic_flow_capacity_ != 0 || !intf.rx_.flows_.empty() ||
+    if (intf.rx_.flow_isolation_ || intf.rx_.hardware_timestamps_ || !intf.rx_.flows_.empty() ||
         !intf.rx_.flex_items_.empty() || !intf.rx_.reorder_configs_.empty()) {
       DAQIRI_LOG_ERROR(
           "PCIe interface '{}' does not support RX flows, flow isolation, "
@@ -1071,20 +1065,6 @@ static Status daqiri_init_impl(NetworkConfig& config, const MemoryRegionBindings
     }
   }
 
-  if (config.common_.engine_type == EngineType::DPDK) {
-    for (const auto& [name, binding] : bindings) {
-      (void)binding;
-      const auto mr = config.mrs_.find(name);
-      if (mr != config.mrs_.end() && mr->second.kind_ == MemoryKind::HUGE) {
-        DAQIRI_LOG_ERROR(
-            "DPDK cannot safely retain caller-owned hugepage mapping '{}' across EAL cleanup; "
-            "use kind=host, kind=host_pinned, or an ibverbs/RDMA engine",
-            name);
-        return Status::NOT_SUPPORTED;
-      }
-    }
-  }
-
   EngineFactory::set_stream_type(config.common_.stream_type);
   EngineFactory::set_engine_type(config.common_.engine_type);
 
@@ -1248,22 +1228,6 @@ Status get_memory_region_requirements(const NetworkConfig& config,
     return Status::NOT_SUPPORTED;
   }
 
-  std::unordered_map<std::string, size_t> queue_mr_batches;
-  const auto record_queue = [&queue_mr_batches](const CommonQueueConfig& queue) {
-    const size_t batch = static_cast<size_t>(std::max(0, queue.batch_size_));
-    for (const auto& name : queue.mrs_) {
-      queue_mr_batches[name] = std::max(queue_mr_batches[name], batch);
-    }
-  };
-  for (const auto& intf : config.ifs_) {
-    for (const auto& queue : intf.rx_.queues_) {
-      record_queue(queue.common_);
-    }
-    for (const auto& queue : intf.tx_.queues_) {
-      record_queue(queue.common_);
-    }
-  }
-
   constexpr size_t gpu_page_size = 1UL << 16;
   for (const auto& [name, mr] : config.mrs_) {
     MemoryRegionRequirement req;
@@ -1274,20 +1238,6 @@ Status get_memory_region_requirements(const NetworkConfig& config,
     }
     req.num_bufs = mr.num_bufs_;
     switch (engine) {
-      case EngineType::DPDK:
-#if DAQIRI_ENGINE_DPDK
-        req.slot_size = mr.buf_size_ + RTE_PKTMBUF_HEADROOM;
-#else
-        return Status::NOT_SUPPORTED;
-#endif
-        if (const auto batch = queue_mr_batches.find(name); batch != queue_mr_batches.end()) {
-          constexpr size_t ring_size = 8192;
-          const auto sizing = dpdk_memory_region_sizing(ring_size, batch->second);
-          if (req.num_bufs < sizing.floor) {
-            req.num_bufs = sizing.target;
-          }
-        }
-        break;
       case EngineType::IBVERBS:
         req.slot_size = ceil_power_of_two(mr.buf_size_);
         break;
@@ -1300,9 +1250,7 @@ Status get_memory_region_requirements(const NetworkConfig& config,
                          static_cast<int>(engine));
         return Status::NOT_SUPPORTED;
     }
-    if (engine == EngineType::DPDK) {
-      req.alignment = gpu_page_size;
-    } else if (engine == EngineType::IBVERBS && mr.kind_ == MemoryKind::DEVICE) {
+    if (engine == EngineType::IBVERBS && mr.kind_ == MemoryKind::DEVICE) {
       req.alignment = 4096;
     } else {
       req.alignment = mr.kind_ == MemoryKind::DEVICE ? 256 : 128;

@@ -55,9 +55,6 @@ if(NOT IBVERBS_LIBRARIES OR NOT RDMACM_LIBRARIES)
 endif()
 
 
-# The rdma engine no longer depends on DPDK: its rings/pools are the
-# libdpdk-free daqiri::Ring / daqiri::ObjectPool.
-
 # ibverbs/rdmacm: PUBLIC (daqiri_rdma_engine.h includes <infiniband/verbs.h> and <rdma/rdma_cma.h>)
 target_include_directories(${ENGINE_TARGET} PUBLIC ${IBVERBS_INCLUDE_DIRS})
 target_link_directories(${ENGINE_TARGET} PUBLIC ${IBVERBS_LIBRARY_DIRS})

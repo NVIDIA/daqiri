@@ -80,7 +80,7 @@ def test_probe_helper_preserves_deficit_and_positive_counter_baseline(tmp_path):
 @pytest.mark.parametrize("marker", [
     "Reorder plan 'ordered' on q0: ppb=32 offset=42 out_bufs=4",
     "ibverbs HW reorder port 0 q0: packets=128 placements=128 completed_batches=4",
-    "Initialized 1 DPDK reorder queue state entries",
+    "Reorder plan: initialized 1 queue state entry",
     "",  # A truncated summary alone does not establish RX units.
 ])
 def test_native_aggregate_or_unknown_units_do_not_report_false_deficits(marker):

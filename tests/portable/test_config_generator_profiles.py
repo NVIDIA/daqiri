@@ -88,10 +88,9 @@ def raw_spec(**overrides) -> RawPairSpec:
     return RawPairSpec(**values)
 
 
-@pytest.mark.parametrize("engine", ["dpdk", "ibverbs"])
 @pytest.mark.parametrize("transform", ["none", "vlan", "vxlan", "gre", "nvgre"])
-def test_raw_transform_matrix(transform: str, engine: str) -> None:
-    document = generate_raw_pair(raw_spec(transform=transform, engine=engine))
+def test_raw_transform_matrix(transform: str) -> None:
+    document = generate_raw_pair(raw_spec(transform=transform))
     tx = document["daqiri"]["cfg"]["interfaces"][0]["tx"]
     if transform == "none":
         assert "flows" not in tx
@@ -102,9 +101,7 @@ def test_raw_transform_matrix(transform: str, engine: str) -> None:
         )
         rx = document["daqiri"]["cfg"]["interfaces"][1]["rx"]
         match = rx["flows"][0]["match"]
-        if engine == "dpdk":
-            assert match == {}
-        elif transform == "vlan":
+        if transform == "vlan":
             assert match == {"udp_src": 4096, "udp_dst": 4096}
         elif transform == "vxlan":
             assert match == {"udp_src": 49152, "udp_dst": 4789}
@@ -119,7 +116,7 @@ def test_raw_transform_matrix(transform: str, engine: str) -> None:
 def test_raw_multi_queue_matrix_routes_every_flow(tx_count: int, rx_count: int) -> None:
     document = generate_raw_pair(
         raw_spec(
-            engine="dpdk",
+            engine="ibverbs",
             memory_kind="host_pinned",
             tx_queue_cores=tuple(range(10, 10 + tx_count)),
             rx_queue_cores=tuple(range(20, 20 + rx_count)),
@@ -158,17 +155,10 @@ def test_raw_buffer_size_and_tx_source_offload_are_configurable() -> None:
 
 
 def test_raw_batch_size_defaults_follow_backend_and_preserve_explicit_values() -> None:
-    dpdk = generate_raw_pair(raw_spec(engine="dpdk", eth_src_addr=None))
     ibverbs = generate_raw_pair(raw_spec(engine="ibverbs"))
     engine_default = generate_raw_pair(raw_spec(engine=None))
     explicit = generate_raw_pair(raw_spec(engine="ibverbs", batch_size=2048))
 
-    assert (
-        dpdk["daqiri"]["cfg"]["interfaces"][0]["tx"]["queues"][0]["batch_size"]
-        == 10240
-    )
-    assert dpdk["daqiri"]["cfg"]["interfaces"][1]["rx"]["queues"][0]["batch_size"] == 10240
-    assert dpdk["bench_tx"][0]["batch_size"] == 10240
     assert (
         ibverbs["daqiri"]["cfg"]["interfaces"][0]["tx"]["queues"][0]["batch_size"]
         == 1024
@@ -183,7 +173,7 @@ def test_raw_batch_size_defaults_follow_backend_and_preserve_explicit_values() -
 def test_raw_ibverbs_benchmark_requires_source_address(engine: str | None) -> None:
     with pytest.raises(
         ConfigError,
-        match="eth_src_addr is required for ibverbs or engine-default benchmark profiles",
+        match="eth_src_addr is required for raw benchmark profiles",
     ):
         raw_spec(engine=engine, eth_src_addr=None)
 
@@ -205,12 +195,10 @@ def test_raw_ibverbs_benchmark_emits_source_address_for_each_tx_queue() -> None:
         raw_spec(eth_src_addr="invalid")
 
 
-def test_raw_dpdk_source_address_is_optional_and_daqiri_only_needs_no_source() -> None:
-    dpdk = generate_raw_pair(raw_spec(engine="dpdk", eth_src_addr=None))
+def test_daqiri_only_needs_no_source() -> None:
     production = generate_raw_pair(
         raw_spec(engine="ibverbs", include_benchmark=False, eth_src_addr=None)
     )
-    assert "eth_src_addr" not in dpdk["bench_tx"][0]
     assert "bench_tx" not in production
 
 
@@ -221,7 +209,7 @@ def test_invalid_profile_inputs_fail_before_rendering() -> None:
         )
     with pytest.raises(ConfigError, match="one tx_worker_core"):
         raw_spec(tx_queue_cores=(4, 5), tx_worker_cores=(6,))
-    with pytest.raises(ConfigError, match="explicit dpdk or ibverbs"):
+    with pytest.raises(ConfigError, match="explicit ibverbs"):
         raw_spec(transform="vlan", engine=None)
     with pytest.raises(ConfigError, match="header_size must be at least 42"):
         raw_spec(header_size=41)
@@ -235,10 +223,6 @@ def test_invalid_profile_inputs_fail_before_rendering() -> None:
         raw_spec(buffer_size=8000)
     with pytest.raises(ConfigError, match="at least batch_size"):
         raw_spec(engine="ibverbs", batch_size=2, num_bufs=1)
-    with pytest.raises(ConfigError, match="at least twice batch_size"):
-        raw_spec(engine="dpdk", batch_size=2, num_bufs=3)
-    with pytest.raises(ConfigError, match="at least twice batch_size"):
-        raw_spec(engine=None, batch_size=None, num_bufs=2047)
     with pytest.raises(ConfigError, match="rx_batch_size must not exceed num_bufs"):
         spec = socket_spec("udp")
         spec.__class__(**{**spec.__dict__, "num_bufs": 16, "rx_batch_size": 32})
@@ -294,7 +278,7 @@ def test_production_profiles_do_not_require_benchmark_worker_cores() -> None:
     assert all(not any(key.startswith("socket_bench") for key in doc) for doc in socket.values())
 
 
-@pytest.mark.parametrize("engine", ["dpdk", "ibverbs"])
+@pytest.mark.parametrize("engine", [None, "ibverbs"])
 @pytest.mark.parametrize("include_benchmark", [True, False])
 def test_multiple_raw_pairs_references_and_determinism(engine, include_benchmark):
     specs = [
@@ -340,7 +324,7 @@ def test_multiple_raw_pairs_references_and_determinism(engine, include_benchmark
 @pytest.mark.parametrize("overrides,error", [
     ({}, "duplicate interface"),
     ({"master_core": 9}, "master_core must be shared"),
-    ({"engine": "dpdk"}, "engine must be shared"),
+    ({"engine": None}, "engine must be shared"),
     ({"include_benchmark": False}, "include_benchmark must be shared"),
     ({"tx_address": " "}, "non-empty string"),
 ])

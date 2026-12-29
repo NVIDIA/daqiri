@@ -132,7 +132,7 @@ void set_bits_be(uint8_t* data, uint32_t bit_offset, uint8_t bit_width, uint32_t
   }
 }
 
-// Inverse of set_bits_be; mirrors extract_bits_be_host in the DPDK engine.
+// Inverse of set_bits_be.
 uint32_t get_bits_be(const uint8_t* data, uint32_t bit_offset, uint8_t bit_width) {
   uint32_t value = 0;
   for (uint8_t i = 0; i < bit_width; ++i) {

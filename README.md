@@ -24,6 +24,13 @@ of the completion protocol. See
 <tr><td align="center">🚀</td><td><strong>Getting Started:</strong> <a href="https://nvidia.github.io/daqiri/getting-started/">nvidia.github.io/daqiri/getting-started</a></td></tr>
 </table>
 
+> **Breaking change for DPDK users**
+>
+> DAQIRI has removed the DPDK engine. Migrate raw Ethernet configurations to
+> `engine: "ibverbs"` and build with `DAQIRI_ENGINE=ibverbs`. If your application
+> uses header-data split, update RX buffer release before switching engines.
+> See the [DPDK migration guide](docs/tutorials/migrate-from-dpdk.md).
+
 ## Table of Contents
 
 - [Features](#features)

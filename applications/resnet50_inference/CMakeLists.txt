@@ -108,7 +108,6 @@ set_target_properties(daqiri_resnet50_inference PROPERTIES
 
 set(DAQIRI_RESNET_CONFIGS
   configs/resnet50_wire_loopback.yaml
-  configs/resnet50_sw_loopback.yaml
   configs/resnet50_bench_spark.yaml
   configs/resnet50_tx_spark_xhost.yaml
   configs/resnet50_rx_spark_xhost.yaml)

@@ -2,7 +2,7 @@
   "files": [
     {
       "path": "AGENTS.md",
-      "description": "Authoritative developer onboarding for DAQIRI: build commands, the benchmarks-as-tests model, the Engine/BurstParams architecture, the DPDK build dependency, the CMake socket->rdma rule, current public-API limitations, and the doc-sync drift hotspots. Read this first."
+      "description": "Authoritative developer onboarding for DAQIRI: build commands, the benchmarks-as-tests model, the Engine/BurstParams architecture, the RDMA build dependencies, the CMake socket->rdma rule, current public-API limitations, and the doc-sync drift hotspots. Read this first."
     },
     {
       "path": "CONTRIBUTING.md",

@@ -379,10 +379,8 @@ DAQIRI requires an [**NVIDIA SmartNIC**](https://www.nvidia.com/en-us/networking
 
     ??? info "What about dma-buf?"
 
-        DAQIRI supports GPUDirect setups based on either `nvidia-peermem` or dma-buf.
-        The right interface depends on your kernel, NVIDIA driver, NIC driver, and
-        deployment environment. The container build uses a dmabuf-patched DPDK path,
-        while some host builds and driver stacks still use `nvidia-peermem`.
+        The raw ibverbs engine registers device memory through DMA-BUF.
+        Check support in the host kernel, NVIDIA driver, and NIC driver.
 
     ---
 
@@ -1488,7 +1486,7 @@ DAQIRI requires an [**NVIDIA SmartNIC**](https://www.nvidia.com/en-us/networking
         - **Same physical port** (e.g. `mlx5_0` ↔ `mlx5_2`, both p0) → TX/RX loop **on-chip** through the eswitch. Traffic never reaches the cable. Physical-link packet counters stay flat while the vport counters (`tx_good_packets` / `rx_good_packets`) run at line rate. This is a software-path test.
         - **Different physical ports** (e.g. `mlx5_0` p0 ↔ `mlx5_3` p1 `0002:01:00.1`, or `mlx5_0` ↔ `mlx5_1`) → TX/RX loop **over the wire**; physical-link packet counters rise to match the TX/RX counts. This is an over-the-wire test.
 
-        Confirm which case you got from the physical-link packet counters: near zero for on-chip, matching the TX/RX packet counts for over-the-wire. These counters count packets that reached the SerDes/QSFP side of the NIC rather than packets switched internally by the eswitch. The [daqiri bench](../benchmarks/raw_benchmarking.md)'s DPDK "Extended Stats" output reports them as `tx_phy_packets` / `rx_phy_packets`; `ethtool -S` and `mlnx_perf` report the same wire counters as `tx_packets_phy` / `rx_packets_phy`.
+        Confirm which case you got from the physical-link packet counters: near zero for on-chip, matching the TX/RX packet counts for over-the-wire. These counters count packets that reached the SerDes/QSFP side of the NIC rather than packets switched internally by the eswitch. Use `ethtool -S` or `mlnx_perf` to read `tx_packets_phy` and `rx_packets_phy`.
 
     `ethtool -m` reports identical `Connector: 0x23 No separable connector` on all 4 PFs and is **not** useful for distinguishing them. Use `phys_port_name` above (the cable-yank carrier test confirms a cable is present but does **not** distinguish ports).
 
@@ -1568,7 +1566,7 @@ DAQIRI requires an [**NVIDIA SmartNIC**](https://www.nvidia.com/en-us/networking
 
     ### Enable GPUDirect
 
-    **No GPUDirect kernel-module setup is required on GB10.** Set `kind: "host_pinned"` in the YAML and you're done. There is no system-side step to perform. Buffers are allocated by DAQIRI via `cudaHostAlloc` (so they are CUDA-addressable) and registered with DPDK via `rte_extmem_register`. With `kind: "host_pinned"`, raw ibverbs reached **205.8 Gbps combined wire throughput** with 8192 B frames in the [bidirectional DGX Spark loopback test](../benchmarks/performance-dgx-spark.md#bidirectional-throughput).
+    **No GPUDirect kernel-module setup is required on GB10.** Set `kind: "host_pinned"` in the YAML and you're done. There is no system-side step to perform. Buffers are allocated by DAQIRI via `cudaHostAlloc` (so they are CUDA-addressable) and registered with the NIC by the ibverbs engine. With `kind: "host_pinned"`, raw ibverbs reached **205.8 Gbps combined wire throughput** with 8192 B frames in the [bidirectional DGX Spark loopback test](../benchmarks/performance-dgx-spark.md#bidirectional-throughput).
 
     `kind: "huge"` is an alternative at the same rate when a hugetlb pool is configured;
     initialization fails if the requested hugepages are unavailable. `kind: "device"` does
@@ -1588,7 +1586,7 @@ DAQIRI requires an [**NVIDIA SmartNIC**](https://www.nvidia.com/en-us/networking
         cuDeviceGetAttribute(CU_DEVICE_ATTRIBUTE_INTEGRATED, 0)                → SUCCESS, flag=1
         ```
 
-        DAQIRI's CUDA-DMA-BUF code path is therefore unreachable on Spark; `dpdk_patches/dmabuf.patch` still ships and is mandatory for the build, but the daqiri-side dma-buf branch never fires. The `host_pinned` path above sidesteps both interfaces entirely.
+        The `host_pinned` path uses CUDA-addressable system memory on GB10.
 
     ---
 
@@ -1659,7 +1657,7 @@ DAQIRI requires an [**NVIDIA SmartNIC**](https://www.nvidia.com/en-us/networking
 
     ### Step 4: Enable Huge pages (grub drop-in pattern)
 
-    Spark composes its `GRUB_CMDLINE_LINUX` from drop-ins under `/etc/default/grub.d/`. Edit a new file rather than `/etc/default/grub` directly so Spark platform updates don't fight your changes. The generated Spark DPDK profile needs ~4 GiB of hugepages (kind: HUGE dummy queues + DPDK per-pool overhead); 4 × 1 GiB pages is enough:
+    Spark composes its `GRUB_CMDLINE_LINUX` from drop-ins under `/etc/default/grub.d/`. Edit a new file rather than `/etc/default/grub` directly so Spark platform updates don't fight your changes. Size the reservation for your configured `kind: huge` regions. This example reserves four 1 GiB pages:
 
     ```bash
     cat << 'EOF' | sudo tee /etc/default/grub.d/daqiri-tuning.cfg
@@ -1771,7 +1769,6 @@ YAML settings:
 | Feature | DAQIRI configuration | System requirement |
 |---|---|---|
 | Scheduled transmission, raw engines or RDMA SEND | `tx.accurate_send: true` and `set_packet_tx_time()` | Hardware timestamp scheduler, real-time NIC clock, and PTP synchronization with `CLOCK_REALTIME` |
-| DPDK packet pacing | Per-queue `pacing_mbps` greater than zero | `SEND_ON_TIMESTAMP` offload; uses the hardware timestamp scheduler |
 | ibverbs packet pacing | Per-queue `pacing_mbps` greater than zero | `RAW_PACKET` QP packet-pacing support and an accepted hardware rate limit; operates independently of timestamp scheduling |
 | Hardware RX timestamps in real-time format | `rx.hardware_timestamps: true` | `REAL_TIME_CLOCK_ENABLE=1` on the receiving adapter and PTP synchronization with `CLOCK_REALTIME` |
 
@@ -1823,14 +1820,10 @@ The raw ibverbs engine disables CQE compression for these queues so each packet
 has its own timestamp. If real-time CQ timestamps are unavailable, it warns and
 uses the device-clock format, converting ticks to nanoseconds internally.
 `REAL_TIME_CLOCK_ENABLE=1` selects real-time encoding; hardware timestamp
-generation itself can also operate in free-running device-clock mode. See the
-[mlx5 RX timestamp guide](https://doc.dpdk.org/guides/nics/mlx5.html#rx-timestamp).
+generation itself can also operate in free-running device-clock mode.
 
 For raw ibverbs accurate sending, check the initialization log for
 `wait_on_time` support, `real_time_clock=yes`, and `set_packet_tx_time ENABLED`.
-For DPDK, the driver must advertise `SEND_ON_TIMESTAMP`: DAQIRI rejects accurate
-send initialization without it, while pacing alone warns and falls back to line
-rate. See the [mlx5 TX scheduling guide](https://doc.dpdk.org/guides/nics/mlx5.html#tx-scheduling).
 Ibverbs rate-limit pacing does not require PTP or real-time timestamp mode;
 initialization fails if the NIC cannot apply the requested rate.
 

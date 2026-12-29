@@ -188,7 +188,7 @@ def test_raw_ibverbs_cli_requires_source_and_defaults_batch_size() -> None:
     without_source = subprocess.run(argv, capture_output=True, text=True)
     assert without_source.returncode != 0
     assert (
-        "eth_src_addr is required for ibverbs or engine-default benchmark profiles"
+        "eth_src_addr is required for raw benchmark profiles"
         in without_source.stderr
     )
 

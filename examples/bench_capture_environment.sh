@@ -89,10 +89,9 @@ run_section "free-h"          free -h
 run_section "lspci-mellanox"  bash -c "lspci -vvv -d 15b3: 2>/dev/null"
 run_section "lspci-nvidia"    bash -c "lspci -vvv -d 10de: 2>/dev/null"
 
-# --- NIC: OFED / firmware / DPDK binding ---
+# --- NIC: OFED / firmware ---
 run_section "ofed-info"       ofed_info -s
 run_section "mlxfwmanager"    mlxfwmanager --query
-run_section "dpdk-devbind"    dpdk-devbind.py --status
 # Per-iface ethtool — iterate over the daqiri-tx/rx names if present, else all mlx5.
 for iface in daqiri-tx daqiri-rx $(ls /sys/class/net 2>/dev/null | grep -E '^(enP|enp|eth)' || true); do
   [[ -d "/sys/class/net/$iface" ]] || continue

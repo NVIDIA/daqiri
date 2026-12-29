@@ -23,12 +23,12 @@
             <div class="gs-step-num">2</div>
             <div class="gs-step-body">
               <h4>Build from Source</h4>
-              <p>Select optional engines with <code>DAQIRI_ENGINE</code>. Valid values: <code>dpdk</code>, <code>ibverbs</code>. Linux sockets are always built in.</p>
+              <p>Select optional engines with <code>DAQIRI_ENGINE</code>. Use <code>ibverbs</code> for raw Ethernet and RoCE. Linux sockets are always built in.</p>
               <pre><span class="cm"># Configure, build, install</span>
 cmake -S . -B build \
   -DBUILD_SHARED_LIBS=ON \
   -DDAQIRI_BUILD_PYTHON=OFF \
-  -DDAQIRI_ENGINE=<span class="str">"dpdk ibverbs"</span>
+  -DDAQIRI_ENGINE=<span class="str">"ibverbs"</span>
 cmake --build build -j
 cmake --install build --prefix /opt/daqiri</pre>
             </div>
@@ -37,9 +37,9 @@ cmake --install build --prefix /opt/daqiri</pre>
             <div class="gs-step-num">3</div>
             <div class="gs-step-body">
               <h4>Or Build the Container</h4>
-              <p>The Dockerfile builds DPDK from source with dmabuf patches, so no peermem is needed inside the container. Set <code>BASE_IMAGE=torch</code> to build on top of NGC PyTorch for Torch / TensorRT inference workflows.</p>
-              <pre>BASE_TARGET=dpdk \
-  DAQIRI_ENGINE=<span class="str">"dpdk ibverbs"</span> \
+              <p>The Dockerfile includes the CUDA and RDMA user-space dependencies. Set <code>BASE_IMAGE=torch</code> to build on top of NGC PyTorch for Torch / TensorRT inference workflows.</p>
+              <pre>BASE_TARGET=rdma \
+  DAQIRI_ENGINE=<span class="str">"ibverbs"</span> \
   scripts/build-container.sh</pre>
             </div>
           </div>
