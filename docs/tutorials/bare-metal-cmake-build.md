@@ -447,23 +447,23 @@ ldd /opt/daqiri/lib/libdaqiri.so | head
 
 ### 5.3 Smoke test
 
-Verify the build with the standard two-port TX/RX loopback. This requires a NIC with two ports connected to each other by a physical SFP cable, and that you replace the `<angle-bracket>` placeholders in the YAML (PCIe BDFs, CPU cores, destination MAC) for your system. The walkthrough for those edits lives in [Raw Ethernet Benchmarking → Update the loopback configuration](../benchmarks/raw_benchmarking.md#update-the-loopback-configuration); do that first, then run:
+Verify the raw Ethernet path with [perftest](../benchmarks/perftest.md).
+Use the netdevs at the two ends of a physical loopback cable. This example
+selects ibverbs. For DPDK, select `--engine dpdk` and prepare hugepages and
+hardware steering as described in the [raw Ethernet guide](../benchmarks/raw_benchmarking.md).
 
 ```bash
-sudo ./build/examples/daqiri_bench_raw_gpudirect \
-    ./build/examples/daqiri_bench_raw_tx_rx.yaml \
-    --seconds 5
+cmake --build build --target daqiri_perftest_worker daqiri_config_validate -j
+sudo ./build/daqiri_perftest bw --transport raw --engine ibverbs \
+  --topology same-host --client-interface eth1 --server-interface eth2 \
+  --packet-size 1518
 ```
 
-A successful run prints a stream of `[INFO]` lines followed by an RX/TX rate summary with non-zero packet counts on both sides. If the program aborts immediately with `EAL: No free hugepages reported`, see [Step 6: Troubleshooting](#step-6-troubleshooting) below.
-
-!!! tip "DGX Spark"
-
-    On DGX Spark, use [`daqiri_bench_raw_tx_rx.yaml`](https://github.com/nvidia/daqiri/blob/main/examples/daqiri_bench_raw_tx_rx.yaml) to understand the complete TX/RX configuration. Adapt the NIC addresses, use host-pinned memory, select the Spark cores, and set the destination MAC to the RX port. [Generate a raw-Ethernet pair](../config-generation.md#generate-a-raw-ethernet-pair) can apply those parameters for you.
-
-!!! note "No NIC available?"
-
-    If you don't have a NIC at all and just want to verify the binary starts cleanly, you can substitute [`daqiri_bench_raw_sw_loopback.yaml`](https://github.com/NVIDIA/daqiri/blob/main/examples/daqiri_bench_raw_sw_loopback.yaml). It runs an in-process TX/RX through DPDK's software loopback with no hardware required. It is **not** representative of production performance and should not replace the real loopback above for build acceptance.
+Append `--dry-run` to validate the selected interfaces and generated
+configuration before sending traffic. A successful run reports nonzero TX
+and RX counts. For a local build smoke test, use
+[TCP loopback](../getting-started.md#run-a-benchmark) or
+[DPDK software loopback](../benchmarks/raw_benchmarking.md#run-the-loopback-test).
 
 ## Step 6: Troubleshooting
 
@@ -548,7 +548,7 @@ The build recipe above is the same on every supported host. The notes below cove
     - GB10 is **compute capability 12.1** (`sm_121`). DAQIRI's default arch list adds `121` automatically when configuring with **CUDA Toolkit 13.0 or newer**; on those toolkits no override is needed. On older toolkits, GB10 is not supported.
     - DGX Spark uses **NVLink-C2C unified memory** and has no separate GPU BAR1, so generate data buffers with `--memory-kind host_pinned` rather than `device`.
     - `nvidia-peermem` is not used; GPUDirect goes through the dma-buf path enabled by the DPDK patches in [Step 3](#step-3-build-dpdk-with-daqiri-patches).
-    - For a runnable end-to-end test after the build completes, start with [`daqiri_bench_raw_tx_rx.yaml`](https://github.com/nvidia/daqiri/blob/main/examples/daqiri_bench_raw_tx_rx.yaml) or [`daqiri_bench_rdma_tx_rx.yaml`](https://github.com/nvidia/daqiri/blob/main/examples/daqiri_bench_rdma_tx_rx.yaml), then follow the [DGX Spark profile callout](../benchmarks/raw_benchmarking.md#update-the-loopback-configuration) to adapt or generate a concrete pair from the discovered system parameters.
+    - Use [perftest on a cabled pair](#53-smoke-test) or the [cross-host Spark setup](../benchmarks/raw_benchmarking.md#cross-host-two-dgx-spark-loopback) to verify the data path.
 
 === "IGX Orin + dGPU"
 

@@ -5,37 +5,25 @@ hide:
 
 # Socket and RDMA Benchmarking
 
-Use this page when the peer transport is TCP, UDP, or RoCE/RDMA. These benchmarks use the Linux networking stack for TCP/UDP and RDMA verbs for RoCE, so the same client/server namespace shape is useful for proving that traffic leaves the host through the expected NIC path.
-
-For **two-host Spark cross-cable** tests (not netns), RoCE/RDMA needs kernel reachability to the peer. Set up the host routes on both machines as shown in [System Configuration → Cross-host variant](../tutorials/system_configuration.md#cross-host-variant-two-sparks) before running `daqiri_bench_rdma` with the generated client and server configs. The setup script permits dynamic ARP or an optional static neighbor.
-
-Make sure to [build DAQIRI](../getting-started.md#build-the-daqiri-library) with the `ibverbs` engine first (for the RoCE/RDMA benchmark); Linux UDP/TCP sockets are always available.
+Use [DAQIRI perftest](perftest.md) for TCP, UDP, and RoCE bandwidth and
+latency. TCP and UDP use Linux sockets. RoCE uses RDMA verbs and requires
+the `ibverbs` engine. A two-host RoCE run also needs IP reachability between
+the endpoints. For DGX Spark, see the
+[cross-host network setup](../tutorials/system_configuration.md#cross-host-variant-two-sparks).
 
 ## Protocol choices
 
-| Transport | YAML selector | Benchmark executable | Typical reason to use it |
-|---|---|---|---|
-| TCP | `stream_type: "socket"` with `tcp://` endpoint URIs | `daqiri_bench_socket` | Baseline against normal Linux streams or test a TCP-speaking peer. |
-| UDP | `stream_type: "socket"` with `udp://` endpoint URIs | `daqiri_bench_socket` | Datagram baseline against Linux networking. UDP payloads must be at most `65507` bytes. |
-| RoCE/RDMA | `stream_type: "socket"` and `roce://` endpoint URIs | `daqiri_bench_rdma` | Compare DAQIRI RDMA verbs against tools such as `ib_send_bw` or `ib_write_bw`. |
+| Perftest transport | DAQIRI configuration | Data path |
+|---|---|---|
+| `--transport tcp` | `stream_type: "socket"` with `tcp://` endpoints | Linux byte stream |
+| `--transport udp` | `stream_type: "socket"` with `udp://` endpoints | Linux datagrams up to 65,507 payload bytes |
+| `--transport roce` | `stream_type: "socket"` with `roce://` endpoints | RDMA RC SEND |
 
 ## Build and launch a test shell
 
-Build the socket and RDMA benchmarks inside the DAQIRI container:
-
-```bash
-docker run --rm --privileged --network=host --gpus all --ipc=host \
-  --user "$(id -u):$(id -g)" \
-  -v /dev/hugepages:/dev/hugepages \
-  -v "$PWD:/work" \
-  -w /work daqiri:local \
-  bash -lc 'cmake -S . -B build-socket-rdma \
-    -DBUILD_SHARED_LIBS=ON \
-    -DDAQIRI_BUILD_PYTHON=OFF \
-    -DDAQIRI_ENGINE="dpdk ibverbs" &&
-    cmake --build build-socket-rdma \
-      --target daqiri_bench_socket daqiri_bench_rdma -j"$(nproc)"'
-```
+[Build perftest](perftest.md#build-perftest) on both peers. Select
+`-DDAQIRI_ENGINE=""` for TCP and UDP alone or `-DDAQIRI_ENGINE=ibverbs` to
+include RoCE. For loopback smoke tests, run directly on the build host.
 
 Run the benchmark setup commands as root. The easiest path is a privileged, host-networked DAQIRI container:
 
@@ -160,314 +148,75 @@ application and transport counters determine whether the data was delivered:
 
 ## Run the Linux socket benchmark
 
-The shipped configs run both endpoints on `127.0.0.1` and are useful for a smoke test:
+Use IPv4 loopback for a local smoke test. Run both bandwidth and latency
+for TCP and UDP:
 
 ```bash
-./build-socket-rdma/examples/daqiri_bench_socket \
-  examples/daqiri_bench_socket_udp_tx_rx.yaml \
-  --seconds 10 --mode both
-
-./build-socket-rdma/examples/daqiri_bench_socket \
-  examples/daqiri_bench_socket_tcp_tx_rx.yaml \
-  --seconds 10 --mode both
+for transport in tcp udp; do
+  daqiri_perftest bw --transport "$transport" --topology same-host \
+    --client-address 127.0.0.1 --server-address 127.0.0.1 --message-size 1024
+  daqiri_perftest lat --transport "$transport" --topology same-host \
+    --client-address 127.0.0.1 --server-address 127.0.0.1 --message-size 64
+done
 ```
 
 ### Receive backpressure and queue sizing
 
-DAQIRI bounds each TCP or UDP RX queue by the smallest `num_bufs` value among
-the memory regions referenced by that queue. The limit counts packets, not
-bursts. Each successful TCP `recv()` becomes one DAQIRI packet; each UDP
-datagram is one packet even when `recvmmsg()` coalesces several datagrams into
-one burst. A packet consumes capacity until the application calls
-`get_rx_burst()` to remove its containing burst from the internal queue. For
-example, this queue allows at most 64 received packets to wait inside DAQIRI:
+The smallest `num_bufs` in a receive queue's referenced memory regions bounds
+its application packet backlog. TCP stops reading when the queue fills, so
+backpressure reaches the sender. UDP stops draining the socket when the queue
+fills, so the kernel drops overflow datagrams once its receive buffer fills.
+Use `--rx-mr` to vary the queue's backing storage. Check TCP retransmissions
+and UDP receive buffer errors along with the application counts.
 
-```yaml
-memory_regions:
-- name: "TCP_RX"
-  kind: "host"
-  affinity: 0
-  num_bufs: 64
-  buf_size: 1052672
+### Run paired socket or RoCE tests in namespaces
 
-interfaces:
-- name: tcp_server
-  address: 10.250.0.2
-  socket_config:
-    mode: server
-    local_addr: "tcp://10.250.0.2:6001"
-  rx:
-    queues:
-    - name: "TCP_RX_Queue"
-      id: 0
-      cpu_core: 8
-      batch_size: 1
-      memory_regions: ["TCP_RX"]
-```
-
-When all slots are occupied, the receive thread stops consuming from the kernel
-socket. For TCP, the kernel receive window contracts and eventually slows or
-blocks the sender. This is normal TCP flow control: a sustained slow
-GPU/application consumer should reduce achieved throughput instead of causing
-DAQIRI's internal queue to grow until the process runs out of memory. An idle
-TCP connection waits for readable data without reserving a slot, so it does not
-prevent an active connection sharing the endpoint queue from receiving.
-
-UDP has no sender backpressure. When its DAQIRI queue is full, the receive thread
-stops calling `recvmmsg()`. The bounded kernel socket receive buffer then fills
-and the kernel drops excess datagrams. If only part of a configured UDP
-`batch_size` remains available, DAQIRI passes that smaller count to `recvmmsg()`;
-the internal packet backlog therefore never exceeds `num_bufs`.
-
-Choose `num_bufs` according to the amount of receive jitter to absorb:
-
-- Increase it to tolerate longer temporary compute stalls, at the cost of more
-  queued payload memory and later backpressure.
-- Decrease it to apply TCP backpressure or UDP kernel dropping sooner and reduce
-  the maximum internal backlog. A value of `1` permits one waiting packet.
-- Size from observed `recv()` chunks, not application message count. TCP is a
-  byte stream, so one application write is not guaranteed to equal one DAQIRI
-  burst.
-
-The bound covers packets waiting inside DAQIRI. It does not include bytes or
-datagrams still in the kernel socket receive buffer, or bursts already returned
-to and retained by the application. The application must continue to free every
-received burst after processing it. TCP `rx.queues[].batch_size` does not change
-this bound; the socket TCP path surfaces one packet per `recv()` chunk. UDP
-`rx.queues[].batch_size` controls coalescing only and does not multiply the
-`num_bufs` limit.
-
-For an on-wire namespace test, generate separate server and client YAML files
-with [`gen_daqiri_config.py socket-pair`](../config-generation.md#generate-udp-tcp-or-roce-roles).
-Check the endpoint URI scheme, namespace IPs, server port, `max_payload_size`,
-memory-region `buf_size`, and benchmark `message_size` in the generated files
-before running.
-
-For UDP, `rx.queues[].cpu_core` pins the DAQIRI socket I/O thread that drains
-`recvmmsg()`. The separate `socket_bench_*.cpu_core` pins the application worker
-that consumes the resulting bursts. Assign different CPUs when measuring the
-receive path without intentional time-sharing. `rx.queues[].batch_size` controls
-the maximum number of datagrams coalesced into one DAQIRI burst (up to 32).
-Set `socket_config.remote_addr` on a UDP server to identify its expected client;
-this lets the kernel reject other senders and permits receive batches larger than
-one datagram.
-For a cross-host scaling measurement, place each receive-I/O/worker pair within
-one performance cluster and record that placement with the result. The two-link
-UDP sweep uses one flow per link at two pairs, two flows per link at four pairs,
-and four flows per link at eight pairs. The eight-pair point consumes 16 pinned
-CPUs per host: eight receive-I/O threads and eight application workers.
-
-Applications can tune the underlying TCP/UDP socket after resolving a connection ID
-with `socket_connect_to_server()` or `socket_get_server_conn_id()`. Use
-`socket_setsockopt(conn_id, level, optname, optval, optlen)` with the integer
-constants from your system headers.
-
-Server-side UDP template:
-
-```yaml
-%YAML 1.2
----
-daqiri:
-  cfg:
-    version: 1
-    stream_type: "socket"
-    master_core: 3
-    debug: false
-    log_level: "info"
-    memory_regions:
-    - name: "DATA_SOCKET_SERVER"
-      kind: "host"
-      affinity: 0
-      num_bufs: 1024
-      buf_size: 65507
-    interfaces:
-    - name: udp_server
-      address: 10.250.0.2
-      socket_config:
-        mode: server
-        local_addr: "udp://10.250.0.2:5021"
-        remote_addr: "udp://10.250.0.1:5121"
-        max_payload_size: 65535
-      rx:
-        queues:
-        - name: "RX_Queue"
-          id: 0
-          cpu_core: 8
-          batch_size: 32
-          memory_regions: ["DATA_SOCKET_SERVER"]
-      tx:
-        queues:
-        - name: "TX_Queue"
-          id: 0
-          cpu_core: 7
-          batch_size: 1
-          memory_regions: ["DATA_SOCKET_SERVER"]
-
-socket_bench_server:
-  server: true
-  send: false
-  receive: true
-  cpu_core: 9
-  iterations: 1000000000
-  message_size: 65507
-  server_address: 10.250.0.2
-  client_address: 10.250.0.1
-  server_port: 5021
-```
-
-Client-side UDP template:
-
-```yaml
-%YAML 1.2
----
-daqiri:
-  cfg:
-    version: 1
-    stream_type: "socket"
-    master_core: 3
-    debug: false
-    log_level: "info"
-    memory_regions:
-    - name: "DATA_SOCKET_CLIENT"
-      kind: "host"
-      affinity: 0
-      num_bufs: 1024
-      buf_size: 65507
-    interfaces:
-    - name: udp_client
-      address: 10.250.0.1
-      socket_config:
-        mode: client
-        local_addr: "udp://10.250.0.1:5121"
-        remote_addr: "udp://10.250.0.2:5021"
-        max_payload_size: 65535
-      rx:
-        queues:
-        - name: "RX_Queue"
-          id: 0
-          cpu_core: 8
-          batch_size: 32
-          memory_regions: ["DATA_SOCKET_CLIENT"]
-      tx:
-        queues:
-        - name: "TX_Queue"
-          id: 0
-          cpu_core: 7
-          batch_size: 1
-          memory_regions: ["DATA_SOCKET_CLIENT"]
-
-socket_bench_client:
-  server: false
-  send: true
-  receive: false
-  cpu_core: 9
-  iterations: 1000000000
-  message_size: 65507
-  server_address: 10.250.0.2
-  client_address: 10.250.0.1
-  server_port: 5021
-```
-
-For TCP, change each endpoint URI scheme from `udp://` to `tcp://` in both files. For UDP, keep `message_size` at or below `65507`.
-
-Run the server and client in their namespaces:
+Use the namespace and address variables from the previous sections. Set
+`TRANSPORT` to `tcp`, `udp`, or `roce`. Start the server first and run
+the client with the same settings. Repeat with `lat` for latency.
 
 ```bash
-export LD_LIBRARY_PATH=/work/build-socket-rdma/src:${LD_LIBRARY_PATH:-}
-BIN=/work/build-socket-rdma/examples/daqiri_bench_socket
+BIN=$(command -v daqiri_perftest)
+TRANSPORT=tcp
+TEST=bw
+SIZE=1024
+args=("$TEST" --transport "$TRANSPORT" --topology same-host
+      --client-address "$CLIENT_IP" --server-address "$SERVER_IP"
+      --message-size "$SIZE")
 
-ip netns exec "$SERVER_NS" env LD_LIBRARY_PATH="$LD_LIBRARY_PATH" \
-  "$BIN" /tmp/socket-server.yaml --seconds 11 --mode server &
-
-sleep 1
-
-ip netns exec "$CLIENT_NS" env LD_LIBRARY_PATH="$LD_LIBRARY_PATH" \
-  "$BIN" /tmp/socket-client.yaml --seconds 10 --mode client
-
-wait
+ip netns exec "$SERVER_NS" "$BIN" "${args[@]}" --role server \
+  --interface "$SERVER_IF" --json /tmp/daqiri-server.json &
+server_pid=$!
+ip netns exec "$CLIENT_NS" "$BIN" "${args[@]}" --role client \
+  --interface "$CLIENT_IF" --json /tmp/daqiri-client.json
+wait "$server_pid"
 ```
 
-For a four-process run, create four server/client YAML pairs with unique server ports such as `5021`, `5022`, `5023`, and `5024`, and unique client local ports such as `5121`, `5122`, `5123`, and `5124`.
+For two machines, use `--topology two-host` and run each role directly on its
+host with its local interface. The default control endpoint is the server
+address on TCP port 18500. Use `--queues` for concurrent lanes and
+`--bidirectional` for simultaneous bandwidth in both directions.
 
 ## Run the RDMA RoCE benchmark
 
-Start from the canonical `examples/daqiri_bench_rdma_tx_rx.yaml` for a one-process
-smoke test, or generate independent roles for namespace/cross-host runs. The full
-canonical config can run both endpoints in one process:
+Set `TRANSPORT=roce` in the [paired example](#run-paired-socket-or-roce-tests-in-namespaces)
+and use RDMA-capable interfaces. Perftest defaults to direct TX and RX
+polling for latency. Use `--tx-poll`, `--rx-poll`, `--tx-depth`,
+`--rx-depth`, and `--batch-size` to control polling, outstanding work,
+and indirect bursts. See [perftest workload controls](perftest.md#control-the-workload)
+for defaults and buffer sizing.
 
-```bash
-./build-socket-rdma/examples/daqiri_bench_rdma \
-  examples/daqiri_bench_rdma_tx_rx.yaml \
-  --seconds 10 --mode both
-```
+Use `ib_send_bw` or `ib_send_lat` with equivalent message sizes, memory
+kinds, and CPU placement for a verbs comparison. Compare matching
+measurement intervals. In paired round-trip tests, double the
+half-round-trip values reported by `ib_send_lat` when comparing with the
+perftest RTT.
 
-`rdma_bench_server` and `rdma_bench_client` accept `cpu_core` plus optional
-`tx_depth`, `rx_depth`, and `batch_size` fields. `cpu_core` pins the benchmark application's
-server/client role thread, separately from the DAQIRI queue worker cores. The
-depth defaults follow the `ib_send_bw` shape:
-`tx_depth: 128`, `rx_depth: 512`. The benchmark preposts receive work before
-sending, refills receive work after completions, and keeps the transmit side
-bounded by `tx_depth`. For 4 KiB SEND-style stress tests, set the RX/TX
-memory-region `num_bufs` high enough for the chosen windows, for example at
-least `rx_depth` receive buffers and `tx_depth` transmit buffers per side.
-
-To use caller-driven RDMA polling, set `poll_mode: direct` on the interface's
-RX and/or TX queue and remove that queue's `cpu_core`, `batch_size`, and RX
-`timeout_us` fields. The role's `batch_size` defaults to one message per submission.
-Set it to 32 on the sending role with indirect TX to batch the SENDs. A receive-only
-role with direct RX and TX and `--workload none` polls and reposts up to 32 receives
-at a time. When both directions are direct, only the benchmark role thread services
-data-path work. Small SENDs from `huge` or `host_pinned` memory are inlined
-when they fit the QP's returned
-inline capacity (128 bytes requested); GPU messages use DMA.
-
-Use [`daqiri_bench_rdma_latency`](perftest.md#control-the-workload) for a paired
-direct RC SEND round trip with prepared buffers.
-
-RDMA applications can enable `tx.accurate_send: true` and call
-`set_packet_tx_time()` before submitting a SEND to schedule it on supported mlx5
-hardware. Both TX polling modes are supported. This requires a PTP-synchronized
-real-time NIC clock, RoCE QP real-time timestamp support, and matching wall-clock
-RX/TX CQs. The timestamp must be submitted ahead of its deadline and remain strictly
-less than four seconds from `CLOCK_REALTIME` at assignment and posting. RC backpressure or retries can delay
-the SEND beyond its scheduled time. The benchmark sends immediately unless the
-application explicitly assigns timestamps; enabling the option alone does not pace
-traffic. See [Accurate Send](../api-reference/configuration.md#accurate-send).
-
-For application round-trip latency, `tests/platform/rdma_latency.cpp` provides a
-hardware-only RC SEND ping-pong test. It preallocates registered handles, echoes
-from the receive buffer without copying, and validates server payloads after SEND
-completion. Build and invocation details are in `tests/platform/README.md`.
-Compare identical message sizes, memory kinds, CPU placement, and timing boundaries.
-`ib_send_lat` reports half of its measured round trip; double its reported value
-when comparing against this test's application RTT.
-
-For namespace testing, split the file by role just as in the Linux socket test:
-
-- The server YAML keeps the server memory regions, the server interface with `socket_config.mode: server`, and `rdma_bench_server`.
-- The client YAML keeps the client memory regions, the client interface with `socket_config.mode: client`, and `rdma_bench_client`.
-- Both files use `stream_type: "socket"` and `roce://` endpoint URIs.
-- The client DAQIRI interface uses its local `roce://` endpoint; `rdma_bench_client.server_address` and `server_port` choose the peer at the app layer.
-- `rdma_bench_client.client_address` should be the client namespace IP.
-
-Run the split RDMA test with the same namespace pair:
-
-```bash
-export LD_LIBRARY_PATH=/work/build-socket-rdma/src:${LD_LIBRARY_PATH:-}
-BIN=/work/build-socket-rdma/examples/daqiri_bench_rdma
-
-ip netns exec "$SERVER_NS" env LD_LIBRARY_PATH="$LD_LIBRARY_PATH" \
-  "$BIN" /tmp/rdma-server.yaml --seconds 11 --mode server &
-
-sleep 1
-
-ip netns exec "$CLIENT_NS" env LD_LIBRARY_PATH="$LD_LIBRARY_PATH" \
-  "$BIN" /tmp/rdma-client.yaml --seconds 10 --mode client
-
-wait
-```
-
-Use `ib_send_bw` or `ib_write_bw` in the same namespaces as a comparison baseline, and monitor `mlnx_perf` or `ethtool -S` on the same directional interfaces.
+For application code, see the [Linux socket example](https://github.com/NVIDIA/daqiri/blob/main/examples/socket_bench.cpp),
+[RDMA SEND example](https://github.com/NVIDIA/daqiri/blob/main/examples/rdma_bench.cpp),
+and [RDMA ping-pong example](https://github.com/NVIDIA/daqiri/blob/main/examples/rdma_latency_bench.cpp).
+See [Accurate Send](../api-reference/configuration.md#accurate-send) for
+scheduled RDMA SENDs in applications.
 
 ## Example Spark socket results
 
@@ -554,10 +303,10 @@ connections. It shares SEND/RECEIVE control messages with the regular RDMA API:
 4. The server SENDs an acknowledgment before releasing the exported target.
    Both roles consume their completions and return their buffers.
 
-Build the executable alongside the benchmarks:
+To run the separate API correctness example, build its target:
 
 ```bash
-cmake --build build-socket-rdma --target daqiri_example_rdma_read_write -j
+cmake --build build-perftest --target daqiri_example_rdma_read_write -j
 ```
 
 Copy `examples/daqiri_example_rdma_read_write.yaml` and replace the two IP
@@ -568,9 +317,9 @@ then the client on its host:
 
 ```bash
 # Server host
-./build-socket-rdma/examples/daqiri_example_rdma_read_write /tmp/rdma-rw.yaml --mode server
+./build-perftest/examples/daqiri_example_rdma_read_write /tmp/rdma-rw.yaml --mode server
 # Client host
-./build-socket-rdma/examples/daqiri_example_rdma_read_write /tmp/rdma-rw.yaml --mode client
+./build-perftest/examples/daqiri_example_rdma_read_write /tmp/rdma-rw.yaml --mode client
 ```
 
 Leave `DAQIRI_RDMA_SEND_SIGNAL_EVERY` unset or set to `1`: control SENDs need

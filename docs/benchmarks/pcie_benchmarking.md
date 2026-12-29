@@ -20,7 +20,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 -->
 
-# PCIe / GPUDirect Benchmarking
+# PCIe / GPUDirect Validation
 
 The **experimental** PCIe stream moves batches directly between a 3rd-party device and DAQIRI-owned CUDA
 device memory. Select it with `stream_type: "pcie"`. PCIe is a stream type, not
@@ -28,12 +28,12 @@ an engine: do not add `engine: "pcie"`, `engine: "dmabuf"`, or
 `engine: "peermem"` to the configuration. DMA-BUF is the internal GPU-memory
 registration mechanism and is not an application choice.
 
-The repository includes a software provider for development and protocol
-testing. A board-specific character driver and 3rd-party device implementation are
+Perftest supports network transports. For PCIe development and protocol
+testing, use the repository's software provider and correctness example. A board-specific character driver and 3rd-party device implementation are
 required for hardware operation and are not shipped by DAQIRI; an FPGA bitstream
 is one example.
 
-## Build
+## Build the PCIe example
 
 PCIe support is independent of the optional Ethernet engines and uses the
 project's normal CUDA Toolkit 12.2-or-newer requirement. At runtime the GPU and
@@ -53,8 +53,9 @@ cmake -S . -B build \
   -DCMAKE_BUILD_TYPE=Release \
   -DBUILD_SHARED_LIBS=ON \
   -DDAQIRI_ENABLE_PCIE=ON \
+  -DDAQIRI_BUILD_EXAMPLES=ON \
   -DDAQIRI_ENGINE=""
-cmake --build build -j
+cmake --build build --target daqiri_bench_pcie -j
 ```
 
 `DAQIRI_ENABLE_PCIE=ON` builds the internal PCIe implementation and
@@ -241,9 +242,7 @@ Run the two DMA directions independently with the existing benchmark:
   submission count.
 
 Require nonzero traffic, successful direct peer DMA, and zero validation or
-provider errors before measuring throughput. For a transport-only run, repeat
-with `--verify false` to skip the benchmark's payload initialization and
-inspection. Confirm the device quiesces before tearing down its mappings.
+provider errors. Confirm the device quiesces before tearing down its mappings.
 
 ## Buffer ownership and CUDA ordering
 

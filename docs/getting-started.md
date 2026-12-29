@@ -135,56 +135,30 @@ and programmable flex parsing are covered in
 
 ## Run A Benchmark
 
-DAQIRI benchmarks pair an executable with a YAML configuration. If you have a
-cable looped back between NIC ports on the system, start with a closed-loop Raw
-Ethernet run after replacing the `<angle-bracket>` placeholders in the YAML for
-your system.
+Run a TCP bandwidth smoke test with `daqiri_perftest`. This uses IPv4
+loopback and needs no NIC or cable. Perftest generates and validates the
+configuration before starting traffic.
 
-Alternatively, use [Generate Configurations](config-generation.md): on DGX Spark
-and IGX Thor, `scripts/resolve_benchmark_hardware.py` discovers NIC/GPU identities
-and fills a cabled ibverbs benchmark config; on other systems, the configuration
-generator accepts explicit local values.
+If you use the project container, start a shell with this checkout mounted
+so you can build the current launcher:
 
-=== "Container build"
+```bash
+docker run --rm -it --gpus all --user "$(id -u):$(id -g)" \
+  -v "$PWD:/work" -w /work daqiri:local bash
+```
 
-    Launch the container with hardware access:
+[Build the perftest targets](benchmarks/perftest.md#build-perftest), then run:
 
-    ```bash
-    docker run --rm -it --privileged \
-      --runtime=nvidia \
-      --network=host \
-      -v /dev/hugepages:/dev/hugepages \
-      daqiri:local bash
-    ```
+```bash
+./build-perftest/daqiri_perftest bw --transport tcp --topology same-host \
+  --client-address 127.0.0.1 --server-address 127.0.0.1 --message-size 1024
+```
 
-    Then run the installed benchmark inside the container:
-
-    ```bash
-    /opt/daqiri/bin/daqiri_bench_raw_gpudirect \
-        /opt/daqiri/bin/daqiri_bench_raw_tx_rx.yaml \
-        --seconds 10
-    ```
-
-=== "CMake build"
-
-    ```bash
-    ./build/examples/daqiri_bench_raw_gpudirect \
-        ./build/examples/daqiri_bench_raw_tx_rx.yaml \
-        --seconds 10
-    ```
-
-Other smoke tests exist if you do not have a cable loopback, including
-[single-port hardware loopback without a cable](benchmarks/raw_benchmarking.md#single-port-hardware-loopback-without-a-cable)
-on supported NICs and software loopback when no NIC is available. For
-those paths, or for throughput and latency measurements, follow the benchmark
-guide that matches your stream:
-
-- [Benchmarking overview](benchmarks/index.md): choose a stream type and engine.
-- [Raw Ethernet Benchmarking](benchmarks/raw_benchmarking.md): DPDK or ibverbs
-  raw packet benchmarks, loopback setup, flow programming, hardware reorder, and
-  throughput measurement with `mlnx_perf`.
-- [Socket and RDMA Benchmarking](benchmarks/socket_benchmarking.md): UDP/TCP and
-  RoCE examples.
+Use the [benchmarking overview](benchmarks/index.md) to choose a transport
+for bandwidth or latency. The [raw Ethernet guide](benchmarks/raw_benchmarking.md)
+covers software loopback, single-port NIC loopback, and cabled runs.
+The [socket and RDMA guide](benchmarks/socket_benchmarking.md) covers
+TCP, UDP, and RoCE.
 
 ## Next Steps
 

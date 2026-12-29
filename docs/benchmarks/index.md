@@ -5,10 +5,9 @@ hide:
 
 # Benchmarking
 
-Use [DAQIRI perftest](perftest.md) for CLI-driven bandwidth and latency baselines
-across raw Ethernet, RoCE, TCP, and UDP.
-
-DAQIRI ships with several stream types to handle different types of incoming and outgoing streams. Choosing the stream type depends on the type of sensor being used and its capabilities. The `stream_type` is decided from the decision tree below:
+Use [DAQIRI perftest](perftest.md) to measure bandwidth and latency across raw
+Ethernet, RoCE, TCP, and UDP. Select the transport and topology on the command
+line and perftest generates and validates the DAQIRI configuration.
 
 <div class="img-visual-frame" markdown="1">
 ![DAQIRI stream type decision tree](../images/stream-type-decision-tree.svg){ #dt-thumb }
@@ -18,16 +17,17 @@ DAQIRI ships with several stream types to handle different types of incoming and
 
 ## Choose a stream type
 
-| Use case | DAQIRI config | Benchmark | Start here |
-|---|---|---|---|
-| Ingest from or egress to a programmable PCIe sensor, such as an FPGA or frame grabber on the PCIe bus. | `stream_type: "pcie"` (experimental) | `daqiri_bench_pcie` | [PCIe / GPUDirect Benchmarking](pcie_benchmarking.md) |
-| Compare against normal Linux networking, run on a non-NVIDIA NIC, or test a peer that speaks TCP/UDP sockets. | `stream_type: "socket"` with `tcp://` or `udp://` endpoints | `daqiri_bench_socket` | [Socket and RDMA Benchmarking](socket_benchmarking.md) |
-| Test a peer that already implements RDMA verbs over RoCE. | `stream_type: "socket"` and `roce://` endpoints | `daqiri_bench_rdma` | [Socket and RDMA Benchmarking](socket_benchmarking.md#run-the-rdma-roce-benchmark) |
-| Drive raw Ethernet packets directly from an NVIDIA NIC under DAQIRI control. | `stream_type: "raw"` | `daqiri_bench_raw_gpudirect` and the other `raw_*` benches | [Raw Ethernet Benchmarking](raw_benchmarking.md) |
+| Stream | Perftest options | Guide |
+|---|---|---|
+| Linux TCP | `--transport tcp` | [TCP and UDP](socket_benchmarking.md#run-the-linux-socket-benchmark) |
+| Linux UDP | `--transport udp` | [TCP and UDP](socket_benchmarking.md#run-the-linux-socket-benchmark) |
+| RoCE RC SEND | `--transport roce` | [RoCE/RDMA](socket_benchmarking.md#run-the-rdma-roce-benchmark) |
+| Raw Ethernet with ibverbs | `--transport raw --engine ibverbs` | [Raw Ethernet](raw_benchmarking.md) |
+| Raw Ethernet with DPDK | `--transport raw --engine dpdk` | [Raw Ethernet](raw_benchmarking.md) |
 
-!!! note "Why RDMA is listed under socket"
-
-    The RoCE benchmark uses the connection-oriented socket/RDMA configuration model. The executable is named `daqiri_bench_rdma` to show the RDMA-specific API calls.
+For the experimental PCIe stream, see the [PCIe software-loopback example and
+device protocol](pcie_benchmarking.md). Perftest currently supports network
+transports.
 
 ## Common benchmark workflow
 
@@ -38,17 +38,16 @@ For cabled runs, advancing directional PHY counters prove that traffic crossed
 the intended link. For NIC hardware loopback, `vport_loopback_bytes` advances
 while the PHY counters remain flat.
 
-1. Build the examples with the engines you plan to test. The default container build enables every stream type:
-
-    ```bash
-    BASE_TARGET=dpdk DAQIRI_ENGINE="dpdk ibverbs" scripts/build-container.sh
-    ```
-
-2. Pick the physical pair or host pair that should carry the traffic. For same-host Spark wire tests, prefer a client namespace and a server namespace so the route cannot silently fall back to loopback.
-
+1. [Build perftest](perftest.md#build-perftest) with the engines you plan to test.
+   The targeted build compiles the perftest worker, config validator, and their
+   library dependencies.
+2. Choose the test topology and run the perftest command with `--dry-run` to
+   check CPU placement, queues, memory regions, and endpoint addresses before
+   starting traffic. Use separate client and server network namespaces when
+   benchmarking a same-host IP path over a cable.
 3. Prove the direction with hardware counters before trusting bandwidth numbers. For one-way client-to-server tests, the important counters are the client-side `tx_packets_phy` / `tx_bytes_phy` and the server-side `rx_packets_phy` / `rx_bytes_phy`.
 
-4. Run the DAQIRI benchmark and a known baseline such as `iperf3` or `ib_send_bw` with the same namespace, interface, and message-size assumptions.
+4. Run `daqiri_perftest bw` or `daqiri_perftest lat` and a known baseline such as `iperf3` or `ib_send_bw` with the same namespace, interface, and message-size assumptions.
 
 5. Monitor line rate with NIC counters or `mlnx_perf`; application-side byte counts are useful, but hardware counters answer whether packets actually reached the physical path.
 
@@ -62,8 +61,7 @@ pages below.
 ## Page map
 
 - [Socket and RDMA Benchmarking](socket_benchmarking.md) covers Linux TCP/UDP and RoCE/RDMA runs with matching client/server namespace setup.
-- [Raw Ethernet Benchmarking](raw_benchmarking.md) covers the DPDK/raw Ethernet examples, hugepage sizing, physical loopback configuration, and raw benchmark troubleshooting.
+- [Raw Ethernet Benchmarking](raw_benchmarking.md) covers DPDK and ibverbs perftest runs, including software loopback, NIC loopback, and cabled tests.
 - [Performance: IGX Thor](performance-igx-thor.md) reports 200 GbE cabled-loopback DPDK, raw ibverbs, RoCE, TCP, UDP, and GPU-workload measurements.
 - [Performance: DGX Spark](performance-dgx-spark.md) reports cross-host and single-host cabled-loopback measurements on DGX Spark.
-- [PCIe / GPUDirect Benchmarking](pcie_benchmarking.md) covers the software-loopback smoke test, GPU-buffer ownership, and PCIe completion protocol.
 - [Understanding the Configuration File](../tutorials/configuration-walkthrough.md) explains the YAML fields once you have selected the stream type and example config.

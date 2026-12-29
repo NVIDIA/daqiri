@@ -1,6 +1,28 @@
 # DAQIRI perftest
 
-Use `daqiri_perftest` to compare bandwidth and latency with a consistent command line across raw Ethernet, RoCE, TCP, and UDP. Build with `DAQIRI_BUILD_EXAMPLES=ON` to get the launcher in the build root or the installed `bin` directory. The launcher uses Python 3 and PyYAML and works with `DAQIRI_BUILD_PYTHON=OFF`.
+Use `daqiri_perftest` to measure bandwidth (`bw`) and latency (`lat`) across raw
+Ethernet, RoCE, TCP, and UDP.
+
+## Build perftest
+
+From the repository root, in an environment with the
+[DAQIRI build dependencies](../getting-started.md#build-the-daqiri-library),
+configure the required engines and build the worker and native config validator:
+
+```bash
+cmake -S . -B build-perftest -DCMAKE_BUILD_TYPE=Release \
+  -DBUILD_SHARED_LIBS=ON -DBUILD_TESTING=OFF \
+  -DDAQIRI_BUILD_EXAMPLES=ON -DDAQIRI_BUILD_PYTHON=OFF \
+  -DDAQIRI_ENGINE="dpdk ibverbs"
+cmake --build build-perftest --target daqiri_perftest_worker daqiri_config_validate -j
+export PATH="$PWD/build-perftest:$PATH"
+```
+
+Use `-DDAQIRI_ENGINE=""` for TCP and UDP alone, `"ibverbs"` for RoCE and
+raw ibverbs, or `"dpdk"` for raw DPDK alone. The launcher requires Python 3
+and PyYAML. A full DAQIRI install with examples enabled also puts the launcher
+in `bin`.
+When running via `sudo`, use the full launcher path if `sudo` resets `PATH`.
 
 ## Select the path
 
@@ -38,7 +60,7 @@ daqiri_perftest lat --transport tcp --topology same-host \
 On a host with a usable mlx5 NIC, select its netdev for an internal hardware-loopback bandwidth test.
 
 ```bash
-sudo daqiri_perftest bw --transport raw --engine ibverbs --topology hw-loopback \
+sudo "$(command -v daqiri_perftest)" bw --transport raw --engine ibverbs --topology hw-loopback \
   --interface eth1 --queues 2 --sizes 64,1024,4096 --json ibverbs-bw.json
 ```
 
@@ -124,23 +146,11 @@ buffer counts, queue depths, and indirect batch size. An 8 MiB maximum gives
 can increase memory use. Each generated region has room for at least one
 message and covers its configured depth and batch size.
 
-For an example-to-CLI RoCE bandwidth comparison, use `daqiri_bench_rdma
---workload none`. Set `batch_size` in the sender's `rdma_bench_client` or
-`rdma_bench_server` section and use an indirect TX queue. A receive-only role
-can use direct RX and TX queues for bulk receive recycling.
-
-`daqiri_bench_rdma_latency CONFIG server|client WARMUP SAMPLES CSV` uses
-the same preallocated direct RC ping-pong loop as the CLI's unidirectional
-software RTT mode. The CLI uses this loop when both peers select direct RX
-and TX polling. A pair with mixed polling modes uses the per-probe control
-exchange. Run the same perftest build on both peers for RoCE latency.
-
-For the standalone example, give each role a separate YAML with direct RX and TX and set
-`message_size`, `cpu_core`, and `rx_depth` in its `rdma_bench_<role>`
-section. Use the bandwidth example's `DATA_TX_GPU_<ROLE>` and
-`DATA_RX_GPU_<ROLE>` memory region names. Both roles must use the same
-warmup and sample counts. Set `opaque_payload: true` on both roles when using device regions and
-`zero_init: true` on their device TX regions. The client writes the CSV.
+Paired unidirectional RoCE latency with direct TX and RX polling uses a
+preallocated RC SEND ping-pong loop. Mixed polling modes use a control
+exchange for each probe. Use the same perftest build on both peers. See the
+[RDMA latency example source](https://github.com/NVIDIA/daqiri/blob/main/examples/rdma_latency_bench.cpp)
+for an application implementation.
 
 In raw message mode each message is one UDP payload. The application bandwidth
 report counts payload bytes, and JSON includes the frame size before Ethernet
@@ -160,7 +170,7 @@ device-header layouts in direct, single-packet, or latency runs. Raw DPDK
 requires the first 42 TX bytes to be CPU-accessible.
 
 ```bash
-sudo daqiri_perftest lat --transport raw --engine ibverbs --topology hw-loopback \
+sudo "$(command -v daqiri_perftest)" lat --transport raw --engine ibverbs --topology hw-loopback \
   --interface eth1 --message-size 1024
 ```
 
