@@ -41,7 +41,7 @@ daqiri:
             - "Data_RX_GPU2"
         flows:
         - name: "flow_4096"
-          id: 0
+          id: 2
           action:
             type: queue
             id: 0

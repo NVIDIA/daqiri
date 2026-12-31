@@ -1314,6 +1314,8 @@ bool validate_network_config(const NetworkConfig& config) {
   std::set<std::string> mr_names;
   std::set<std::string> q_mr_names;
   std::unordered_set<FlowId> static_rx_flow_ids;
+  const bool raw_ibverbs = config.common_.stream_type == StreamType::RAW &&
+                           config.common_.engine_type == EngineType::IBVERBS;
   const bool tunnel_supported_engine = config.common_.engine_type == EngineType::DPDK ||
                                        config.common_.engine_type == EngineType::IBVERBS;
 
@@ -1520,7 +1522,11 @@ bool validate_network_config(const NetworkConfig& config) {
     }
 
     for (const auto& flow : intf.rx_.flows_) {
-      if (!interface_rx_flow_ids.insert(flow.id_).second) {
+      if (raw_ibverbs && flow.id_ == 0) {
+        DAQIRI_LOG_ERROR("RX flow '{}' on interface '{}' must have a nonzero ID for raw ibverbs",
+                         flow.name_, intf.name_);
+        pass = false;
+      } else if (!interface_rx_flow_ids.insert(flow.id_).second) {
         DAQIRI_LOG_ERROR("Duplicate flow ID {} in interface '{}'", flow.id_, intf.name_);
         pass = false;
       } else if (flow.id_ != 0 && !static_rx_flow_ids.insert(flow.id_).second) {
